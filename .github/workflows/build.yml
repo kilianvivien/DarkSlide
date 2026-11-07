@@ -55,9 +55,9 @@ jobs:
         run: |
           case "$BUILD_PLATFORM" in
             windows) matrix='{"include":[{"platform":"windows-latest","os":"windows"}]}' ;;
-            macos) matrix='{"include":[{"platform":"macos-14","os":"macos"}]}' ;;
+            macos) matrix='{"include":[{"platform":"macos-15","os":"macos"}]}' ;;
             linux) matrix='{"include":[{"platform":"ubuntu-22.04","os":"linux"}]}' ;;
-            all) matrix='{"include":[{"platform":"macos-14","os":"macos"},{"platform":"ubuntu-22.04","os":"linux"},{"platform":"windows-latest","os":"windows"}]}' ;;
+            all) matrix='{"include":[{"platform":"macos-15","os":"macos"},{"platform":"ubuntu-22.04","os":"linux"},{"platform":"windows-latest","os":"windows"}]}' ;;
             *) exit 1 ;;
           esac
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
