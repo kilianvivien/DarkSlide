@@ -135,17 +135,45 @@ jobs:
           npm run typecheck
           npm run test
 
+      # With the signing key present, the build also writes the updater
+      # bundles (.app.tar.gz, AppImage, NSIS/MSI) and their .sig files; the
+      # publish-updater-manifest job turns those into latest.json. Without it
+      # (forks, or before the secret is set) the installers build unsigned.
       - name: Build Tauri app
-        run: npm run tauri:build${{ matrix.os == 'macos' && ' -- --target universal-apple-darwin' || '' }}
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          args=()
+          if [[ "${{ matrix.os }}" == "macos" ]]; then
+            args+=(--target universal-apple-darwin)
+          fi
+          if [[ -n "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
+            args+=(--config src-tauri/tauri.updater.conf.json)
+          elif [[ -n "$RELEASE_TAG" ]]; then
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set; $RELEASE_TAG will not be offered as an in-app update."
+          fi
+          npm run tauri:build -- "${args[@]}"
 
       # ── macOS: upload .dmg to release ─────────────────────────────────────
       - name: Upload macOS artifacts to release
         if: matrix.os == 'macos' && needs.prepare-release.outputs.tag != ''
         shell: bash
         run: |
-          gh release upload "${{ needs.prepare-release.outputs.tag }}" \
-            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg \
-            --clobber
+          bundle=src-tauri/target/universal-apple-darwin/release/bundle
+          files=("$bundle"/dmg/*.dmg)
+          # The updater bundle is named DarkSlide.app.tar.gz in every build;
+          # version it so a release page never holds two files of one name.
+          if [[ -f "$bundle/macos/DarkSlide.app.tar.gz.sig" ]]; then
+            version="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+            updater="$RUNNER_TEMP/DarkSlide_${version}_universal.app.tar.gz"
+            cp "$bundle/macos/DarkSlide.app.tar.gz" "$updater"
+            cp "$bundle/macos/DarkSlide.app.tar.gz.sig" "$updater.sig"
+            files+=("$updater" "$updater.sig")
+          fi
+          gh release upload "${{ needs.prepare-release.outputs.tag }}" "${files[@]}" --clobber
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -154,9 +182,11 @@ jobs:
         if: matrix.os == 'linux' && needs.prepare-release.outputs.tag != ''
         shell: bash
         run: |
+          shopt -s nullglob
+          bundle=src-tauri/target/release/bundle
           gh release upload "${{ needs.prepare-release.outputs.tag }}" \
-            src-tauri/target/release/bundle/deb/*.deb \
-            src-tauri/target/release/bundle/appimage/*.AppImage \
+            "$bundle"/deb/*.deb "$bundle"/deb/*.deb.sig \
+            "$bundle"/appimage/*.AppImage "$bundle"/appimage/*.AppImage.sig \
             --clobber
         env:
           GH_TOKEN: ${{ github.token }}
@@ -166,9 +196,11 @@ jobs:
         if: matrix.os == 'windows' && needs.prepare-release.outputs.tag != ''
         shell: bash
         run: |
+          shopt -s nullglob
+          bundle=src-tauri/target/release/bundle
           gh release upload "${{ needs.prepare-release.outputs.tag }}" \
-            src-tauri/target/release/bundle/msi/*.msi \
-            src-tauri/target/release/bundle/nsis/*.exe \
+            "$bundle"/msi/*.msi "$bundle"/msi/*.msi.sig \
+            "$bundle"/nsis/*.exe "$bundle"/nsis/*.exe.sig \
             --clobber
         env:
           GH_TOKEN: ${{ github.token }}
@@ -201,3 +233,37 @@ jobs:
             src-tauri/target/release/bundle/msi/*.msi
             src-tauri/target/release/bundle/nsis/*.exe
           if-no-files-found: error
+
+  # Installed copies read releases/latest/download/latest.json. It is written
+  # last, from every signature on the release, so it never points at a bundle
+  # that is not uploaded yet, and a selective rebuild of one platform keeps the
+  # others listed.
+  publish-updater-manifest:
+    needs: [prepare-release, build]
+    if: ${{ !cancelled() && needs.prepare-release.outputs.tag != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Write and upload latest.json
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          sigs="$RUNNER_TEMP/sigs"
+          mkdir -p "$sigs"
+          gh release download "$TAG" --pattern '*.sig' --dir "$sigs" || true
+          if ! compgen -G "$sigs/*.sig" >/dev/null; then
+            echo "::warning::No updater signatures on $TAG; latest.json was not published."
+            exit 0
+          fi
+          node scripts/updater-manifest.mjs "$sigs" "$TAG" ".github/release-notes/${TAG}.md" > "$RUNNER_TEMP/latest.json"
+          cat "$RUNNER_TEMP/latest.json"
+          gh release upload "$TAG" "$RUNNER_TEMP/latest.json" --clobber

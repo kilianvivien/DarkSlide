@@ -387,6 +387,34 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: coreState.invoke,
 }));
 
+// The updater has its own tests; its recurring background check would
+// otherwise keep `runAllTimers` from ever draining in desktop-mode tests.
+vi.mock('./hooks/useAutoUpdate', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./hooks/useAutoUpdate')>();
+  const state = {
+    supported: false,
+    phase: 'idle' as const,
+    version: null,
+    releaseNotes: null,
+    downloaded: 0,
+    total: 0,
+    error: null,
+    offered: false,
+    lastCheckedAt: null,
+  };
+  return {
+    ...actual,
+    useAutoUpdate: () => ({
+      state,
+      check: async () => ({ kind: 'unsupported' as const }),
+      install: async () => undefined,
+      restart: async () => undefined,
+      skip: () => undefined,
+      later: () => undefined,
+    }),
+  };
+});
+
 vi.mock('./hooks/useCustomPresets', async () => {
   const ReactModule = await import('react');
 

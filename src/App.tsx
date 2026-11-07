@@ -4,7 +4,8 @@ import { DEFAULT_DUST_REMOVAL, DEFAULT_EXPORT_OPTIONS, DEFAULT_NOTIFICATION_SETT
 import { AppShell } from './components/AppShell';
 import { RollInfoModal } from './components/RollInfoModal';
 import { UpdateBanner } from './components/UpdateBanner';
-import { ColorMatrix, ConversionSettings, CropTab, DocumentHistoryEntry, EditorTool, ExportOptions, FilmProfile, HistogramMode, InputProfileSpec, InteractionQuality, MaskTuning, NotificationSettings, PointPickerMode, RenderBackendDiagnostics, Roll, TonalCharacter, UpdateChannel, WorkspaceDocument } from './types';
+import { APP_VERSION_LABEL } from './appVersion';
+import { ColorMatrix, ConversionSettings, CropTab, DocumentHistoryEntry, EditorTool, ExportOptions, FilmProfile, HistogramMode, InputProfileSpec, InteractionQuality, MaskTuning, NotificationSettings, PointPickerMode, RenderBackendDiagnostics, Roll, TonalCharacter, WorkspaceDocument } from './types';
 import { useCustomPresets } from './hooks/useCustomPresets';
 import { useAppShortcuts } from './hooks/useAppShortcuts';
 import { useDocumentTabs } from './hooks/useDocumentTabs';
@@ -14,9 +15,9 @@ import { useWorkspaceCommands } from './hooks/useWorkspaceCommands';
 import { useCustomLightSources } from './hooks/useCustomLightSources';
 import { useViewportZoom, WheelZoomOptions } from './hooks/useViewportZoom';
 import { useRolls } from './hooks/useRolls';
-import { useAutoUpdate } from './hooks/useAutoUpdate';
+import { isUpdateOffered, updateDownloadPercent, useAutoUpdate } from './hooks/useAutoUpdate';
 import { appendDiagnostic } from './utils/diagnostics';
-import { confirmDeleteRoll, confirmFilmBaseReanalysis, confirmIncludeManualCrops, confirmOverwriteAutoAdjust, confirmReplacePresetLibrary, confirmSyncFilmBase, confirmSyncSettings, isDesktopShell, openDirectory, openImageFileByPath, openPresetBackupFile, promptText, registerBeforeUnloadGuard, savePresetBackupFile, saveExportBlob, saveToDirectory } from './utils/fileBridge';
+import { confirmDeleteRoll, confirmFilmBaseReanalysis, confirmIncludeManualCrops, confirmOverwriteAutoAdjust, confirmReplacePresetLibrary, confirmRestartForUpdate, confirmSyncFilmBase, confirmSyncSettings, isDesktopShell, openDirectory, openImageFileByPath, openPresetBackupFile, promptText, registerBeforeUnloadGuard, savePresetBackupFile, saveExportBlob, saveToDirectory } from './utils/fileBridge';
 import { AUTO_APPLY_NONE_PRESET_ID, loadPreferences, savePreferences, UserPreferences } from './utils/preferenceStore';
 import { ImageWorkerClient } from './utils/imageWorkerClient';
 import { cubeLutSignature } from './utils/cubeLut';
@@ -135,7 +136,6 @@ export default function App() {
   const [defaultExportPath, setDefaultExportPath] = useState<string | null>(() => initialPreferences?.defaultExportPath ?? null);
   const [batchOutputPath, setBatchOutputPath] = useState<string | null>(() => initialPreferences?.batchOutputPath ?? null);
   const [contactSheetOutputPath, setContactSheetOutputPath] = useState<string | null>(() => initialPreferences?.contactSheetOutputPath ?? null);
-  const [updateChannel, setUpdateChannel] = useState<UpdateChannel>(() => initialPreferences?.updateChannel ?? 'stable');
   const [defaultExportOptions, setDefaultExportOptions] = useState<ExportOptions>(() => initialPreferences?.exportOptions ?? DEFAULT_EXPORT_OPTIONS);
   const [quickExportPresets, setQuickExportPresets] = useState(() => loadQuickExportPresets());
   const [isAdjustingCrop, setIsAdjustingCrop] = useState(false);
@@ -495,7 +495,9 @@ export default function App() {
     defaultExportPath,
     batchOutputPath,
     contactSheetOutputPath,
-    updateChannel,
+    // Kept for older builds reading these preferences; updates now have one
+    // channel, the latest GitHub release.
+    updateChannel: initialPreferences?.updateChannel ?? 'stable',
   };
 
   useEffect(() => {
@@ -3003,12 +3005,39 @@ export default function App() {
     onSaved: handleContactSheetSaved,
   });
 
-  const { state: updateState, checkNow: checkForUpdatesNow, startDownload: downloadUpdateNow, dismiss: dismissUpdate } = useAutoUpdate(updateChannel);
+  const {
+    state: updateState,
+    check: checkForUpdates,
+    install: installUpdate,
+    restart: restartForUpdate,
+    skip: skipUpdate,
+    later: postponeUpdate,
+  } = useAutoUpdate();
 
-  const handleUpdateChannelChange = useCallback((channel: UpdateChannel) => {
-    setUpdateChannel(channel);
-    savePreferences({ ...prefsSnapshotRef.current, updateChannel: channel });
-  }, []);
+  // The menu command and Settings' "Check Now" always answer; the background
+  // check stays silent unless it finds something.
+  const handleManualUpdateCheck = useCallback(async () => {
+    const outcome = await checkForUpdates({ manual: true });
+    if (outcome.kind === 'current') {
+      showTransientNotice(`DarkSlide is up to date (${APP_VERSION_LABEL}).`, 'success');
+    } else if (outcome.kind === 'failed') {
+      showTransientNotice(`Could not check for updates: ${outcome.message}`);
+    } else if (outcome.kind === 'unsupported') {
+      showTransientNotice('Automatic updates are only available in the desktop app.');
+    }
+  }, [checkForUpdates, showTransientNotice]);
+
+  const handleRestartForUpdate = useCallback(async () => {
+    const unsaved = tabsRef.current.filter((tab) => tab.document.dirty).length;
+    if (unsaved > 0 && !(await confirmRestartForUpdate(unsaved))) {
+      return;
+    }
+    try {
+      await restartForUpdate();
+    } catch (error) {
+      showTransientNotice(`Could not restart: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }, [restartForUpdate, showTransientNotice, tabsRef]);
 
   const handleOpenFilesByPath = useCallback(async (paths: string[]) => {
     for (const path of paths) {
@@ -3068,7 +3097,7 @@ export default function App() {
     onSelectTool: handleSelectTool,
     hasFrameSelection: filmstripSelection.ids.length > 1,
     onClearFrameSelection: handleClearFilmstripSelection,
-    onCheckForUpdates: () => { void checkForUpdatesNow(); },
+    onCheckForUpdates: () => { void handleManualUpdateCheck(); },
     zoomToFit: zoomToFitWithDraft,
     zoomTo100: zoomTo100WithDraft,
     zoomIn: zoomInWithDraft,
@@ -3154,12 +3183,9 @@ export default function App() {
       customPresetCount={customPresets.length}
       presetFolderCount={presetFolders.length}
       quickExportPresets={quickExportPresets}
-      updaterEnabled={updateState.enabled}
-      updaterDisabledReason={updateState.disabledReason}
-      updateChannel={updateChannel}
+      updaterEnabled={updateState.supported}
       updateLastCheckedAt={updateState.lastCheckedAt}
-      updateError={updateState.error}
-      isCheckingForUpdates={updateState.isChecking}
+      isCheckingForUpdates={updateState.phase === 'checking'}
       activeRoll={activeRoll}
       getRollById={getRollById}
       profilesById={profilesById}
@@ -3274,8 +3300,7 @@ export default function App() {
       onUseDownloadsForContactSheet={handleUseDownloadsForContactSheet}
       onExportPresetBackup={handleExportPresetBackup}
       onImportPresetBackup={handleImportPresetBackup}
-      onUpdateChannelChange={handleUpdateChannelChange}
-      onCheckForUpdates={() => { void checkForUpdatesNow(); }}
+      onCheckForUpdates={() => { void handleManualUpdateCheck(); }}
       onCanvasClick={handleCanvasClick}
       onHandleZoomWheel={handleZoomWheel}
       onStartPan={handlePanStart}
@@ -3294,16 +3319,19 @@ export default function App() {
       setZoomLevel={setZoomLevelWithDraft}
       />
 
-      {updateState.available && !updateState.dismissed && (
+      {isUpdateOffered(updateState) && updateState.version && (
         <div className={`fixed left-0 right-0 z-40 ${usesNativeFileDialogs ? 'top-8' : 'top-0'}`}>
           <UpdateBanner
+            phase={updateState.phase}
             version={updateState.version}
+            currentVersion={APP_VERSION_LABEL}
             releaseNotes={updateState.releaseNotes}
-            downloadProgress={updateState.downloadProgress}
-            isBusy={updateState.isDownloading || updateState.isChecking}
-            onCheckNow={() => { void checkForUpdatesNow(); }}
-            onDownload={() => { void downloadUpdateNow(); }}
-            onDismiss={dismissUpdate}
+            downloadPercent={updateDownloadPercent(updateState)}
+            error={updateState.error}
+            onInstall={() => { void installUpdate(); }}
+            onRestart={() => { void handleRestartForUpdate(); }}
+            onLater={postponeUpdate}
+            onSkip={skipUpdate}
           />
         </div>
       )}

@@ -3,7 +3,7 @@ import React, { useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X, Copy, Check, ExternalLink, FolderOpen, Settings2, Bell, Palette, Paintbrush, Keyboard, Activity, Download, RefreshCw, Grid3x3, Trash2, Upload } from 'lucide-react';
 import { ACCENT_COLORS, useAccentColor } from '../utils/accentColor';
-import { ColorManagementSettings, ColorProfileId, ExportOptions, FilmProfile, LabStyleProfile, LightSourceProfile, NotificationSettings, RenderBackendDiagnostics, SourceMetadata, UpdateChannel } from '../types';
+import { ColorManagementSettings, ColorProfileId, ExportOptions, FilmProfile, LabStyleProfile, LightSourceProfile, NotificationSettings, RenderBackendDiagnostics, SourceMetadata } from '../types';
 import { APP_VERSION_LABEL } from '../appVersion';
 import { getColorProfileDescription, getInputProfileLabel } from '../utils/colorProfiles';
 import { isDesktopShell, pickRawFilePath } from '../utils/fileBridge';
@@ -72,13 +72,9 @@ interface SettingsModalProps {
   presetFolderCount: number;
   onExportPresetBackup: () => Promise<'saved' | 'cancelled'>;
   onImportPresetBackup: (file?: File) => Promise<'imported' | 'cancelled'>;
-  updateChannel: UpdateChannel;
   lastUpdateCheckAt: number | null;
-  updateError: string | null;
   isCheckingForUpdates: boolean;
   updaterEnabled: boolean;
-  updaterDisabledReason: string | null;
-  onUpdateChannelChange: (channel: UpdateChannel) => void;
   onCheckForUpdates: () => void;
 }
 
@@ -339,13 +335,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   presetFolderCount,
   onExportPresetBackup,
   onImportPresetBackup,
-  updateChannel,
   lastUpdateCheckAt,
-  updateError,
   isCheckingForUpdates,
   updaterEnabled,
-  updaterDisabledReason,
-  onUpdateChannelChange,
   onCheckForUpdates,
 }) => {
   const [tab, setTab] = useState<'performance' | 'appearance' | 'export' | 'notifications' | 'color' | 'calibration' | 'backup' | 'shortcuts' | 'diagnostics' | 'update'>('performance');
@@ -1347,35 +1339,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {tab === 'update' && (
                       <div className="space-y-3">
                         <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
-                          <div>
-                            <p className="text-[13px] font-semibold text-zinc-100">Update Channel</p>
-                            <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">
-                              Stable follows public releases. Beta checks the preview feed when updater signing is configured for this build.
-                            </p>
-                          </div>
-                          <div className="flex gap-2">
-                            {([
-                              { id: 'stable', label: 'Stable' },
-                              { id: 'beta', label: 'Beta' },
-                            ] as const).map((option) => (
-                              <button
-                                key={option.id}
-                                type="button"
-                                disabled={!updaterEnabled}
-                                onClick={() => onUpdateChannelChange(option.id)}
-                                className={`rounded-lg border px-3 py-2 text-[13px] transition-colors ${
-                                  updateChannel === option.id
-                                    ? 'border-accent-400/50 bg-accent-400/10 text-accent-100'
-                                    : 'border-zinc-800 bg-zinc-950 text-zinc-300 hover:bg-zinc-900'
-                                } disabled:cursor-not-allowed disabled:opacity-40`}
-                              >
-                                {option.label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
                           <div className="flex items-start justify-between gap-4">
                             <div>
                               <p className="text-[13px] font-semibold text-zinc-100">Current Version</p>
@@ -1390,20 +1353,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               {isCheckingForUpdates ? 'Checking…' : 'Check Now'}
                             </button>
                           </div>
-                          <p className="text-[12px] text-zinc-500">
-                            Last checked: {lastUpdateCheckAt ? new Date(lastUpdateCheckAt).toLocaleString() : 'Not checked yet'}
-                          </p>
-                          {updateError && (
-                            <div className="rounded-lg border border-amber-900/60 bg-amber-950/35 px-3 py-2 text-[12px] text-amber-100">
-                              {updateError}
-                            </div>
-                          )}
-                          {updaterDisabledReason && (
-                            <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-[12px] text-zinc-400">
-                              {updaterDisabledReason}
-                            </div>
-                          )}
-                          {!isDesktopShell() && (
+                          {updaterEnabled ? (
+                            <>
+                              <p className="text-[12px] leading-relaxed text-zinc-500">
+                                DarkSlide checks GitHub for a new release shortly after launch and every few hours. Updates are verified against DarkSlide&apos;s signing key before they are installed, and the switch happens only when you restart.
+                              </p>
+                              <p className="text-[12px] text-zinc-500">
+                                Last checked: {lastUpdateCheckAt ? new Date(lastUpdateCheckAt).toLocaleString() : 'Not checked yet'}
+                              </p>
+                            </>
+                          ) : (
                             <p className="text-[12px] text-zinc-600">
                               Automatic updates are only available in the desktop app.
                             </p>

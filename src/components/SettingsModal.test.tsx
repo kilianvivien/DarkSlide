@@ -163,13 +163,9 @@ describe('SettingsModal', () => {
     presetFolderCount: 3,
     onExportPresetBackup: vi.fn(async () => 'saved' as const),
     onImportPresetBackup: vi.fn(async () => 'imported' as const),
-    updateChannel: 'stable' as const,
     lastUpdateCheckAt: null,
-    updateError: null,
     isCheckingForUpdates: false,
     updaterEnabled: false,
-    updaterDisabledReason: 'Updater is not configured.',
-    onUpdateChannelChange: vi.fn(),
     onCheckForUpdates: vi.fn(),
   });
 

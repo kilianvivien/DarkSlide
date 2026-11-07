@@ -14,7 +14,6 @@ use tauri::Emitter;
 use tauri::Manager;
 #[cfg(target_os = "macos")]
 use tauri::RunEvent;
-use tauri_plugin_updater::UpdaterExt;
 
 const GITHUB_REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
@@ -59,62 +58,12 @@ struct SavedFileResult {
 }
 
 #[derive(Default)]
-struct PendingUpdate(Mutex<Option<tauri_plugin_updater::Update>>);
-
-#[derive(Default)]
 struct PendingOpenedFiles(Mutex<PendingOpenedFilesState>);
 
 #[derive(Default)]
 struct PendingOpenedFilesState {
     paths: Vec<String>,
     listener_ready: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdaterStatus {
-    enabled: bool,
-    reason: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateCheckResult {
-    version: String,
-    current_version: String,
-    release_notes: Option<String>,
-}
-
-fn updater_enabled() -> bool {
-    matches!(option_env!("DARKSLIDE_ENABLE_UPDATER"), Some("1") | Some("true") | Some("TRUE"))
-}
-
-fn updater_disabled_reason() -> Option<String> {
-    if !updater_enabled() {
-        return Some("Desktop updates are fully wired, but disabled for this build.".to_string());
-    }
-
-    if option_env!("DARKSLIDE_UPDATER_PUBKEY").is_none() {
-        return Some("Updater is enabled, but DARKSLIDE_UPDATER_PUBKEY is missing.".to_string());
-    }
-
-    if option_env!("DARKSLIDE_UPDATER_STABLE_ENDPOINT").is_none() {
-        return Some("Updater is enabled, but DARKSLIDE_UPDATER_STABLE_ENDPOINT is missing.".to_string());
-    }
-
-    None
-}
-
-fn updater_endpoint(channel: &str) -> Result<String, String> {
-    match channel {
-        "beta" => option_env!("DARKSLIDE_UPDATER_BETA_ENDPOINT")
-            .or(option_env!("DARKSLIDE_UPDATER_STABLE_ENDPOINT"))
-            .map(|value| value.to_string())
-            .ok_or_else(|| "Updater beta endpoint is not configured for this build.".to_string()),
-        _ => option_env!("DARKSLIDE_UPDATER_STABLE_ENDPOINT")
-            .map(|value| value.to_string())
-            .ok_or_else(|| "Updater stable endpoint is not configured for this build.".to_string()),
-    }
 }
 
 struct DecodedRaw {
@@ -753,77 +702,6 @@ fn open_saved_file_in_editor(_path: String, _editor_path: Option<String>) -> Res
     Err("Open in Editor is currently only supported on macOS.".to_string())
 }
 
-#[tauri::command]
-fn get_updater_status() -> UpdaterStatus {
-    UpdaterStatus {
-        enabled: updater_disabled_reason().is_none(),
-        reason: updater_disabled_reason(),
-    }
-}
-
-#[tauri::command]
-async fn check_for_update(
-    app: tauri::AppHandle,
-    pending_update: tauri::State<'_, PendingUpdate>,
-    channel: Option<String>,
-) -> Result<Option<UpdateCheckResult>, String> {
-    if let Some(reason) = updater_disabled_reason() {
-        return Err(reason);
-    }
-
-    let endpoint = updater_endpoint(channel.as_deref().unwrap_or("stable"))?;
-    let pubkey = option_env!("DARKSLIDE_UPDATER_PUBKEY")
-        .ok_or_else(|| "Updater public key is not configured for this build.".to_string())?;
-
-    let update = app
-        .updater_builder()
-        .pubkey(pubkey)
-        .endpoints(vec![endpoint.parse().map_err(|error| format!("Invalid updater endpoint: {error}"))?])
-        .map_err(|error| error.to_string())?
-        .build()
-        .map_err(|error| error.to_string())?
-        .check()
-        .await
-        .map_err(|error| error.to_string())?;
-
-    let payload = update.as_ref().map(|update| UpdateCheckResult {
-        version: update.version.clone(),
-        current_version: update.current_version.clone(),
-        release_notes: update.body.clone(),
-    });
-
-    *pending_update.0.lock().map_err(|error| error.to_string())? = update;
-
-    Ok(payload)
-}
-
-#[tauri::command]
-async fn install_update_and_restart(
-    app: tauri::AppHandle,
-    pending_update: tauri::State<'_, PendingUpdate>,
-) -> Result<(), String> {
-    if let Some(reason) = updater_disabled_reason() {
-        return Err(reason);
-    }
-
-    let update = pending_update
-        .0
-        .lock()
-        .map_err(|error| error.to_string())?
-        .take()
-        .ok_or_else(|| "No pending update is available to install.".to_string())?;
-
-    update
-        .download_and_install(
-            |_chunk_length, _content_length| {},
-            || {},
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-
-    app.restart();
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -831,6 +709,7 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         // Register state on the builder so it is available before `setup` runs.
         // On macOS, AppKit can dispatch `application:openURLs:` (e.g. document
         // restoration on launch) before our setup closure executes; if the
@@ -848,13 +727,9 @@ pub fn run() {
             file_size_by_path,
             write_text_file_by_path,
             drain_opened_files,
-            update_recent_files_menu,
-            get_updater_status,
-            check_for_update,
-            install_update_and_restart
+            update_recent_files_menu
         ])
         .setup(|app| {
-            app.manage(PendingUpdate::default());
             let import_item = MenuItemBuilder::with_id("open", "Import...")
                 .accelerator("CmdOrCtrl+O")
                 .build(app)?;

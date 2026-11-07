@@ -725,6 +725,23 @@ export async function confirmDeleteRoll(name: string, frameInfo: string): Promis
   return window.confirm(message);
 }
 
+export async function confirmRestartForUpdate(unsavedFrameCount: number): Promise<boolean> {
+  const frames = unsavedFrameCount === 1 ? '1 open frame has' : `${unsavedFrameCount} open frames have`;
+  const message = `${frames} edits that have not been exported. Restarting closes ${unsavedFrameCount === 1 ? 'it' : 'them'} and those edits are lost.`;
+
+  if (isDesktopShell()) {
+    const { ask } = await import('@tauri-apps/plugin-dialog');
+    return ask(message, {
+      title: 'Restart to Update?',
+      kind: 'warning',
+      okLabel: 'Restart',
+      cancelLabel: 'Cancel',
+    });
+  }
+
+  return window.confirm(message);
+}
+
 export async function confirmReplacePresetLibrary(): Promise<boolean> {
   const message = 'Importing a preset backup will replace all existing custom presets and folders. Continue?';
 

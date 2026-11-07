@@ -1,6 +1,6 @@
 [package]
 name = "darkslide"
-version = "1.3.1"
+version = "1.3.2"
 description = "A professional-grade film negative to positive converter."
 authors = ["Kilian Vivien"]
 license = "MIT"
@@ -15,14 +15,15 @@ name = "darkslide_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.7.1", features = [] }
+tauri-build = { version = "2.7.4", features = [] }
 
 [dependencies]
-tauri = { version = "2.12.1", features = [] }
-tauri-plugin-dialog = "2.8.1"
-tauri-plugin-fs = "2.6.0"
-tauri-plugin-notification = "2.5.1"
-tauri-plugin-updater = "2"
+tauri = { version = "2.12.5", features = [] }
+tauri-plugin-dialog = "2.8.4"
+tauri-plugin-fs = "2.7.1"
+tauri-plugin-notification = "2.8.0"
+tauri-plugin-updater = "2.14.1"
+tauri-plugin-process = "2.4.0"
 rawler = "0.8"
 rayon = "1.12"
 bytemuck = "1.25"

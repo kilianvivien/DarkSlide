@@ -47,7 +47,7 @@ Edits are non-destructive, and image processing stays on your machine. **No subs
 |---|---|---|
 | Import scans | TIFF, JPEG, PNG, WebP | The same formats, plus DNG, CR3, NEF, ARW, RAF, and RW2 RAW camera scans |
 | Editing and output | Conversion, presets, crop, repairs, batch export, contact sheets | The same editing tools and export options |
-| Integration | Runs directly in your browser | Native file dialogs, external-editor integration, and update notifications |
+| Integration | Runs directly in your browser | Native file dialogs, external-editor integration, and automatic signed updates |
 
 The desktop app converts RAW negatives in the camera's own color space. macOS builds run natively on Apple Silicon and Intel; Windows and Linux builds are experimental.
 
@@ -77,16 +77,17 @@ Pre-built macOS binaries are not notarized. To open the app:
 2. Go to **System Settings → Privacy & Security** and click **Open Anyway**.
 3. Confirm the dialog. This only needs to be done once.
 
-## Latest release — v1.3.1
+From 1.3.2, the desktop app updates itself from GitHub releases; copies of 1.3.1 or earlier need one manual download.
 
-This release improves camera-scan calibration, performance, and TIFF conversion:
+## Latest release — v1.3.2
 
-- **RAW flat-field calibration** corrects uneven illumination and lens vignetting; clipped film-base warnings help catch capture problems.
-- **Faster RAW decode and Rust processing**, with fewer memory copies and reusable previews for smoother editing.
-- **Display P3 TIFF corrections** prevent color clipping before inversion and improve automatic film-base safety.
-- **More efficient exports**, including compressed 16-bit PNG and lower-memory TIFF output.
+This release makes the desktop app update itself:
 
-Read the [full v1.3.1 release notes](https://github.com/kilianvivien/DarkSlide/releases/tag/v1.3.1).
+- **Automatic updates** from GitHub releases on macOS, Windows, and Linux. A bar offers each new version; it installs in the background and takes effect when you restart.
+- **Signed downloads** are verified against DarkSlide's signing key before they are installed.
+- **Dependency updates**, including Tauri 2.12.5 and React 19.3.1.
+
+Read the [full v1.3.2 release notes](https://github.com/kilianvivien/DarkSlide/releases/tag/v1.3.2).
 
 ## Run from source
 

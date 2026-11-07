@@ -153,10 +153,7 @@ type AppShellProps = {
   presetFolderCount: number;
   quickExportPresets: QuickExportPreset[];
   updaterEnabled: boolean;
-  updaterDisabledReason: string | null;
-  updateChannel: 'stable' | 'beta';
   updateLastCheckedAt: number | null;
-  updateError: string | null;
   isCheckingForUpdates: boolean;
   activeRoll: Roll | null;
   getRollById: (rollId: string | null) => Roll | null;
@@ -285,7 +282,6 @@ type AppShellProps = {
   onUseDownloadsForContactSheet: () => void;
   onExportPresetBackup: () => Promise<'saved' | 'cancelled'>;
   onImportPresetBackup: (file?: File) => Promise<'imported' | 'cancelled'>;
-  onUpdateChannelChange: (channel: 'stable' | 'beta') => void;
   onCheckForUpdates: () => void;
   onCanvasClick: (event: React.MouseEvent<HTMLCanvasElement>) => Promise<void>;
   onHandleZoomWheel: (deltaY: number, normX: number, normY: number, options?: WheelZoomOptions) => void;
@@ -378,10 +374,7 @@ export function AppShell({
   presetFolderCount,
   quickExportPresets,
   updaterEnabled,
-  updaterDisabledReason,
-  updateChannel,
   updateLastCheckedAt,
-  updateError,
   isCheckingForUpdates,
   activeRoll,
   getRollById,
@@ -498,7 +491,6 @@ export function AppShell({
   onUseDownloadsForContactSheet,
   onExportPresetBackup,
   onImportPresetBackup,
-  onUpdateChannelChange,
   onCheckForUpdates,
   onCanvasClick,
   onHandleZoomWheel,
@@ -1280,13 +1272,9 @@ export function AppShell({
           presetFolderCount={presetFolderCount}
           onExportPresetBackup={() => onExportPresetBackup()}
           onImportPresetBackup={(file) => onImportPresetBackup(file)}
-          updateChannel={updateChannel}
           lastUpdateCheckAt={updateLastCheckedAt}
-          updateError={updateError}
           isCheckingForUpdates={isCheckingForUpdates}
           updaterEnabled={updaterEnabled}
-          updaterDisabledReason={updaterDisabledReason}
-          onUpdateChannelChange={onUpdateChannelChange}
           onCheckForUpdates={onCheckForUpdates}
         />}
         </Suspense>
