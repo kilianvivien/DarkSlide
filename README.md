@@ -79,15 +79,15 @@ Pre-built macOS binaries are not notarized. To open the app:
 
 From 1.3.2, the desktop app updates itself from GitHub releases; copies of 1.3.1 or earlier need one manual download.
 
-## Latest release — v1.3.2
+## Latest release — v1.3.3
 
-This release makes the desktop app update itself:
+A maintenance release with no changes to editing, conversion or export:
 
-- **Automatic updates** from GitHub releases on macOS, Windows, and Linux. A bar offers each new version; it installs in the background and takes effect when you restart.
-- **Signed downloads** are verified against DarkSlide's signing key before they are installed.
-- **Dependency updates**, including Tauri 2.12.5 and React 19.3.1.
+- **Tauri 2.13.1** with matching dialog, file system and notification plugins.
+- **Tooling updates**, including Vite 8.4.4, plus refreshed Rust crates.
+- Copies of 1.3.2 update to it automatically.
 
-Read the [full v1.3.2 release notes](https://github.com/kilianvivien/DarkSlide/releases/tag/v1.3.2).
+Read the [full v1.3.3 release notes](https://github.com/kilianvivien/DarkSlide/releases/tag/v1.3.3).
 
 ## Run from source
 
