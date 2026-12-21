@@ -3,14 +3,14 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 import { DEFAULT_DUST_REMOVAL, FILM_PROFILES } from '../../src/constants';
-import type { ColorMatrix, DensityBalance, DustMark, FilmBaseEstimate } from '../../src/types';
+import type { ColorMatrix, DensityBalance, DustMark, FilmBaseEstimate, FilmProfile } from '../../src/types';
 import { detectDustMarks } from '../../src/utils/dustDetection';
 import { estimateFlare } from '../../src/utils/flareEstimation';
 import {
   applyCrushGuard, applyInversionStage, asCameraMeasuredBalance, composeCameraColorMatrix, computeHighlightDensity,
   computeRawDensityBalance, computeResidualBaseOffset, getFilmBaseBalance, processFloatRaster, resolveDensityInversionParams,
 } from '../../src/utils/imagePipeline';
-import { withCameraRawChannelGains } from '../../src/utils/presetRecipe';
+import { withCameraRawChannelGains, withStartupTone } from '../../src/utils/presetRecipe';
 import {
   computeBrightPercentileSample, decodeRawIpcPayload, estimateFilmBase16, estimateStartupTone,
 } from '../../src/utils/rawImport';
@@ -133,17 +133,14 @@ function describe(a: Analysis, reference: Triple | null) {
     ...(error ? { error: error.map((v) => round(v)), worst: round(Math.max(...error.map(Math.abs))), cast: round(Math.max(...error) - Math.min(...error)) } : {}) };
 }
 
-function profileFor(scan: Scan) {
-  const profile = FILM_PROFILES.find((entry) => entry.id === (scan.film === 'bw' ? 'generic-bw' : 'generic-color'))!;
-  const settings = withCameraRawChannelGains(structuredClone(profile.defaultSettings), profile);
+function profileFor(scan: Scan, profile = FILM_PROFILES.find((entry) => entry.id === (scan.film === 'bw' ? 'generic-bw' : 'generic-color'))!, raster = false) {
+  const settings = raster ? structuredClone(profile.defaultSettings) : withCameraRawChannelGains(structuredClone(profile.defaultSettings), profile);
   return { profile, settings, isColor: profile.type === 'color' };
 }
 
-function render(r: Raster, scan: Scan, a: Analysis, cameraMatrix: ColorMatrix | null) {
-  const { profile, settings, isColor } = profileFor(scan);
-  settings.exposure += a.startup.exposure;
-  settings.blackPoint += a.startup.blackPoint;
-  const small = reduceFloat(r, 6);
+function render(r: Raster, scan: Scan, a: Analysis, cameraMatrix: ColorMatrix | null, preset?: FilmProfile, small = reduceFloat(r, 6), raster = false) {
+  const { profile, settings: look, isColor } = profileFor(scan, preset, raster);
+  const settings = withStartupTone(look, profile, a.startup);
   const residual = computeResidualBaseOffset(a.preview, settings, isColor, 'negative', 'srgb', 'srgb', [1, 1, 1], a.flare, profile.id, a.base, a.balance);
   const run = (highlight: number, custom = settings) => processFloatRaster({ ...small, data: small.data.slice() }, custom, isColor, 'processed', profile.maskTuning,
     composeCameraColorMatrix(profile.colorMatrix, cameraMatrix), profile.tonalCharacter, undefined, undefined, undefined, 0, 0, highlight,
@@ -163,6 +160,24 @@ function render(r: Raster, scan: Scan, a: Analysis, cameraMatrix: ColorMatrix | 
   const at = (q: number) => Math.round(luma[Math.floor((luma.length - 1) * q)]);
   return { image: new ImageData(out, small.width, small.height), tone: { p1: at(0.01), p50: at(0.5), p99: at(0.99) } };
 }
+// How a preset opens this scan: tone, lost shadows and highlights, and the
+// colour of the middle tones (red and blue against green).
+function presetLook(image: ImageData) {
+  const luma: number[] = [];
+  const red: number[] = [];
+  const blue: number[] = [];
+  for (let i = 0; i < image.data.length; i += 4) {
+    const [r, g, b] = [image.data[i], image.data[i + 1], image.data[i + 2]];
+    const l = 0.299 * r + 0.587 * g + 0.114 * b;
+    luma.push(l);
+    if (l > 40 && l < 215) { red.push(r - g); blue.push(b - g); }
+  }
+  const at = (list: number[], q: number) => list.sort((x, y) => x - y)[Math.floor((list.length - 1) * q)] ?? 0;
+  const share = (test: (l: number) => boolean) => round((100 * luma.filter(test).length) / luma.length, 1);
+  return { crushed: share((l) => l <= 4), blown: share((l) => l >= 251), p5: Math.round(at(luma, 0.05)), p50: Math.round(at(luma, 0.5)), p95: Math.round(at(luma, 0.95)),
+    red: Math.round(at(red, 0.5)), blue: Math.round(at(blue, 0.5)) };
+}
+
 function reduceFloat(r: Raster, k: number) {
   const width = Math.floor(r.w / k);
   const height = Math.floor(r.h / k);
@@ -359,6 +374,15 @@ const manualBalance: DensityBalance | null = asCameraMeasuredBalance(computeRawD
 const picked = render(picture, scan, { ...asIs, base: manualBase, balance: manualBalance }, raw.cameraColorMatrix ?? null);
 writePng(`${outDir}/${scan.id}-reference-base.png`, picked.image);
 
+const presetSmall = reduceFloat(picture, 20);
+const presetLooks = (a: Analysis, matrix: ColorMatrix | null, raster: boolean) => Object.fromEntries(FILM_PROFILES
+  .filter((profile) => (profile.filmType ?? 'negative') === 'negative' && (profile.type === 'bw') === (scan.film === 'bw'))
+  .map((profile) => [profile.id, presetLook(render(picture, scan, a, matrix, profile, presetSmall, raster).image)]));
+const presets = presetLooks(asIs, raw.cameraColorMatrix ?? null, false);
+// The same pixels treated as a TIFF or JPEG: no camera matrix, and the film
+// balance is not marked as measured by a camera.
+const presetsAsRaster = presetLooks({ ...asIs, balance: asIs.balance && { ...asIs.balance, source: 'auto-histogram' } }, null, true);
+
 const k = 2;
 const maxRadius = DEFAULT_DUST_REMOVAL.autoMaxRadius * (3072 / 2048);
 const positive = dustPositive(picture, scan, asIs, k);
@@ -379,5 +403,5 @@ for (const sensitivity of [50, 80]) {
   }));
 }
 writeFileSync(`${outDir}/${scan.id}.json`, JSON.stringify({ id: scan.id, film: scan.film, format: scan.format, split: scan.split, note: scan.note,
-  reference, variants, tone: { auto: auto.tone, reference: picked.tone, cropped: croppedTone },
+  reference, variants, presets, presetsAsRaster, tone: { auto: auto.tone, reference: picked.tone, cropped: croppedTone },
   dust: { injected: defects.length, visible: visible.length, recall, marksOnScan: real.length, strokesOnScan: real.filter((m) => m.kind !== 'spot').length, marksAt80: detectDustMarks(positive, 80, maxRadius, 'both').length, detectMs } }, null, 1));

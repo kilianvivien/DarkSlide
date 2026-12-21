@@ -565,7 +565,7 @@ export const FILM_PROFILES: FilmProfile[] = [
     filmType: 'negative',
     category: 'Ilford',
     description: 'Ultra high-speed B&W with dramatic contrast and punchy tones.',
-    defaultSettings: createDefaultSettings({ saturation: 0, contrast: 40, highlightProtection: 18, blackPoint: 18, whitePoint: 240 }),
+    defaultSettings: createDefaultSettings({ saturation: 0, contrast: 40, highlightProtection: 18, blackPoint: 12, whitePoint: 240 }),
     tonalCharacter: TONAL_CHARACTERS['delta-3200'],
   }),
   createBuiltinProfile({
@@ -1105,7 +1105,7 @@ export const FILM_PROFILES: FilmProfile[] = [
     filmType: 'negative',
     category: 'Kodak',
     description: 'Push-friendly high-speed Kodak B&W profile for low light with strong mids and protected highlights.',
-    defaultSettings: createDefaultSettings({ saturation: 0, contrast: 39, highlightProtection: 20, blackPoint: 17, whitePoint: 240 }),
+    defaultSettings: createDefaultSettings({ saturation: 0, contrast: 39, highlightProtection: 20, blackPoint: 12, whitePoint: 240 }),
     tonalCharacter: TONAL_CHARACTERS['ektapan-p3200'],
   }),
   createBuiltinProfile({

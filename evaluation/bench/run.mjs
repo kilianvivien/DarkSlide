@@ -41,6 +41,28 @@ if (failures.length) { console.error(failures.join('\n')); process.exitCode = 1;
 
 const results = chosen.map((scan) => `${out}/${scan.id}.json`).filter(existsSync).map((path) => JSON.parse(readFileSync(path, 'utf8')));
 const percent = (a, b) => (b ? `${Math.round((100 * a) / b)}% (${a}/${b})` : 'n/a');
+// Applying a built-in preset must not undo the automatic conversion. Compares
+// each preset with the generic one on the same scans; returns what is wrong.
+// Effect films are meant to shift colour.
+const EFFECT_FILMS = new Set(['harman-red-125', 'lomo-redscale-xr']);
+const checkPresets = (key) => ['color', 'bw'].flatMap((film) => {
+  const set = results.filter((r) => r.film === film);
+  if (set.length === 0) return [];
+  const change = (id, value) => set.map((r) => r[key][id][value] - r[key][`generic-${film}`][value]);
+  const median = (list) => list.sort((a, b) => a - b)[list.length >> 1];
+  return Object.keys(set[0][key]).flatMap((id) => {
+    const problems = [];
+    const darker = Math.min(...change(id, 'p50'));
+    const crushed = Math.max(...change(id, 'crushed'));
+    const blown = Math.max(...change(id, 'blown'));
+    const [red, blue] = [median(change(id, 'red')), median(change(id, 'blue'))];
+    if (darker < -10) problems.push(`middle tone ${darker}`);
+    if (crushed > 4.5) problems.push(`lost shadows +${crushed.toFixed(1)}%`);
+    if (blown > 1) problems.push(`lost highlights +${blown.toFixed(1)}%`);
+    if (!EFFECT_FILMS.has(id) && Math.max(Math.abs(red), Math.abs(blue)) > 20) problems.push(`colour shift red ${red} blue ${blue}`);
+    return problems.length ? [`${id}: ${problems.join(', ')}`] : [];
+  });
+});
 const summarise = (set) => {
   const over = (variant, test) => { const all = set.map((r) => r.variants[variant]); return percent(all.filter(test).length, all.length); };
   const recall = (level, kind) => { const all = set.map((r) => r.dust.recall[level][kind]); return percent(all.reduce((s, v) => s + v[0], 0), all.reduce((s, v) => s + v[1], 0)); };
@@ -57,7 +79,9 @@ const summarise = (set) => {
     'marks on the untouched scans at 50 / 80': `${total('marksOnScan')} / ${total('marksAt80')}`,
   };
 };
-const summary = { tune: summarise(results.filter((r) => r.split === 'tune')), 'held-out': summarise(results.filter((r) => r.split === 'held-out')), all: summarise(results) };
+const presetProblems = checkPresets('presets');
+const rasterProblems = checkPresets('presetsAsRaster');
+const summary = { presets: { 'undo the conversion on RAW': presetProblems, 'undo it on TIFF and JPEG': rasterProblems }, tune: summarise(results.filter((r) => r.split === 'tune')), 'held-out': summarise(results.filter((r) => r.split === 'held-out')), all: summarise(results) };
 writeFileSync(`${out}/summary.json`, `${JSON.stringify(summary, null, 1)}\n`);
 writeFileSync(`${out}/report.html`, `<!doctype html><meta charset="utf-8"><title>DarkSlide bench: ${name}</title>
 <style>body{font:14px system-ui;background:#222;color:#ddd;margin:24px}table{border-collapse:collapse}td,th{padding:4px 10px;text-align:left;border-bottom:1px solid #444}img{max-width:30vw;max-height:420px}figure{display:inline-block;margin:4px}</style>
@@ -65,3 +89,4 @@ writeFileSync(`${out}/report.html`, `<!doctype html><meta charset="utf-8"><title
 ${results.map((r) => `<h2>${r.id} (${r.film}, ${r.format}, ${r.split})</h2>${[['auto', 'Automatic'], ['reference-base', 'Reference film base'], ['cropped', 'Automatic, picture only']].map(([key, label]) => `<figure><img loading="lazy" src="${r.id}-${key}.png"><figcaption>${label}</figcaption></figure>`).join('')}`).join('')}`);
 console.log(JSON.stringify(summary, null, 1));
 console.log(`Report: ${out}/report.html`);
+if (presetProblems.length) process.exitCode = 1;
