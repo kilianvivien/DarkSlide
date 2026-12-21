@@ -154,4 +154,16 @@ describe('resolveProfileApplication', () => {
     expect(applied.labStyleId).toBeNull();
     expect(resolveProfileApplication({ ...profile, labStyleId }, makeDocument(colorProfile)).labStyleId).toBe(labStyleId);
   });
+
+  it('adds the fitted starting tone to built-in negative presets only', () => {
+    const document = { ...makeDocument(colorProfile), startupTone: { exposure: 22, blackPoint: 9 } };
+    const builtIn = buildProfileSettingsForDocument(colorProfile, document);
+    expect(builtIn.exposure).toBe(colorProfile.defaultSettings.exposure + 22);
+    expect(builtIn.blackPoint).toBe(colorProfile.defaultSettings.blackPoint + 9);
+
+    const saved = buildProfileSettingsForDocument({ ...colorProfile, id: 'custom-look' }, document);
+    expect(saved.exposure).toBe(colorProfile.defaultSettings.exposure);
+    const slide = buildProfileSettingsForDocument({ ...colorProfile, filmType: 'slide' }, document);
+    expect(slide.exposure).toBe(colorProfile.defaultSettings.exposure);
+  });
 });

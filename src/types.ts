@@ -457,6 +457,11 @@ export interface SourceMetadata {
   nativePath?: string | null;
 }
 
+export interface StartupTone {
+  exposure: number;
+  blackPoint: number;
+}
+
 export interface DecodedImage {
   metadata: SourceMetadata;
   previewLevels: PreviewLevel[];
@@ -464,10 +469,11 @@ export interface DecodedImage {
   estimatedFilmBaseSample?: FilmBaseSample | null;
   estimatedFilmBase?: FilmBaseEstimate | null;
   estimatedDensityBalance?: DensityBalance | null;
+  // Starting values fitted to this negative, added to the preset's own.
+  startupTone?: StartupTone;
   rawImport?: {
     flatField: 'off' | 'applied' | 'camera-mismatch';
     filmBase: FilmBaseEstimate | null;
-    startupExposure: number;
     timings?: { nativeMs: number; flatFieldMs: number; preparationMs: number; workerDecodeMs: number };
   };
 }
@@ -495,6 +501,7 @@ export interface WorkspaceDocument {
   estimatedFilmBaseSample?: FilmBaseSample | null;
   estimatedFilmBase?: FilmBaseEstimate | null;
   estimatedDensityBalance?: DensityBalance | null;
+  startupTone?: StartupTone | null;
   lightSourceId?: string | null;
   cropSource?: CropSource | null;
   rawImportProfile?: FilmProfile | null;

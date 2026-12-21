@@ -15,22 +15,25 @@ function createSolidImage(width: number, height: number, rgb: [number, number, n
 }
 
 describe('estimateFlare', () => {
-  it('returns the same values for a uniform image', () => {
+  it('reports no flare when nothing opaque is in view', () => {
     const pixels = createSolidImage(16, 16, [100, 80, 60]);
-    expect(estimateFlare(pixels, 16, 16)).toEqual([100, 80, 60]);
+    pixels.set([40, 36, 28, 255], 0);
+    pixels.set([40, 36, 28, 255], 4);
+    expect(estimateFlare(pixels, 16, 16)).toEqual([0, 0, 0]);
+    expect(estimateFlare(pixels, 16, 16, { r: 120, g: 118, b: 104 })).toEqual([0, 0, 0]);
   });
 
-  it('tracks the dark floor near the 0.5 percentile', () => {
+  it('reads the level of an opaque holder', () => {
     const pixels = createSolidImage(10, 10, [200, 180, 160]);
 
     for (let pixel = 0; pixel < 1; pixel += 1) {
       const offset = pixel * 4;
-      pixels[offset] = 10;
+      pixels[offset] = 4;
       pixels[offset + 1] = 5;
       pixels[offset + 2] = 3;
     }
 
-    expect(estimateFlare(pixels, 10, 10)).toEqual([10, 5, 3]);
+    expect(estimateFlare(pixels, 10, 10)).toEqual([4, 5, 3]);
   });
 
   it('returns zeros for a black image', () => {

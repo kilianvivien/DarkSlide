@@ -88,7 +88,7 @@ import {
 } from './workerGeometryCache';
 import { sampleCubeLut } from './cubeLut';
 import { clamp } from './math';
-import { applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, estimateRawStartupExposure, computeBrightPercentileSample, estimateFilmBase, mirrorFromExifOrientation } from './rawImport';
+import { applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, estimateStartupTone, computeBrightPercentileSample, estimateFilmBase, mirrorFromExifOrientation } from './rawImport';
 import { usesColorChannelPipeline } from './pipelineIntent';
 import { encodeExportRaster } from './exportEncoder';
 import {
@@ -1087,7 +1087,14 @@ function handleDetectFrame(documentId: string) {
 function handleComputeFlare(documentId: string) {
   const start = performance.now();
   const preview = readAnalysisPreview(documentId);
-  const flare = estimateFlare(preview.data, preview.width, preview.height);
+  const document = getStoredDocument(documentId);
+  const flare = estimateFlare(
+    preview.data,
+    preview.width,
+    preview.height,
+    document.estimatedFilmBase?.sample ?? null,
+    resolveStoredInputProfileId(document, 'auto', 'srgb'),
+  );
   const durationMs = performance.now() - start;
   void durationMs;
   return flare;
@@ -1324,10 +1331,9 @@ async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
     const flatField = applyFlatFieldToRawResult(raw, payload.rawFlatField ?? null);
     const flatFieldMs = performance.now() - startedAt;
     const prepared = createWorkerDecodeRequestFromRaw(payload.documentId, payload.fileName, payload.size, raw, true);
-    const startupExposure = estimateRawStartupExposure(raw.data, raw.width, raw.height, 65535, prepared.precomputedFilmBase ?? null);
     const preparedAt = performance.now();
     const decoded = await handleDecode({ ...prepared, displayScaleFactor: payload.displayScaleFactor });
-    return { ...decoded, rawImport: { flatField, filmBase: prepared.precomputedFilmBase ?? null, startupExposure,
+    return { ...decoded, rawImport: { flatField, filmBase: prepared.precomputedFilmBase ?? null,
       timings: { nativeMs: payload.rawNativeMs ?? 0, flatFieldMs, preparationMs: preparedAt - startedAt - flatFieldMs, workerDecodeMs: performance.now() - preparedAt } } } satisfies DecodedImage;
   }
   if (payload.mime === 'image/x-raw-rgba') {
@@ -1412,6 +1418,9 @@ async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
 
     return {
       metadata,
+      startupTone: highDepthSource
+        ? estimateStartupTone(highDepthSource.data, width, height, 3, 65535, estimatedFilmBase, sourceProfile)
+        : estimateStartupTone(imageData.data, width, height, 4, 255, estimatedFilmBase, sourceProfile),
       previewLevels: previewStore.map((preview) => preview.level),
       estimatedFlare,
       estimatedFilmBaseSample,
@@ -1523,9 +1532,11 @@ async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
   });
 
   const estimatedFlare = handleComputeFlare(payload.documentId);
+  const tonePreview = readAnalysisPreview(payload.documentId);
 
   return {
     metadata,
+    startupTone: estimateStartupTone(tonePreview.data, tonePreview.width, tonePreview.height, 4, 255, estimatedFilmBase, sourceProfile),
     previewLevels: previewStore.map((preview) => preview.level),
     estimatedFlare,
     estimatedFilmBaseSample,

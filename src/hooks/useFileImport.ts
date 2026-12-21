@@ -23,7 +23,7 @@ import { appendDiagnostic } from '../utils/diagnostics';
 import { pushToast } from '../utils/toastStore';
 import { addRecentFile } from '../utils/recentFilesStore';
 import { getFileExtension, sanitizeFilenameBase } from '../utils/imagePipeline';
-import { withCameraRawChannelGains } from '../utils/presetRecipe';
+import { withCameraRawChannelGains, withStartupTone } from '../utils/presetRecipe';
 import { AUTO_APPLY_NONE_PRESET_ID, loadPreferences } from '../utils/preferenceStore';
 import { confirmRestoreSidecar, isDesktopShell, readTextFileByPath } from '../utils/fileBridge';
 import {
@@ -378,7 +378,8 @@ export function useFileImport({
             estimatedFilmBaseEstimate ?? estimatedFilmBase,
           )), rawStartupProfile);
           if ((rawStartupProfile.filmType ?? 'negative') === 'negative') {
-            rawStartupSettings.exposure += decoded.rawImport?.startupExposure ?? 0;
+            rawStartupSettings.exposure += decoded.startupTone?.exposure ?? 0;
+            rawStartupSettings.blackPoint += decoded.startupTone?.blackPoint ?? 0;
           }
           if (preferredImportProfile) {
             const preferredSettings = withCameraRawChannelGains(
@@ -386,7 +387,7 @@ export function useFileImport({
               activeImportProfile,
             );
             initialSettings = {
-              ...preferredSettings,
+              ...withStartupTone(preferredSettings, activeImportProfile, decoded.startupTone),
               rotation: rotationFromExifOrientation(rawResult.orientation),
             };
           } else {
@@ -483,6 +484,7 @@ export function useFileImport({
             rotation: rotationFromMetadata,
           };
         }
+        initialSettings = withStartupTone(initialSettings, activeImportProfile, decoded.startupTone);
       }
 
       if (importSession !== importSessionRef.current || activeDocumentIdRef.current !== documentId) {
@@ -560,6 +562,7 @@ export function useFileImport({
         estimatedFilmBaseSample: decoded.estimatedFilmBaseSample ?? null,
         estimatedFilmBase: decoded.estimatedFilmBase ?? null,
         estimatedDensityBalance: decoded.estimatedDensityBalance ?? null,
+        startupTone: decoded.startupTone ?? null,
         lightSourceId: resolveLightSourceIdForProfile(
           restoredProfile,
           activeSidecar && activeSidecar.lightSourceProfileId !== undefined

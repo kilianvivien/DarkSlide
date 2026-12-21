@@ -12,7 +12,7 @@ import {
 } from '../../src/utils/imagePipeline';
 import { withCameraRawChannelGains } from '../../src/utils/presetRecipe';
 import {
-  computeBrightPercentileSample, decodeRawIpcPayload, estimateFilmBase16, estimateRawStartupExposure,
+  computeBrightPercentileSample, decodeRawIpcPayload, estimateFilmBase16, estimateStartupTone,
 } from '../../src/utils/rawImport';
 
 type Box = [number, number, number, number];
@@ -93,12 +93,12 @@ function analyse(r: Raster) {
   const raw = estimateFilmBase16(r.d, r.w, r.h);
   const preview = reduce(r, Math.max(1, Math.round(Math.max(r.w, r.h) / 512)));
   const flarePreview = reduce(r, Math.max(1, Math.round(Math.max(r.w, r.h) / 1024)));
-  const flare = estimateFlare(flarePreview.data, flarePreview.width, flarePreview.height);
-  if (!raw) return { base: null, balance: null, flare, exposure: 0, preview: flarePreview };
+  if (!raw) return { base: null, balance: null, flare: [0, 0, 0] as Triple, startup: { exposure: 0, blackPoint: 0 }, preview: flarePreview };
   const guarded = applyCrushGuard(raw, preview, computeBrightPercentileSample(preview.data, preview.width, preview.height, 4),
     computeRawDensityBalance(r.d, r.w, r.h, raw.sample), 'srgb');
+  const flare = estimateFlare(flarePreview.data, flarePreview.width, flarePreview.height, guarded.estimate.sample);
   return { base: guarded.estimate, balance: asCameraMeasuredBalance(guarded.densityBalance), flare,
-    exposure: estimateRawStartupExposure(r.d, r.w, r.h, 65535, raw), preview: flarePreview };
+    startup: estimateStartupTone(r.d, r.w, r.h, 3, 65535, guarded.estimate), preview: flarePreview };
 }
 type Analysis = ReturnType<typeof analyse>;
 
@@ -128,7 +128,7 @@ function describe(a: Analysis, reference: Triple | null) {
   if (!a.base) return { source: 'none' };
   const code = [a.base.sample.r, a.base.sample.g, a.base.sample.b] as Triple;
   const error = reference ? code.map((v, c) => density(v) - reference[c]) : null;
-  return { base: code, source: a.base.source, confidence: round(a.base.confidence, 2), flare: a.flare, exposure: a.exposure,
+  return { base: code, source: a.base.source, confidence: round(a.base.confidence, 2), flare: a.flare, startup: a.startup,
     balance: a.balance && [round(a.balance.scaleR), round(a.balance.scaleB), a.balance.source],
     ...(error ? { error: error.map((v) => round(v)), worst: round(Math.max(...error.map(Math.abs))), cast: round(Math.max(...error) - Math.min(...error)) } : {}) };
 }
@@ -141,7 +141,8 @@ function profileFor(scan: Scan) {
 
 function render(r: Raster, scan: Scan, a: Analysis, cameraMatrix: ColorMatrix | null) {
   const { profile, settings, isColor } = profileFor(scan);
-  settings.exposure += a.exposure;
+  settings.exposure += a.startup.exposure;
+  settings.blackPoint += a.startup.blackPoint;
   const small = reduceFloat(r, 6);
   const residual = computeResidualBaseOffset(a.preview, settings, isColor, 'negative', 'srgb', 'srgb', [1, 1, 1], a.flare, profile.id, a.base, a.balance);
   const run = (highlight: number, custom = settings) => processFloatRaster({ ...small, data: small.data.slice() }, custom, isColor, 'processed', profile.maskTuning,
@@ -337,13 +338,16 @@ const [fx0, fy0, fx1, fy1] = scan.frame.map((v) => v * 12);
 const margin = 60;
 const boxes: Record<string, Box> = { 'trim-3%': [0.03, 0.03, 0.97, 0.97].map((v, i) => Math.round(v * (i % 2 ? full.h : full.w))) as Box, 'picture-only': [fx0 + margin, fy0 + margin, fx1 - margin, fy1 - margin] };
 let picture = full;
+let croppedTone = null;
 for (const [name, box] of Object.entries(boxes)) {
   const cut = crop(full, ...box);
   const a = analyse(cut);
   variants[name] = { baseVisible: inside(...box), ...describe(a, reference.density) };
   if (name === 'picture-only') {
     picture = cut;
-    writePng(`${outDir}/${scan.id}-cropped.png`, render(cut, scan, a, raw.cameraColorMatrix ?? null).image);
+    const cropped = render(cut, scan, a, raw.cameraColorMatrix ?? null);
+    croppedTone = cropped.tone;
+    writePng(`${outDir}/${scan.id}-cropped.png`, cropped.image);
   }
 }
 
@@ -375,5 +379,5 @@ for (const sensitivity of [50, 80]) {
   }));
 }
 writeFileSync(`${outDir}/${scan.id}.json`, JSON.stringify({ id: scan.id, film: scan.film, format: scan.format, split: scan.split, note: scan.note,
-  reference, variants, tone: { auto: auto.tone, reference: picked.tone },
+  reference, variants, tone: { auto: auto.tone, reference: picked.tone, cropped: croppedTone },
   dust: { injected: defects.length, visible: visible.length, recall, marksOnScan: real.length, strokesOnScan: real.filter((m) => m.kind !== 'spot').length, marksAt80: detectDustMarks(positive, 80, maxRadius, 'both').length, detectMs } }, null, 1));

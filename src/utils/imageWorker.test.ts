@@ -4,7 +4,7 @@ import type { DustMark, ExportResult, AutoAnalyzeResult, ColorProfileId, Convers
 import { rawIpcPayload } from '../test/rawIpcPayload';
 import { tiffFile } from '../test/tiffFile';
 import { decodeTiffRaster } from './tiff';
-import { applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, estimateRawStartupExposure } from './rawImport';
+import { applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, estimateStartupTone } from './rawImport';
 import { applyDustRemoval } from './dustRemoval';
 import { neutralWhiteBalance } from './autoAnalysis';
 import type { WorkerMessage, WorkerResponse } from './workerProtocol';
@@ -91,7 +91,7 @@ describe('worker conversion analysis consistency', () => {
     const prepared = createWorkerDecodeRequestFromRaw('binary', 'scan.nef', 100, reference);
     const decoded = await request<DecodedImage>({ type: 'decode', payload: { documentId: 'binary', buffer, fileName: 'scan.nef', mime: 'image/x-raw-ipc', size: 100, rawFlatField: flatField, rawNativeMs: 10 } });
     expect(decoded.rawImport).toMatchObject({ flatField: 'applied', filmBase: prepared.precomputedFilmBase, timings: { nativeMs: 10 } });
-    expect(decoded.rawImport!.startupExposure).toBe(estimateRawStartupExposure(reference.data, size, size, 65535, prepared.precomputedFilmBase ?? null));
+    expect(decoded.startupTone).toEqual(estimateStartupTone(reference.data, size, size, 3, 65535, prepared.precomputedFilmBase ?? null));
     const sampled = await request<FilmBaseSample>({ type: 'sample-film-base', payload: { documentId: 'binary', settings: createDefaultSettings(), targetMaxDimension: 1024, x: 0.5, y: 0.5 } });
     expect(sampled.r).toBe(Math.round(reference.data[0] / 257));
     expect(buffer.byteLength).toBe(68 + size * size * 6);

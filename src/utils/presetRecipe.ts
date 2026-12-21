@@ -1,5 +1,5 @@
 import { createDefaultSettings, FILM_PROFILES, FILM_STOCK_DENSITY_PRESETS, resolveLightSourceIdForProfile } from '../constants';
-import type { ConversionSettings, FilmProfile, ScannerType, WorkspaceDocument } from '../types';
+import type { ConversionSettings, FilmProfile, ScannerType, StartupTone, WorkspaceDocument } from '../types';
 import { isRawWorkspaceDocument } from './pipelineIntent';
 
 export function preserveProfileCalibration(settings: ConversionSettings, profile: FilmProfile): ConversionSettings {
@@ -26,11 +26,22 @@ export function withCameraRawChannelGains(settings: ConversionSettings, profile:
   return { ...settings, redBalance: 1, greenBalance: 1, blueBalance: 1 };
 }
 
+// Adds the exposure and black point fitted to this negative to a built-in
+// preset. A preset the user saved is applied exactly as saved, and a LUT does
+// its own conversion.
+export function withStartupTone(settings: ConversionSettings, profile: FilmProfile, tone: StartupTone | null | undefined): ConversionSettings {
+  if (!tone || !BUILTIN_PROFILE_IDS.has(profile.id) || profile.lut || (profile.filmType ?? 'negative') !== 'negative') {
+    return settings;
+  }
+  return { ...settings, exposure: settings.exposure + tone.exposure, blackPoint: settings.blackPoint + tone.blackPoint };
+}
+
 export function buildProfileSettingsForDocument(profile: FilmProfile, document: WorkspaceDocument | null) {
   const rawProfile = document?.rawImportProfile;
   const isRawStartup = Boolean(rawProfile && profile.id === rawProfile.id);
   let next = createDefaultSettings(structuredClone(isRawStartup ? rawProfile!.defaultSettings : profile.defaultSettings));
 
+  if (!isRawStartup) next = withStartupTone(next, profile, document?.startupTone);
   if (document && isRawWorkspaceDocument(document) && !isRawStartup) {
     next = withCameraRawChannelGains(next, profile);
     // An automatic estimate stays in worker analysis, with its confidence.

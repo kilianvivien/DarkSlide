@@ -1,6 +1,6 @@
-import { DENSITY_TO_POSITIVE_GAMMA, FILM_BASE_CONFIDENCE, MAX_HIGH_DEPTH_RAW_PIXELS, RAW_EXTENSIONS } from '../constants';
-import { ColorMatrix, ConversionSettings, DecodeRequest, FilmBaseEstimate, FilmBaseSample, FilmProfile, RawDecodeResult } from '../types';
-import { decodeProfileChannel, getColorProfileIdFromName } from './colorProfiles';
+import { createDefaultSettings, DENSITY_TO_POSITIVE_GAMMA, FILM_BASE_CONFIDENCE, MAX_HIGH_DEPTH_RAW_PIXELS, RAW_EXTENSIONS } from '../constants';
+import { ColorMatrix, ConversionSettings, DecodeRequest, FilmBaseEstimate, FilmBaseSample, FilmProfile, InputProfileSpec, RawDecodeResult, StartupTone } from '../types';
+import { decodeProfileChannel, encodeProfileChannel, getColorProfileIdFromName } from './colorProfiles';
 import { applyFlatField, type FlatFieldProfile } from './flatField';
 import { clamp } from './math';
 import { findFilmBase, type PixelBox } from './filmBaseFinder';
@@ -375,55 +375,97 @@ export function buildRawInitialSettings(
   } satisfies ConversionSettings;
 }
 
-// Where the 99th percentile of the frame's green positive should land
-// before the tone stage (about 205/255 after the default levels and
-// contrast), and how far the starting exposure may move to get there.
-const RAW_STARTUP_EXPOSURE_TARGET = 195 / 255;
-const RAW_STARTUP_EXPOSURE_MAX = 20;
-const RAW_STARTUP_EXPOSURE_MARGIN = 0.15;
-const RAW_STARTUP_EXPOSURE_SAMPLES = 40_000;
+const NEUTRAL_STARTUP_TONE: StartupTone = { exposure: 0, blackPoint: 0 };
+// Where the picture's 1st and 99th percentile should land after exposure and
+// levels, before the preset's own contrast and shoulder.
+const STARTUP_SHADOW = 0.08;
+const STARTUP_HIGHLIGHT = 0.82;
+// Limits keep a foggy morning foggy and a night scene dark. Well-exposed
+// negatives need up to about 30; only thin ones reach further.
+const STARTUP_EXPOSURE_RANGE = [-10, 60] as const;
+const STARTUP_BLACK_POINT_MAX = 40;
+const STARTUP_SAMPLES = 60_000;
+const HOLDER_STEP = 2.2;
+const CLEAR_FILM_STEP = 0.03;
 
-// The positive's brightness follows the negative's density range, so a thin
-// negative starts dim (real NEFs rendered their highlights at 133-169/255).
-// Suggest the exposure that puts the frame's bright end near the target,
-// measured on the green density the inversion builds the positive from
-// (green carries most of the luminance and no per-channel balance). The
-// central region keeps the rebate and holder out of the percentile. Only
-// ever brightens, and stays at 0 without a trusted base.
-export function estimateRawStartupExposure(
-  rgb: ArrayLike<number>,
+// Fits the starting exposure and black point to the density range of the
+// picture, measured on green: it carries most of the brightness and is the
+// channel the others are balanced to. Clear film, bare light and the holder
+// are left out. Only starting values are chosen, so every one can be changed.
+export function estimateStartupTone(
+  pixels: ArrayLike<number>,
   width: number,
   height: number,
+  stride: 3 | 4,
   channelMax: number,
-  estimatedFilmBase: FilmBaseSample | FilmBaseEstimate | null,
-) {
-  if (!estimatedFilmBase || width <= 0 || height <= 0) return 0;
-  const estimate = 'sample' in estimatedFilmBase ? estimatedFilmBase : null;
-  if (estimate && (estimate.source === 'low-confidence' || estimate.confidence < FILM_BASE_CONFIDENCE.reject)) return 0;
-  const sample = estimate ? estimate.sample : estimatedFilmBase as FilmBaseSample;
-  const baseG = clamp(decodeProfileChannel('srgb', sample.g / 255), 1e-6, 1);
-  const floorG = baseG * 1e-3;
-
-  const x0 = Math.floor(width * RAW_STARTUP_EXPOSURE_MARGIN);
-  const x1 = Math.ceil(width * (1 - RAW_STARTUP_EXPOSURE_MARGIN));
-  const y0 = Math.floor(height * RAW_STARTUP_EXPOSURE_MARGIN);
-  const y1 = Math.ceil(height * (1 - RAW_STARTUP_EXPOSURE_MARGIN));
-  const step = Math.max(1, Math.round(Math.sqrt(((x1 - x0) * (y1 - y0)) / RAW_STARTUP_EXPOSURE_SAMPLES)));
-  const densities: number[] = [];
-  for (let y = y0; y < y1; y += step) {
-    for (let x = x0; x < x1; x += step) {
-      const g = decodeProfileChannel('srgb', (rgb[(y * width + x) * 3 + 1] ?? 0) / channelMax);
-      if (g < floorG) continue;
-      densities.push(Math.max(0, -Math.log10(g / baseG)));
+  estimatedFilmBase: FilmBaseEstimate | null,
+  profileId: InputProfileSpec = 'srgb',
+): StartupTone {
+  if (!estimatedFilmBase || width <= 0 || height <= 0
+    || estimatedFilmBase.source === 'low-confidence' || estimatedFilmBase.confidence < FILM_BASE_CONFIDENCE.reject) {
+    return NEUTRAL_STARTUP_TONE;
+  }
+  const baseG = clamp(decodeProfileChannel(profileId, estimatedFilmBase.sample.g / 255), 1e-6, 1);
+  const step = Math.max(1, Math.round(Math.sqrt((width * height) / STARTUP_SAMPLES)));
+  const columns = Math.floor((width - 1) / step) + 1;
+  const rows = Math.floor((height - 1) / step) + 1;
+  const densities = new Float32Array(columns * rows);
+  const filmInColumn = new Uint32Array(columns);
+  const filmInRow = new Uint32Array(rows);
+  for (let row = 0; row < rows; row += 1) {
+    for (let column = 0; column < columns; column += 1) {
+      const light = decodeProfileChannel(profileId, pixels[(row * step * width + column * step) * stride + 1] / channelMax);
+      const density = -Math.log10(Math.max(light, 1e-6) / baseG);
+      densities[row * columns + column] = density;
+      if (density < HOLDER_STEP) {
+        filmInColumn[column] += 1;
+        filmInRow[row] += 1;
+      }
     }
   }
-  if (densities.length < 100) return 0;
-  densities.sort((left, right) => left - right);
-  const highDensity = densities[Math.min(densities.length - 1, Math.floor(densities.length * 0.99))];
-  const positive = 1 - 10 ** (-highDensity / DENSITY_TO_POSITIVE_GAMMA);
-  if (positive <= 0) return 0;
-  const gain = decodeProfileChannel('srgb', RAW_STARTUP_EXPOSURE_TARGET) / decodeProfileChannel('srgb', positive);
-  return clamp(Math.round(EXPOSURE_UNITS_PER_STOP * Math.log2(gain)), 0, RAW_STARTUP_EXPOSURE_MAX);
+  const extent = (counts: Uint32Array) => {
+    const enough = counts.reduce((most, count) => Math.max(most, count), 0) * 0.6;
+    const first = counts.findIndex((count) => count >= enough);
+    let last = counts.length - 1;
+    while (last > first && counts[last] < enough) last -= 1;
+    const margin = (last - first + 1) * 0.06;
+    return [Math.ceil(first + margin), Math.floor(last - margin)];
+  };
+  const [left, right] = extent(filmInColumn);
+  const [top, bottom] = extent(filmInRow);
+  const picture: number[] = [];
+  for (let row = top; row <= bottom; row += 1) {
+    for (let column = left; column <= right; column += 1) {
+      const density = densities[row * columns + column];
+      if (density > CLEAR_FILM_STEP && density < HOLDER_STEP) picture.push(density);
+    }
+  }
+  if (picture.length < 100) return NEUTRAL_STARTUP_TONE;
+  picture.sort((first, second) => first - second);
+  const positiveAt = (share: number) => (
+    1 - 10 ** (-picture[Math.floor((picture.length - 1) * share)] / DENSITY_TO_POSITIVE_GAMMA)
+  );
+  const shadow = decodeProfileChannel('srgb', positiveAt(0.01));
+  const highlight = decodeProfileChannel('srgb', positiveAt(0.99));
+  if (highlight <= 0) return NEUTRAL_STARTUP_TONE;
+
+  const { blackPoint: defaultBlack, whitePoint: defaultWhite } = createDefaultSettings();
+  let exposure = 0;
+  let blackPoint = 0;
+  // Raising the black point lowers the highlights a little and the other way
+  // round, so settle the two together.
+  for (let pass = 0; pass < 4; pass += 1) {
+    const black = (defaultBlack + blackPoint) / 255;
+    const target = black + STARTUP_HIGHLIGHT * (defaultWhite / 255 - black);
+    exposure = clamp(
+      EXPOSURE_UNITS_PER_STOP * Math.log2(decodeProfileChannel('srgb', target) / highlight),
+      ...STARTUP_EXPOSURE_RANGE,
+    );
+    const shadowLevel = encodeProfileChannel('srgb', shadow * 2 ** (exposure / EXPOSURE_UNITS_PER_STOP));
+    const wanted = (shadowLevel - STARTUP_SHADOW * (defaultWhite / 255)) / (1 - STARTUP_SHADOW);
+    blackPoint = clamp(wanted * 255 - defaultBlack, 0, STARTUP_BLACK_POINT_MAX);
+  }
+  return { exposure: Math.round(exposure), blackPoint: Math.round(blackPoint) };
 }
 
 export function createRawImportProfile(baseProfile: FilmProfile, settings: ConversionSettings): FilmProfile {
