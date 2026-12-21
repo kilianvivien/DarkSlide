@@ -81,7 +81,7 @@ import { extractExifMetadata, extractRasterColorProfile } from './imageMetadata'
 import { detectDustMarks } from './dustDetection';
 import { detectFrame } from './frameDetection';
 import { estimateFlare } from './flareEstimation';
-import { applyDustRemoval } from './dustRemoval';
+import { applyDustRemoval, applyDustRemoval16 } from './dustRemoval';
 import { projectDustMarkFromTransformedSpace } from './dustGeometry';
 import {
   prepareGeometryCacheEntry,
@@ -105,7 +105,7 @@ interface StoredPreview {
   fitted?: boolean;
 }
 
-interface HighDepthRawSource {
+interface HighDepthSource {
   width: number;
   height: number;
   data: Uint16Array;
@@ -116,7 +116,7 @@ interface HighDepthRawSource {
 interface StoredDocument {
   metadata: SourceMetadata;
   sourceCanvas: OffscreenCanvas;
-  highDepthRawSource?: HighDepthRawSource;
+  highDepthSource?: HighDepthSource;
   previews: StoredPreview[];
   rotationCache: Map<string, OffscreenCanvas>;
   cropCache: Map<string, StoredTileJob>;
@@ -322,8 +322,12 @@ function decodeTiff(buffer: ArrayBuffer) {
 
   const imageData = new ImageData(data, width, height);
   ctx.putImageData(imageData, 0, 0);
+  const highDepthSource: HighDepthSource | undefined = decoded.rgb16
+    ? { width, height, data: decoded.rgb16, bitDepth: 16, transfer: 'srgb' }
+    : undefined;
   return {
     canvas,
+    highDepthSource,
     orientation: decoded.orientation,
     iccProfile: decoded.iccProfile,
   };
@@ -697,7 +701,7 @@ function handleConversionAnalysis(payload: ConversionAnalysisRequest): Conversio
   };
 }
 
-function mirrorHighDepthRawSource(source: HighDepthRawSource): HighDepthRawSource {
+function mirrorHighDepthSource(source: HighDepthSource): HighDepthSource {
   const data = new Uint16Array(source.data.length);
   for (let y = 0; y < source.height; y += 1) {
     for (let x = 0; x < source.width; x += 1) {
@@ -711,7 +715,7 @@ function mirrorHighDepthRawSource(source: HighDepthRawSource): HighDepthRawSourc
   return { ...source, data };
 }
 
-function sampleHighDepthRaw(source: HighDepthRawSource, x: number, y: number, channel: number) {
+function sampleHighDepth(source: HighDepthSource, x: number, y: number, channel: number) {
   if (x < 0 || y < 0 || x > source.width - 1 || y > source.height - 1) {
     return 0;
   }
@@ -728,7 +732,7 @@ function sampleHighDepthRaw(source: HighDepthRawSource, x: number, y: number, ch
   return top * (1 - fy) + bottom * fy;
 }
 
-function transformHighDepthRawSource(source: HighDepthRawSource, settings: ConversionSettings) {
+function transformHighDepthSource(source: HighDepthSource, settings: ConversionSettings) {
   const rotation = settings.rotation + settings.levelAngle;
   const { width: rotatedWidth, height: rotatedHeight } = getTransformedDimensions(
     source.width,
@@ -753,9 +757,9 @@ function transformHighDepthRawSource(source: HighDepthRawSource, settings: Conve
       const sourceX = cosine * rotatedX + sine * rotatedY + source.width / 2 - 0.5;
       const sourceY = -sine * rotatedX + cosine * rotatedY + source.height / 2 - 0.5;
       const targetIndex = (y * cropBounds.width + x) * 3;
-      data[targetIndex] = sampleHighDepthRaw(source, sourceX, sourceY, 0);
-      data[targetIndex + 1] = sampleHighDepthRaw(source, sourceX, sourceY, 1);
-      data[targetIndex + 2] = sampleHighDepthRaw(source, sourceX, sourceY, 2);
+      data[targetIndex] = sampleHighDepth(source, sourceX, sourceY, 0);
+      data[targetIndex + 1] = sampleHighDepth(source, sourceX, sourceY, 1);
+      data[targetIndex + 2] = sampleHighDepth(source, sourceX, sourceY, 2);
     }
   }
 
@@ -886,7 +890,7 @@ function estimateMemoryBytes() {
 
   for (const document of documents.values()) {
     total += document.sourceCanvas.width * document.sourceCanvas.height * 4;
-    total += document.highDepthRawSource?.data.byteLength ?? 0;
+    total += document.highDepthSource?.data.byteLength ?? 0;
 
     for (const preview of document.previews) {
       if (preview.canvas !== document.sourceCanvas) {
@@ -1338,7 +1342,7 @@ async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
       throw new Error('Could not create RAW decode canvas.');
     }
 
-    let highDepthRawSource: HighDepthRawSource | undefined = payload.highDepthRawBuffer
+    let highDepthSource: HighDepthSource | undefined = payload.highDepthRawBuffer
       ? {
         width,
         height,
@@ -1352,8 +1356,8 @@ async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
 
     if (payload.mirrorHorizontal) {
       canvas = mirrorCanvasHorizontal(canvas);
-      if (highDepthRawSource) {
-        highDepthRawSource = mirrorHighDepthRawSource(highDepthRawSource);
+      if (highDepthSource) {
+        highDepthSource = mirrorHighDepthSource(highDepthSource);
       }
     }
 
@@ -1364,8 +1368,8 @@ async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
       ?? normalizeFilmBaseEstimate(payload.precomputedFilmBaseSample ?? estimateCanvasFilmBase(canvas));
     const decoderColorProfileId = payload.declaredColorProfileId ?? getColorProfileIdFromName(payload.declaredColorProfileName);
     const sourceProfile = decoderColorProfileId ?? 'srgb';
-    const priorDensityBalance = highDepthRawSource && rawEstimate
-      ? computeRawDensityBalance(highDepthRawSource.data, width, height, rawEstimate.sample, sourceProfile)
+    const priorDensityBalance = highDepthSource && rawEstimate
+      ? computeRawDensityBalance(highDepthSource.data, width, height, rawEstimate.sample, sourceProfile)
       : estimateCanvasDensityBalance(canvas, rawEstimate?.sample ?? null, sourceProfile);
     const guarded = guardFilmBaseAgainstCrush(rawEstimate, previewStore, priorDensityBalance, sourceProfile);
     const estimatedFilmBase = guarded.estimate;
@@ -1385,12 +1389,13 @@ async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
       height: canvas.height,
       decoderColorProfileName: payload.declaredColorProfileName ?? null,
       decoderColorProfileId,
+      ...(highDepthSource ? { sourceBitDepth: 16 as const } : {}),
     };
 
     documents.set(payload.documentId, {
       metadata,
       sourceCanvas: canvas,
-      highDepthRawSource,
+      highDepthSource,
       previews: previewStore,
       rotationCache: new Map(),
       cropCache: new Map(),
@@ -1429,6 +1434,7 @@ async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
 
   const isTiff = extension === '.tif' || extension === '.tiff' || payload.mime === 'image/tiff';
   let decodedCanvas: OffscreenCanvas;
+  let highDepthSource: HighDepthSource | undefined;
   let exif: SourceMetadata['exif'];
   let embeddedColorProfileName: string | null = null;
   let embeddedColorProfileId: ColorProfileId | null = null;
@@ -1439,6 +1445,7 @@ async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
     if (isTiff) {
       const decodedTiff = decodeTiff(payload.buffer);
       decodedCanvas = decodedTiff.canvas;
+      highDepthSource = decodedTiff.highDepthSource;
       exif = decodedTiff.orientation ? { orientation: decodedTiff.orientation } : undefined;
       const identified = parseInputIccProfile(decodedTiff.iccProfile);
       embeddedColorProfileName = identified.profileName;
@@ -1464,6 +1471,7 @@ async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
 
   if (mirrorFromExifOrientation(exif?.orientation)) {
     decodedCanvas = mirrorCanvasHorizontal(decodedCanvas);
+    if (highDepthSource) highDepthSource = mirrorHighDepthSource(highDepthSource);
   }
 
   assertSupportedDimensions(decodedCanvas.width, decodedCanvas.height);
@@ -1488,6 +1496,7 @@ async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
     size: payload.size,
     width: decodedCanvas.width,
     height: decodedCanvas.height,
+    ...(highDepthSource ? { sourceBitDepth: 16 as const } : {}),
     ...(exif ? { exif } : {}),
     ...(embeddedColorProfileName ? { embeddedColorProfileName } : {}),
     ...(embeddedColorProfileId ? { embeddedColorProfileId } : {}),
@@ -1500,6 +1509,7 @@ async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
   documents.set(payload.documentId, {
     metadata,
     sourceCanvas: decodedCanvas,
+    highDepthSource,
     previews: previewStore,
     rotationCache: new Map(),
     cropCache: new Map(),
@@ -1964,12 +1974,11 @@ function handleApplyFilmBaseEstimate(payload: ApplyFilmBaseEstimateRequest): Ree
   } satisfies ReestimateFilmBaseResult;
 }
 
-function canUseHighDepthRawExport(document: StoredDocument, payload: ExportRequest) {
+function canUseHighDepthExport(document: StoredDocument, payload: ExportRequest) {
   return Boolean(
-    document.highDepthRawSource
+    document.highDepthSource
     && payload.options.bitDepth === 16
-    && (payload.options.format === 'image/tiff' || payload.options.format === 'image/png')
-    && resolveDustRemovalSettings(payload.settings.dustRemoval).marks.length === 0,
+    && (payload.options.format === 'image/tiff' || payload.options.format === 'image/png'),
   );
 }
 
@@ -1978,8 +1987,12 @@ async function handleExport(payload: ExportRequest) {
   const document = getStoredDocument(payload.documentId);
   const filename = `${sanitizeFilenameBase(payload.options.filenameBase)}.${getExtensionFromFormat(payload.options.format)}`;
 
-  if (canUseHighDepthRawExport(document, payload) && document.highDepthRawSource) {
-    const transformed = transformHighDepthRawSource(document.highDepthRawSource, payload.settings);
+  if (canUseHighDepthExport(document, payload) && document.highDepthSource) {
+    const source = document.highDepthSource;
+    const transformed = transformHighDepthSource(
+      { ...source, data: applyDustRemoval16(source.data, source.width, source.height, payload.settings.dustRemoval) },
+      payload.settings,
+    );
     const residualBaseOffset = getPinnedResidualBaseOffset(
       document,
       payload.settings,
@@ -2096,9 +2109,6 @@ async function handleExport(payload: ExportRequest) {
     blob: encoded.blob,
     filename,
     bitDepthDowngraded: encoded.bitDepthDowngraded,
-    bitDepthDowngradeReason: encoded.bitDepthDowngraded && document.highDepthRawSource && resolveDustRemovalSettings(payload.settings.dustRemoval).marks.length > 0
-      ? 'dust-removal'
-      : (encoded.bitDepthDowngraded ? 'missing-high-depth-source' : undefined),
   } satisfies ExportResult;
 }
 

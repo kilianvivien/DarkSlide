@@ -442,6 +442,8 @@ export interface SourceMetadata {
   size: number;
   width: number;
   height: number;
+  // Set when the worker holds a 16-bit copy of the source for 16-bit export.
+  sourceBitDepth?: 16;
   exif?: ExifMetadata;
   embeddedColorProfileName?: string | null;
   embeddedColorProfileId?: ColorProfileId | null;
@@ -640,7 +642,6 @@ export interface ExportResult {
    * user instead of silently shipping a lower-depth file.
    */
   bitDepthDowngraded?: boolean;
-  bitDepthDowngradeReason?: 'missing-high-depth-source' | 'dust-removal';
 }
 
 export interface ContactSheetCell {

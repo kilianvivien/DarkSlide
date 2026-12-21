@@ -1843,7 +1843,7 @@ export interface FloatRgbRaster {
 }
 
 // Quantization audit (16-bit export path): pixel data stays floating-point
-// end-to-end — Uint16 source → transformHighDepthRawSource (float bilinear) →
+// end-to-end — Uint16 source → transformHighDepthSource (float bilinear) →
 // this function (float math, 4096-entry float curve tables, unrounded float
 // blurs) → resizeFloatRaster → toUint16Sample (the single intended 16-bit
 // quantization at encode). Remaining 8-bit quantizations are *parameters*

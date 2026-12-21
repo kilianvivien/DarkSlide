@@ -280,6 +280,10 @@ export class ImageWorkerClient {
 
   private cameraColorMatrices = new Map<string, ColorMatrix>();
 
+  // Documents whose 16-bit source lives in the worker. Kept for the document's
+  // lifetime, so a 16-bit export survives eviction of the decode cache.
+  private highDepthDocuments = new Set<string>();
+
   private documentRecovery = new Map<string, Promise<void>>();
 
   private isTerminated = false;
@@ -1292,6 +1296,11 @@ export class ImageWorkerClient {
       workerEpoch: this.workerEpoch,
       evictionTimeout: null,
     });
+    if (decoded.metadata?.sourceBitDepth === 16) {
+      this.highDepthDocuments.add(payload.documentId);
+    } else {
+      this.highDepthDocuments.delete(payload.documentId);
+    }
     if (payload.cameraColorMatrix) {
       this.cameraColorMatrices.set(payload.documentId, payload.cameraColorMatrix);
     } else {
@@ -1811,10 +1820,11 @@ export class ImageWorkerClient {
     // same base as the worker analysis (matches the preview render path).
     const estimatedFilmBaseSample = calibration?.estimatedFilmBase ?? calibration?.estimatedFilmBaseSample ?? null;
     const estimatedDensityBalance = payload.estimatedDensityBalance ?? calibration?.estimatedDensityBalance ?? null;
-    const wantsHighDepthRawExport = (cachedDecode?.payload.mime === 'image/x-raw-rgba' || cachedDecode?.payload.mime === 'image/x-raw-ipc')
+    const wantsHighDepthExport = (this.highDepthDocuments.has(payload.documentId)
+      || cachedDecode?.payload.mime === 'image/x-raw-rgba' || cachedDecode?.payload.mime === 'image/x-raw-ipc')
       && payload.options.bitDepth === 16
       && (payload.options.format === 'image/tiff' || payload.options.format === 'image/png');
-    if (wantsHighDepthRawExport) {
+    if (wantsHighDepthExport) {
       this.markCpuWorkerBackend('source');
       return this.requestWithDocumentRecovery(
         payload.documentId,
@@ -2020,6 +2030,7 @@ export class ImageWorkerClient {
     this.decodeCache.delete(documentId);
     this.documentCalibration.delete(documentId);
     this.cameraColorMatrices.delete(documentId);
+    this.highDepthDocuments.delete(documentId);
     this.documentRecovery.delete(documentId);
     this.activePreviewJobIds.delete(documentId);
     return this.request<{ disposed: true }>('dispose', { documentId });

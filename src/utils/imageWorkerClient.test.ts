@@ -638,6 +638,30 @@ describe('ImageWorkerClient', () => {
     });
   });
 
+  it('sends 16-bit exports of a 16-bit TIFF to the worker, but not those of an 8-bit one', async () => {
+    const { ImageWorkerClient } = await import('./imageWorkerClient');
+    Object.defineProperty(navigator, 'gpu', { configurable: true, value: {} });
+    gpuState.create.mockResolvedValue(gpuState.instance);
+    const client = new ImageWorkerClient();
+    const worker = MockWorker.instances[0];
+    const open = async (documentId: string, sourceBitDepth?: 16) => {
+      const decoded = client.decode({ documentId, buffer: new ArrayBuffer(8), fileName: 'lab.tif', mime: 'image/tiff', size: 8 });
+      worker.onmessage?.({ data: { id: worker.postedMessages.at(-1)?.id, ok: true, payload: {
+        metadata: { id: documentId, name: 'lab.tif', mime: 'image/tiff', extension: '.tif', size: 8, width: 1, height: 1, sourceBitDepth },
+        previewLevels: [],
+      } } } as MessageEvent);
+      await decoded;
+      void client.export({ ...createRenderPayload(), documentId, options: {
+        format: 'image/tiff', bitDepth: 16, quality: 1, filenameBase: 'lab', embedMetadata: false,
+        outputProfileId: 'srgb', embedOutputProfile: false, saveSidecar: false, targetMaxDimension: null,
+      } }).catch(() => undefined);
+      await flushAsyncWork(8);
+      return worker.postedMessages.at(-1)?.type;
+    };
+    expect(await open('deep', 16)).toBe('export');
+    expect(await open('shallow')).toBe('prepare-tile-job');
+  });
+
   it('routes RAW 16-bit exports directly to the worker without retaining the high-depth buffer in the recovery cache', async () => {
     const { ImageWorkerClient } = await import('./imageWorkerClient');
     const client = new ImageWorkerClient();

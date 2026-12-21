@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { applyDustRemoval } from './dustRemoval';
+import { DEFAULT_DUST_REMOVAL } from '../constants';
+import type { DustMark } from '../types';
+import { applyDustRemoval, applyDustRemoval16 } from './dustRemoval';
 
 const clampInt = (value: number) => Math.max(0, Math.min(255, Math.round(value)));
 
@@ -295,5 +297,55 @@ describe('applyDustRemoval', () => {
     expect(imageData.data[sampleAfterIndex]).toBeGreaterThan(sampleBefore + 40);
     expect(imageData.data[sampleAfterIndex + 1]).toBeGreaterThan(sampleBefore + 40);
     expect(imageData.data[sampleAfterIndex + 2]).toBeGreaterThan(sampleBefore + 40);
+  });
+});
+
+describe('applyDustRemoval16', () => {
+  const width = 160;
+  const height = 120;
+  const marks: DustMark[] = [
+    { id: 'spot', kind: 'spot', source: 'manual', cx: 0.3, cy: 0.4, radius: 0.02 },
+    { id: 'corner', kind: 'spot', source: 'auto', cx: 0.99, cy: 0.99, radius: 0.02 },
+    { id: 'hair', kind: 'path', source: 'auto', radius: 0.008, points: [{ x: 0.5, y: 0.2 }, { x: 0.7, y: 0.5 }, { x: 0.8, y: 0.9 }] },
+  ];
+  const settings = { ...DEFAULT_DUST_REMOVAL, marks };
+  // Smooth tone with grain, on 8-bit steps so both depths see the same picture.
+  const code = (index: number, channel: number) => (
+    90 + Math.round((index % width) / 4) + ((index * 37 + channel * 11) % 9)
+  );
+
+  it('repairs the same way as the 8-bit path, without its rounding', () => {
+    const eight = new ImageData(new Uint8ClampedArray(width * height * 4).fill(255), width, height);
+    const sixteen = new Uint16Array(width * height * 3);
+    for (let index = 0; index < width * height; index += 1) {
+      for (let channel = 0; channel < 3; channel += 1) {
+        eight.data[index * 4 + channel] = code(index, channel);
+        sixteen[index * 3 + channel] = code(index, channel) * 257;
+      }
+    }
+    const untouched = sixteen.slice();
+    applyDustRemoval(eight, settings);
+    const repaired = applyDustRemoval16(sixteen, width, height, settings);
+
+    expect(sixteen).toEqual(untouched);
+    let largest = 0;
+    let changed = 0;
+    let betweenSteps = 0;
+    for (let index = 0; index < width * height; index += 1) {
+      for (let channel = 0; channel < 3; channel += 1) {
+        const value = repaired[index * 3 + channel];
+        largest = Math.max(largest, Math.abs(value / 257 - eight.data[index * 4 + channel]));
+        if (value !== sixteen[index * 3 + channel]) changed += 1;
+        if (value % 257 !== 0) betweenSteps += 1;
+      }
+    }
+    expect(largest).toBeLessThanOrEqual(1);
+    expect(changed).toBeGreaterThan(100);
+    expect(betweenSteps).toBeGreaterThan(100);
+  });
+
+  it('returns the source itself when there is nothing to repair', () => {
+    const source = new Uint16Array(12);
+    expect(applyDustRemoval16(source, 2, 2, DEFAULT_DUST_REMOVAL)).toBe(source);
   });
 });

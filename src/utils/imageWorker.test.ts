@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultSettings, DEFAULT_DUST_REMOVAL } from '../constants';
-import type { AutoAnalyzeResult, ColorProfileId, ConversionAnalysisRequest, ConversionAnalysisResult, DecodedImage, FilmBaseSample, PreparedTileJobResult, RenderResult } from '../types';
+import type { DustMark, ExportResult, AutoAnalyzeResult, ColorProfileId, ConversionAnalysisRequest, ConversionAnalysisResult, DecodedImage, FilmBaseSample, PreparedTileJobResult, RenderResult } from '../types';
 import { rawIpcPayload } from '../test/rawIpcPayload';
+import { tiffFile } from '../test/tiffFile';
+import { decodeTiffRaster } from './tiff';
 import { applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, estimateRawStartupExposure } from './rawImport';
 import { applyDustRemoval } from './dustRemoval';
 import { neutralWhiteBalance } from './autoAnalysis';
@@ -93,6 +95,30 @@ describe('worker conversion analysis consistency', () => {
     const sampled = await request<FilmBaseSample>({ type: 'sample-film-base', payload: { documentId: 'binary', settings: createDefaultSettings(), targetMaxDimension: 1024, x: 0.5, y: 0.5 } });
     expect(sampled.r).toBe(Math.round(reference.data[0] / 257));
     expect(buffer.byteLength).toBe(68 + size * size * 6);
+  });
+
+  it('exports a 16-bit TIFF at 16 bits, with dust repair', async () => {
+    const width = 32;
+    const height = 24;
+    const values = Array.from({ length: width * height * 3 }, (_, index) => 20000 + index * 7);
+    const buffer = tiffFile({ width, height, bits: 16, samples: 3, values });
+    const decoded = await request<DecodedImage>({ type: 'decode', payload: { documentId: 'tiff16', buffer, fileName: 'lab.tif', mime: 'image/tiff', size: buffer.byteLength } });
+    expect(decoded.metadata.sourceBitDepth).toBe(16);
+
+    const exportWith = async (marks: DustMark[]) => {
+      const result = await request<ExportResult>({ type: 'export', payload: {
+        documentId: 'tiff16', isColor: true, skipProcessing: true,
+        settings: createDefaultSettings({ crop: { x: 0, y: 0, width: 1, height: 1, aspectRatio: null }, dustRemoval: { ...DEFAULT_DUST_REMOVAL, marks } }),
+        options: { format: 'image/tiff', bitDepth: 16, quality: 1, filenameBase: 'lab', embedMetadata: false, outputProfileId: 'srgb', embedOutputProfile: false, saveSidecar: false, targetMaxDimension: null },
+      } });
+      expect(result.bitDepthDowngraded).toBe(false);
+      return decodeTiffRaster(await result.blob.arrayBuffer()).rgb16!;
+    };
+    expect(Array.from(await exportWith([]))).toEqual(values);
+    const repaired = await exportWith([{ id: 'spot', kind: 'spot', source: 'manual', cx: 0.5, cy: 0.5, radius: 0.06 }]);
+    const changed = Array.from(repaired).filter((value, index) => value !== values[index]).length;
+    expect(changed).toBeGreaterThan(0);
+    expect(changed).toBeLessThan(values.length / 4);
   });
 
   it('reuses dust repair across tone changes and invalidates it when marks change', async () => {
