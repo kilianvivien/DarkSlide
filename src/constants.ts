@@ -441,21 +441,10 @@ export const DENSITY_TO_POSITIVE_GAMMA = 2.2;
 // Single source of truth — every threshold in the film-base pipeline reads
 // from here; never inline these numbers.
 export const FILM_BASE_CONFIDENCE = {
-  // Below this luminance (0-255) a candidate cannot be "clear film base"
-  // for a negative; it is holder/paper/dense image content.
-  minPlausibleLuminance: 96,
-  // Minimum contiguous candidate coverage (fraction of scanned region).
-  minRegionFraction: 0.005,
-  // Max per-channel std-dev inside a candidate region (texture gate).
-  maxRegionStdDev: 14,
   // Estimate accepted outright at or above this confidence.
   accept: 0.6,
   // Between reject and accept: used, but flagged low-confidence.
   reject: 0.3,
-  // Ceiling for the borderless in-frame estimator: always below `accept`
-  // (so the estimate is used but flagged) yet comfortably above `reject`
-  // (so a strong in-frame patch is never demoted to the percentile fallback).
-  inFrameConfidenceCap: 0.55,
   // If more than this fraction of the positive histogram lands in the
   // bottom 8/255 after inversion, the base is catastrophic.
   maxCrushedFraction: 0.85,

@@ -1913,28 +1913,10 @@ function handleReestimateFilmBase(payload: ReestimateFilmBaseRequest): Reestimat
     } satisfies ReestimateFilmBaseResult;
   }
 
-  // Keep the original frame geometry and suppress only pixels inside the
-  // user's crop. Running the border estimator on a cropped raster invents a
-  // new "frame edge" from scene content and can mislabel it as rebate.
-  const outsideCrop = new ImageData(
-    new Uint8ClampedArray(imageData.data),
-    imageData.width,
-    imageData.height,
-  );
-  const cropRight = cropBounds.x + cropBounds.width;
-  const cropBottom = cropBounds.y + cropBounds.height;
-  for (let y = cropBounds.y; y < cropBottom; y += 1) {
-    for (let x = cropBounds.x; x < cropRight; x += 1) {
-      const offset = (y * outsideCrop.width + x) * 4;
-      outsideCrop.data[offset] = 0;
-      outsideCrop.data[offset + 1] = 0;
-      outsideCrop.data[offset + 2] = 0;
-      outsideCrop.data[offset + 3] = 255;
-    }
-  }
-
+  // Look for clear film outside the user's crop only, but keep the picture as
+  // its surroundings: blanking it would invent a straight edge at the crop.
   const rawEstimate = normalizeFilmBaseEstimate(
-    estimateFilmBase(outsideCrop.data, outsideCrop.width, outsideCrop.height, 4),
+    estimateFilmBase(imageData.data, imageData.width, imageData.height, 4, cropBounds),
   );
   const priorDensityBalance = rawEstimate
     ? computeDensityBalance(imageData, rawEstimate.sample, resolveStoredInputProfileId(document, 'auto', 'srgb'))

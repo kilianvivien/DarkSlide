@@ -478,12 +478,12 @@ describe('estimateFilmBase (confidence-scored)', () => {
 
     const estimate = estimateFilmBase(rgb, 360, 240, 3);
     expect(estimate).not.toBeNull();
-    expect(estimate!.source).toBe('in-frame');
+    expect(estimate!.source).toBe('frame-rebate');
     expect(estimate!.sample.r).toBeCloseTo(base[0], -1);
     expect(estimate!.sample.g).toBeCloseTo(base[1], -1);
     expect(estimate!.sample.b).toBeCloseTo(base[2], -1);
-    expect(estimate!.confidence).toBeGreaterThan(FILM_BASE_CONFIDENCE.reject);
-    expect(estimate!.confidence).toBeLessThan(FILM_BASE_CONFIDENCE.accept);
+    // Real clear film with straight edges on both sides, so it is trusted.
+    expect(estimate!.confidence).toBeGreaterThan(FILM_BASE_CONFIDENCE.accept);
   });
 
   it('falls back to a bright-percentile sample with zero confidence for a fully dark frame', () => {
