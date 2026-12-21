@@ -1,0 +1,490 @@
+{
+ "grid": [
+  504,
+  336
+ ],
+ "scans": [
+  {
+   "id": "Img1858",
+   "file": "Img1858.nef",
+   "sha256": "36f6fd28604de460a57675b4afae3fe76ed35d56143bbe10f065bcbb0b566680",
+   "film": "color",
+   "format": "35mm",
+   "split": "tune",
+   "base": [
+    4,
+    70,
+    14,
+    300
+   ],
+   "frame": [
+    18,
+    15,
+    488,
+    328
+   ]
+  },
+  {
+   "id": "Img1951",
+   "file": "Img1951.nef",
+   "sha256": "59bf10539795b581605d3f8449fec5d307e1165f03c92a60b4b88e34c0b67f15",
+   "film": "color",
+   "format": "35mm",
+   "note": "blue-base",
+   "split": "tune",
+   "base": [
+    492,
+    60,
+    502,
+    300
+   ],
+   "frame": [
+    14,
+    8,
+    490,
+    325
+   ]
+  },
+  {
+   "id": "Img1963",
+   "file": "Img1963.nef",
+   "sha256": "65704620012f9b96e724f0d94989909862f4301cd9b89fc8bea504e84b30e049",
+   "film": "color",
+   "format": "120",
+   "split": "tune",
+   "base": [
+    60,
+    323,
+    450,
+    329
+   ],
+   "frame": [
+    46,
+    14,
+    464,
+    322
+   ]
+  },
+  {
+   "id": "Img1997",
+   "file": "Img1997.nef",
+   "sha256": "1ab47678a5bc4fd910a7632689667f3840662b2998ccd7f73dbae684cb1cb7de",
+   "film": "bw",
+   "format": "35mm",
+   "split": "held-out",
+   "base": [
+    495,
+    30,
+    503,
+    300
+   ],
+   "frame": [
+    10,
+    8,
+    494,
+    332
+   ]
+  },
+  {
+   "id": "Img2018",
+   "file": "Img2018.nef",
+   "sha256": "6b4521cf8e78eeff550f92f2fe98ae3f69b39890936f16a4b05c8c7fe3344b27",
+   "film": "bw",
+   "format": "120",
+   "split": "tune",
+   "base": [
+    406,
+    20,
+    415,
+    310
+   ],
+   "frame": [
+    80,
+    4,
+    404,
+    328
+   ]
+  },
+  {
+   "id": "Img2114",
+   "file": "Img2114.nef",
+   "sha256": "2fcb751463a9b2e5b068439f4595de0ee8bf0cccc30fb0d82d9aad40126e8285",
+   "film": "color",
+   "format": "120",
+   "split": "held-out",
+   "base": [
+    402,
+    20,
+    410,
+    310
+   ],
+   "frame": [
+    80,
+    8,
+    401,
+    330
+   ]
+  },
+  {
+   "id": "Img2125",
+   "file": "Img2125.nef",
+   "sha256": "872e4869f67c9ff5df5f6b1b6277f71a3d5ecd5594b7b55819742cc7702f3bc3",
+   "film": "color",
+   "format": "120",
+   "split": "tune",
+   "base": [
+    411,
+    20,
+    417,
+    310
+   ],
+   "frame": [
+    87,
+    9,
+    410,
+    331
+   ]
+  },
+  {
+   "id": "Img2132",
+   "file": "Img2132.nef",
+   "sha256": "2d61357afff67c0b450fb7ec68a6248c6ea2e263abe5313e4beaa52d2e659266",
+   "film": "bw",
+   "format": "120",
+   "split": "held-out",
+   "base": [
+    60,
+    324,
+    440,
+    332
+   ],
+   "frame": [
+    35,
+    13,
+    455,
+    322
+   ]
+  },
+  {
+   "id": "Img2195",
+   "file": "Img2195.nef",
+   "sha256": "5b908cd861cdcc9409846d1538fc01cd886320cae1e331d311c8698f27650a5f",
+   "film": "color",
+   "format": "35mm",
+   "split": "held-out",
+   "base": [
+    468,
+    30,
+    477,
+    300
+   ],
+   "frame": [
+    14,
+    13,
+    467,
+    312
+   ]
+  },
+  {
+   "id": "Img2236",
+   "file": "Img2236.nef",
+   "sha256": "9c027a0efa33f99f3c6496b350104993f99b176389b61ea1cdb7a48dabd6adc9",
+   "film": "bw",
+   "format": "35mm",
+   "split": "tune",
+   "base": [
+    9,
+    30,
+    26,
+    315
+   ],
+   "frame": [
+    28,
+    21,
+    484,
+    327
+   ]
+  },
+  {
+   "id": "Img2274",
+   "file": "Img2274.nef",
+   "sha256": "1f91e47e2ae642032af82ac990e202d4696d7ff52128dfb811c809aaad3e26a8",
+   "film": "bw",
+   "format": "35mm",
+   "split": "tune",
+   "base": [
+    491,
+    30,
+    499,
+    315
+   ],
+   "frame": [
+    33,
+    21,
+    490,
+    326
+   ]
+  },
+  {
+   "id": "Img2320",
+   "file": "Img2320.nef",
+   "sha256": "7386c6fdd1ee2a55d20aa401fd8340c0306fdde0e4c37f2ec3deca4a52d904af",
+   "film": "bw",
+   "format": "120",
+   "split": "tune",
+   "base": [
+    403,
+    20,
+    409,
+    310
+   ],
+   "frame": [
+    94,
+    16,
+    402,
+    322
+   ]
+  },
+  {
+   "id": "Img2342",
+   "file": "Img2342.nef",
+   "sha256": "61d40c4d53b81228f4ae7c17763c1de227e7835408a5fdc1dfdf196c858e96bd",
+   "film": "bw",
+   "format": "120",
+   "split": "tune",
+   "base": [
+    397,
+    20,
+    405,
+    310
+   ],
+   "frame": [
+    88,
+    17,
+    396,
+    322
+   ]
+  },
+  {
+   "id": "Img2345",
+   "file": "Img2345.nef",
+   "sha256": "c0d6fcfa1ed680e6166eb8595d2120a1209ba6df5ecc96a552d4a59085f3dd6a",
+   "film": "bw",
+   "format": "120",
+   "split": "held-out",
+   "base": [
+    411,
+    20,
+    416,
+    310
+   ],
+   "frame": [
+    88,
+    8,
+    410,
+    326
+   ]
+  },
+  {
+   "id": "Img2370",
+   "file": "Img2370.nef",
+   "sha256": "3b9e802c806744da63dc80a6dc6d059ffb2c0ce8515f74cc7eb195e07a606224",
+   "film": "bw",
+   "format": "35mm",
+   "split": "tune",
+   "base": [
+    480,
+    30,
+    498,
+    310
+   ],
+   "frame": [
+    26,
+    22,
+    477,
+    322
+   ]
+  },
+  {
+   "id": "Img2401",
+   "file": "Img2401.nef",
+   "sha256": "d88132b3da869ab953083334fc5e39d0edd46c3457f15a329b6aee7aac0af175",
+   "film": "bw",
+   "format": "two-frames",
+   "split": "tune",
+   "base": [
+    252,
+    35,
+    269,
+    315
+   ],
+   "frame": [
+    33,
+    27,
+    250,
+    324
+   ]
+  },
+  {
+   "id": "Img2453",
+   "file": "Img2453.nef",
+   "sha256": "50ccd945b54e7159de74d989b3a093ccf385443739d51990cedc4b19c9a2219c",
+   "film": "color",
+   "format": "35mm",
+   "note": "blue-base",
+   "split": "held-out",
+   "base": [
+    479,
+    35,
+    496,
+    315
+   ],
+   "frame": [
+    26,
+    26,
+    476,
+    327
+   ]
+  },
+  {
+   "id": "Img2481",
+   "file": "Img2481.nef",
+   "sha256": "c03b1f09beda5e40010d537a0a1d1ac51eecc066578641d86b1216b0c7328bf8",
+   "film": "color",
+   "format": "two-frames",
+   "split": "tune",
+   "base": [
+    248,
+    35,
+    261,
+    315
+   ],
+   "frame": [
+    26,
+    28,
+    245,
+    324
+   ]
+  },
+  {
+   "id": "Img2546",
+   "file": "Img2546.nef",
+   "sha256": "0f65025502ee23371c84f6ac1ba49f6d46a1023553b2929f24fa56da295ab63f",
+   "film": "color",
+   "format": "35mm",
+   "split": "tune",
+   "base": [
+    474,
+    35,
+    489,
+    315
+   ],
+   "frame": [
+    17,
+    26,
+    472,
+    326
+   ]
+  },
+  {
+   "id": "Img2592",
+   "file": "Img2592.nef",
+   "sha256": "1190d622c8b118775f75c97a413a5fbc2be1c1199e56affb132cb3241daa9673",
+   "film": "color",
+   "format": "120",
+   "split": "tune",
+   "base": [
+    82,
+    20,
+    87,
+    310
+   ],
+   "frame": [
+    88,
+    7,
+    410,
+    326
+   ]
+  },
+  {
+   "id": "Img2609",
+   "file": "Img2609.nef",
+   "sha256": "3e4c6dd47f81197222ba4a0f95c493d2c5641a34f1c7cf3f07eaec63529ac3a0",
+   "film": "color",
+   "format": "120",
+   "split": "held-out",
+   "base": [
+    408,
+    20,
+    416,
+    310
+   ],
+   "frame": [
+    88,
+    9,
+    407,
+    325
+   ]
+  },
+  {
+   "id": "Img2614",
+   "file": "Img2614.nef",
+   "sha256": "832ce2bee80deb62f03f0ae948230365b4e67c3cd8d64443f1e9cdbbf89772ad",
+   "film": "color",
+   "format": "120",
+   "split": "tune",
+   "base": [
+    412,
+    20,
+    418,
+    310
+   ],
+   "frame": [
+    91,
+    7,
+    411,
+    326
+   ]
+  },
+  {
+   "id": "Img2630",
+   "file": "Img2630.nef",
+   "sha256": "4ea1ee55dde6b6332c847a70b80276022a18beb7f952f5f3a24e8dfd35bce1da",
+   "film": "color",
+   "format": "120",
+   "split": "tune",
+   "base": [
+    410,
+    20,
+    417,
+    310
+   ],
+   "frame": [
+    88,
+    6,
+    409,
+    326
+   ]
+  },
+  {
+   "id": "Img2664",
+   "file": "Img2664.nef",
+   "sha256": "d29722f4449d72379b6462d8f621dde611576026f0397fdc592cdf9a193c3266",
+   "film": "color",
+   "format": "two-frames",
+   "split": "held-out",
+   "base": [
+    244,
+    30,
+    260,
+    320
+   ],
+   "frame": [
+    15,
+    20,
+    241,
+    332
+   ]
+  }
+ ]
+}

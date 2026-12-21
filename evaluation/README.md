@@ -156,3 +156,7 @@ The CIEDE2000 implementation is tested against all 34 [numerical reference pairs
 ## Credits
 
 The evaluator, schema, and much of this procedure were contributed by [tdurieux](https://github.com/tdurieux) in the tdurieux/DarkSlide fork and adapted for 1.2.4 with a stricter input contract and provenance checks.
+
+## Film bench
+
+`npm run bench -- <name>` measures film base detection and automatic dust on local scans listed in `bench/manifest.json`. The scans live in `Resources/Bench/scans`, outside git, so the command only works where they are present. It needs Rust to decode scans the first time. Reports go to `Resources/Bench/results/<name>/`.

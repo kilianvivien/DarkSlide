@@ -8,6 +8,7 @@ export default tseslint.config(
   {
     ignores: [
       'coverage/**',
+      'Resources/**',
       'dist/**',
       'eslint.config.js',
       'node_modules/**',
@@ -17,7 +18,7 @@ export default tseslint.config(
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
-    files: ['scripts/**/*.mjs'],
+    files: ['scripts/**/*.mjs', 'evaluation/**/*.mjs'],
     languageOptions: {
       ecmaVersion: 'latest',
       sourceType: 'module',

@@ -1,0 +1,67 @@
+// npm run bench -- [name] [ScanId ...]
+// Decodes missing scans, measures them in parallel and writes a report to
+// Resources/Bench/results/<name>/.
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { build } from 'vite';
+
+const PARALLEL = 6; // about 1 GB per scan
+const root = fileURLToPath(new URL('../..', import.meta.url));
+const bench = `${root}Resources/Bench`;
+const [name = 'latest', ...only] = process.argv.slice(2);
+if (!/^[\w.-]+$/.test(name)) throw new Error('Run names may only use letters, digits, dots, dashes and underscores.');
+const out = `${bench}/results/${name}`;
+const cache = `${bench}/cache`;
+const { scans } = JSON.parse(readFileSync(new URL('manifest.json', import.meta.url), 'utf8'));
+const chosen = scans.filter((scan) => (only.length === 0 || only.includes(scan.id)) && existsSync(`${bench}/scans/${scan.file}`));
+if (chosen.length === 0) throw new Error(`No bench scans found in ${bench}/scans.`);
+mkdirSync(cache, { recursive: true });
+mkdirSync(out, { recursive: true });
+
+const missing = chosen.filter((scan) => !existsSync(`${cache}/${scan.id}.rawipc`));
+for (const scan of missing) {
+  execFileSync('cargo', ['run', '--quiet', '--locked', '--release', '--manifest-path', `${root}src-tauri/Cargo.toml`, '--example', 'raw_performance', '--',
+    `${bench}/scans/${scan.file}`, `${cache}/${scan.id}.rawipc`], { stdio: ['ignore', 'ignore', 'inherit'] });
+}
+await build({ root, configFile: false, logLevel: 'error', build: { ssr: 'evaluation/bench/scan.ts', outDir: `${cache}/runner`, emptyOutDir: false, minify: false } });
+
+const run = promisify(execFile);
+const queue = [...chosen];
+const failures = [];
+await Promise.all(Array.from({ length: PARALLEL }, async () => {
+  for (let scan = queue.shift(); scan; scan = queue.shift()) {
+    try {
+      await run(process.execPath, [`${cache}/runner/scan.js`, JSON.stringify(scan), cache, out], { maxBuffer: 1 << 26 });
+    } catch (error) { failures.push(`${scan.id}: ${error.stderr || error.message}`); }
+  }
+}));
+if (failures.length) { console.error(failures.join('\n')); process.exitCode = 1; }
+
+const results = chosen.map((scan) => `${out}/${scan.id}.json`).filter(existsSync).map((path) => JSON.parse(readFileSync(path, 'utf8')));
+const percent = (a, b) => (b ? `${Math.round((100 * a) / b)}% (${a}/${b})` : 'n/a');
+const summarise = (set) => {
+  const over = (variant, test) => { const all = set.map((r) => r.variants[variant]); return percent(all.filter(test).length, all.length); };
+  const recall = (level, kind) => { const all = set.map((r) => r.dust.recall[level][kind]); return percent(all.reduce((s, v) => s + v[0], 0), all.reduce((s, v) => s + v[1], 0)); };
+  const total = (key) => set.reduce((s, r) => s + r.dust[key], 0);
+  return {
+    scans: set.length,
+    'base within 0.05 D, as scanned': over('as-is', (v) => v.worst <= 0.05),
+    'base within 0.05 D, 3% trimmed': over('trim-3%', (v) => v.worst <= 0.05),
+    'confident (>= 0.6) but off by > 0.15 D, as scanned': over('as-is', (v) => v.confidence >= 0.6 && v.worst > 0.15),
+    'confident (>= 0.6) but off by > 0.15 D, picture only': over('picture-only', (v) => v.confidence >= 0.6 && v.worst > 0.15),
+    'speck recall at 50 / 80': `${recall(50, 'speck')} / ${recall(80, 'speck')}`,
+    'hair recall at 50 / 80': `${recall(50, 'hair')} / ${recall(80, 'hair')}`,
+    'scratch recall at 50 / 80': `${recall(50, 'scratch')} / ${recall(80, 'scratch')}`,
+    'marks on the untouched scans at 50 / 80': `${total('marksOnScan')} / ${total('marksAt80')}`,
+  };
+};
+const summary = { tune: summarise(results.filter((r) => r.split === 'tune')), 'held-out': summarise(results.filter((r) => r.split === 'held-out')), all: summarise(results) };
+writeFileSync(`${out}/summary.json`, `${JSON.stringify(summary, null, 1)}\n`);
+writeFileSync(`${out}/report.html`, `<!doctype html><meta charset="utf-8"><title>DarkSlide bench: ${name}</title>
+<style>body{font:14px system-ui;background:#222;color:#ddd;margin:24px}table{border-collapse:collapse}td,th{padding:4px 10px;text-align:left;border-bottom:1px solid #444}img{max-width:30vw;max-height:420px}figure{display:inline-block;margin:4px}</style>
+<h1>DarkSlide bench: ${name}</h1><table><tr><th></th><th>tune</th><th>held-out</th><th>all</th></tr>${Object.keys(summary.all).map((key) => `<tr><td>${key}</td>${['tune', 'held-out', 'all'].map((set) => `<td>${summary[set][key]}</td>`).join('')}</tr>`).join('')}</table>
+${results.map((r) => `<h2>${r.id} (${r.film}, ${r.format}, ${r.split})</h2>${[['auto', 'Automatic'], ['reference-base', 'Reference film base'], ['cropped', 'Automatic, picture only']].map(([key, label]) => `<figure><img loading="lazy" src="${r.id}-${key}.png"><figcaption>${label}</figcaption></figure>`).join('')}`).join('')}`);
+console.log(JSON.stringify(summary, null, 1));
+console.log(`Report: ${out}/report.html`);
