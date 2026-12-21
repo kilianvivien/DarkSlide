@@ -160,6 +160,8 @@ interface SidebarProps {
   filmBaseSampleSource?: 'manual' | 'roll' | null;
   onTogglePicker: () => void;
   onReanalyzeFilmBase?: () => void;
+  conversionUpdateState?: 'saved' | 'current' | null;
+  onToggleConversionUpdate?: () => void;
   onExport: () => void;
   onQuickExport: (preset: QuickExportPreset) => void;
   onSaveQuickExportPreset: () => void;
@@ -222,6 +224,8 @@ export const Sidebar = memo(function Sidebar({
   filmBaseSampleSource = null,
   onTogglePicker,
   onReanalyzeFilmBase,
+  conversionUpdateState = null,
+  onToggleConversionUpdate,
   onExport,
   onQuickExport,
   onSaveQuickExportPreset,
@@ -533,6 +537,22 @@ export const Sidebar = memo(function Sidebar({
                       </p>
                     )}
                   </div>
+                  {conversionUpdateState && onToggleConversionUpdate && (
+                    <div className="mt-2 flex items-center gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/30 px-3 py-2">
+                      <p className="min-w-0 flex-1 text-[11px] leading-snug text-zinc-400">
+                        {conversionUpdateState === 'saved'
+                          ? 'This edit keeps its DarkSlide 1.3 conversion.'
+                          : 'Using the new conversion.'}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={onToggleConversionUpdate}
+                        className="shrink-0 rounded-md px-2 py-1 text-[11px] font-medium text-zinc-200 transition-colors hover:bg-zinc-800"
+                      >
+                        {conversionUpdateState === 'saved' ? 'Update conversion' : 'Back to 1.3'}
+                      </button>
+                    </div>
+                  )}
                 </section>
 
                 <section>

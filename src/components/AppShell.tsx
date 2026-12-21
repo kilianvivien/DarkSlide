@@ -216,6 +216,7 @@ type AppShellProps = {
   onLevelAngleChange: (levelAngle: number) => void;
   onToggleFilmBasePicker: () => void;
   onReanalyzeFilmBase: () => void;
+  onToggleConversionUpdate: () => void;
   isReanalyzingFilmBase: boolean;
   onExportClick: () => void;
   onQuickExport: (preset: QuickExportPreset) => void;
@@ -437,6 +438,7 @@ export function AppShell({
   onLevelAngleChange,
   onToggleFilmBasePicker,
   onReanalyzeFilmBase,
+  onToggleConversionUpdate,
   isReanalyzingFilmBase,
   onExportClick,
   onQuickExport,
@@ -675,6 +677,8 @@ export function AppShell({
                     filmBaseSampleSource={documentState?.settings.filmBaseSampleSource ?? null}
                     onTogglePicker={onToggleFilmBasePicker}
                     onReanalyzeFilmBase={onReanalyzeFilmBase}
+                    conversionUpdateState={documentState?.conversionUpdate?.active ?? null}
+                    onToggleConversionUpdate={onToggleConversionUpdate}
                     onExport={onExportClick}
                     onQuickExport={onQuickExport}
                     onSaveQuickExportPreset={onSaveQuickExportPreset}

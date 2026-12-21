@@ -1,7 +1,7 @@
 import { decodeDesktopRawForWorker } from '../utils/desktopRaw';
 import { MutableRefObject, useCallback, useEffect, useMemo, useState } from 'react';
 import { DEFAULT_COLOR_MANAGEMENT, LAB_STYLE_PROFILES_MAP, MAX_FILE_SIZE_BYTES } from '../constants';
-import { ContactSheetRequest, DocumentTab, FilmProfile, LightSourceProfile, NotificationSettings } from '../types';
+import { ContactSheetRequest, DecodedImage, DocumentTab, FilmProfile, LightSourceProfile, NotificationSettings } from '../types';
 import { BatchJobEntry } from '../utils/batchProcessor';
 import { getBatchEffectiveSettings } from '../utils/batchSettings';
 import {
@@ -14,7 +14,7 @@ import { notifyExportFinished, primeExportNotificationsPermission } from '../uti
 import { isDesktopShell, openImageFolder, openMultipleImageFiles, saveExportBlob, saveToDirectory } from '../utils/fileBridge';
 import { getFileExtension } from '../utils/imagePipeline';
 import { ImageWorkerClient } from '../utils/imageWorkerClient';
-import { resolveDocumentProfile } from '../utils/presetRecipe';
+import { refitTone, resolveDocumentProfile } from '../utils/presetRecipe';
 import { isRawExtension } from '../utils/rawImport';
 
 export type ContactSheetSource = 'frames' | 'files';
@@ -84,6 +84,17 @@ function resolveFrameLook(
 
 type FrameLook = ReturnType<typeof resolveFrameLook>;
 
+// A file that is not open takes the look of the active frame, with the
+// exposure and flare its own negative needs.
+function resolveFileLook(look: FrameLook, decoded: DecodedImage): FrameLook {
+  const isNegative = (look.profile.filmType ?? 'negative') === 'negative';
+  return {
+    ...look,
+    settings: refitTone(getBatchEffectiveSettings(look.settings, true), isNegative ? decoded.startupTone : null),
+    flareFloor: decoded.estimatedFlare ?? null,
+  };
+}
+
 async function decodeFileEntry(worker: ImageWorkerClient, entry: BatchJobEntry, documentId: string) {
   if (!entry.file) {
     throw new Error(`Missing file for "${entry.filename}".`);
@@ -99,13 +110,12 @@ async function decodeFileEntry(worker: ImageWorkerClient, entry: BatchJobEntry, 
       path: entry.nativePath,
       size: entry.size,
     });
-    await worker.decode(decodeRequest);
-    return;
+    return worker.decode(decodeRequest);
   }
   if (!entry.nativePath && entry.size > MAX_FILE_SIZE_BYTES) {
     throw new Error(`"${entry.filename}" exceeds the supported file size limit.`);
   }
-  await worker.decode({
+  return worker.decode({
     documentId,
     buffer: await entry.file.arrayBuffer(),
     fileName: entry.filename,
@@ -249,12 +259,14 @@ export function useContactSheet({
         if (token.cancelled) break;
         const documentId = `cs-thumb-${entry.id}`;
         try {
-          await decodeFileEntry(worker, entry, documentId);
+          const decoded = await decodeFileEntry(worker, entry, documentId);
           tempIds.push(documentId);
           if (token.cancelled) break;
+          const fileLook = resolveFileLook(look, decoded);
           const result = await worker.render({
             documentId,
-            settings: getBatchEffectiveSettings(look.settings, true),
+            settings: fileLook.settings,
+            flareFloor: fileLook.flareFloor,
             isColor: look.profile.type === 'color',
             filmType: look.profile.filmType,
             inputProfileId: look.colorManagement.inputMode === 'override' ? look.colorManagement.inputProfileId : undefined,
@@ -327,13 +339,12 @@ export function useContactSheet({
           looks.push(resolveFrameLook(tab, profilesById, fallbackProfile, lightSourceProfilesById));
         }
       } else if (look) {
-        const fileLook: FrameLook = { ...look, settings: getBatchEffectiveSettings(look.settings, true), flareFloor: null };
         for (const entry of files) {
           const documentId = `contact-sheet-${entry.id}`;
-          await decodeFileEntry(worker, entry, documentId);
+          const decoded = await decodeFileEntry(worker, entry, documentId);
           tempIds.push(documentId);
           sheetCells.push({ documentId, label: entry.filename });
-          looks.push(fileLook);
+          looks.push(resolveFileLook(look, decoded));
         }
       }
 

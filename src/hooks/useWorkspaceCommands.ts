@@ -1017,6 +1017,12 @@ export function useWorkspaceCommands({
             } : undefined,
             lightSourceProfileId: documentState.lightSourceId ?? null,
             labStyleId: documentState.labStyleId ?? null,
+            analysis: documentState.estimatedFilmBase ? {
+              filmBase: documentState.estimatedFilmBase,
+              densityBalance: documentState.estimatedDensityBalance ?? null,
+              flare: documentState.estimatedFlare ?? [0, 0, 0],
+              ...(documentState.conversionUpdate?.active === 'saved' ? { legacy: true as const } : {}),
+            } : undefined,
           });
           await writeTextFileByPath(getSidecarPathForExport(saved.path), serializeSidecar(sidecar));
         }

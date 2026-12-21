@@ -240,6 +240,10 @@ export interface ConversionSettings {
   // Explicit film calibration survives renaming/saving a profile. Missing
   // values retain the legacy stock-ID lookup and per-image automatic analysis.
   densityBalance?: DensityBalance | null;
+  // The part of exposure and blackPoint that was fitted to this one negative.
+  // Presets, synced frames and batch files swap it for their own; missing
+  // means the values are meant exactly as they are.
+  fittedTone?: StartupTone;
   exposure: number;
   contrast: number;
   saturation: number;
@@ -354,6 +358,8 @@ export interface SidecarFile {
   };
   lightSourceProfileId?: string | null;
   labStyleId?: string | null;
+  // Missing in files written by 1.3 and earlier.
+  analysis?: ConversionAnalysis;
 }
 
 /**
@@ -457,6 +463,15 @@ export interface SourceMetadata {
   nativePath?: string | null;
 }
 
+// What the app measured on a negative. Saved with an edit, so a later version
+// with a better analysis cannot change how that edit looks.
+export interface ConversionAnalysis {
+  filmBase: FilmBaseEstimate;
+  densityBalance: DensityBalance | null;
+  flare: [number, number, number];
+  legacy?: true; // measured the way 1.3 did
+}
+
 export interface StartupTone {
   exposure: number;
   blackPoint: number;
@@ -502,6 +517,9 @@ export interface WorkspaceDocument {
   estimatedFilmBase?: FilmBaseEstimate | null;
   estimatedDensityBalance?: DensityBalance | null;
   startupTone?: StartupTone | null;
+  // Set when a 1.3 edit was reopened: its own analysis and today's, so the
+  // user can switch between the two.
+  conversionUpdate?: { saved: ConversionAnalysis; current: ConversionAnalysis; active: 'saved' | 'current' } | null;
   lightSourceId?: string | null;
   cropSource?: CropSource | null;
   rawImportProfile?: FilmProfile | null;

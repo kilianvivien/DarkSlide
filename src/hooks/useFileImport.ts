@@ -3,6 +3,7 @@ import { MutableRefObject, useCallback, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import {
   ColorManagementSettings,
+  ConversionAnalysis,
   ConversionSettings,
   DecodedImage,
   DocumentTab,
@@ -23,7 +24,7 @@ import { appendDiagnostic } from '../utils/diagnostics';
 import { pushToast } from '../utils/toastStore';
 import { addRecentFile } from '../utils/recentFilesStore';
 import { getFileExtension, sanitizeFilenameBase } from '../utils/imagePipeline';
-import { withCameraRawChannelGains, withStartupTone } from '../utils/presetRecipe';
+import { refitTone, withCameraRawChannelGains, withStartupTone } from '../utils/presetRecipe';
 import { AUTO_APPLY_NONE_PRESET_ID, loadPreferences } from '../utils/preferenceStore';
 import { confirmRestoreSidecar, isDesktopShell, readTextFileByPath } from '../utils/fileBridge';
 import {
@@ -378,8 +379,7 @@ export function useFileImport({
             estimatedFilmBaseEstimate ?? estimatedFilmBase,
           )), rawStartupProfile);
           if ((rawStartupProfile.filmType ?? 'negative') === 'negative') {
-            rawStartupSettings.exposure += decoded.startupTone?.exposure ?? 0;
-            rawStartupSettings.blackPoint += decoded.startupTone?.blackPoint ?? 0;
+            Object.assign(rawStartupSettings, refitTone({ ...rawStartupSettings, fittedTone: rawStartupSettings.fittedTone ?? { exposure: 0, blackPoint: 0 } }, decoded.startupTone));
           }
           if (preferredImportProfile) {
             const preferredSettings = withCameraRawChannelGains(
@@ -545,6 +545,31 @@ export function useFileImport({
         ignoredSidecarsRef.current.add(nativePath);
       }
 
+      // Show a saved edit with the analysis it was made with. Files from 1.3
+      // do not contain it, so measure the scan again the way 1.3 did.
+      const currentAnalysis: ConversionAnalysis | null = decoded.estimatedFilmBase
+        ? { filmBase: decoded.estimatedFilmBase, densityBalance: decoded.estimatedDensityBalance ?? null, flare: decoded.estimatedFlare ?? [0, 0, 0] }
+        : null;
+      const savedAnalysis = activeSidecar
+        ? activeSidecar.analysis ?? await worker.legacyAnalysis(documentId).catch((analysisError: unknown) => {
+          appendDiagnostic({
+            level: 'error',
+            code: 'LEGACY_ANALYSIS_FAILED',
+            message: formatError(analysisError),
+            context: { documentId, fileName: file.name },
+          });
+          return null;
+        })
+        : null;
+      if (savedAnalysis) {
+        await worker.applyFilmBaseEstimate({
+          documentId,
+          estimatedFilmBase: savedAnalysis.filmBase,
+          estimatedDensityBalance: savedAnalysis.densityBalance,
+        });
+      }
+      const analysis = savedAnalysis ?? currentAnalysis;
+
       const nextDocument: WorkspaceDocument = {
         id: documentId,
         source: {
@@ -558,10 +583,13 @@ export function useFileImport({
           ...DEFAULT_EXPORT_OPTIONS,
           ...(activeSidecar?.exportOptions ?? savedExportOptions),
         }),
-        estimatedFlare: decoded.estimatedFlare,
-        estimatedFilmBaseSample: decoded.estimatedFilmBaseSample ?? null,
-        estimatedFilmBase: decoded.estimatedFilmBase ?? null,
-        estimatedDensityBalance: decoded.estimatedDensityBalance ?? null,
+        estimatedFlare: analysis?.flare ?? decoded.estimatedFlare,
+        estimatedFilmBaseSample: analysis?.filmBase.sample ?? decoded.estimatedFilmBaseSample ?? null,
+        estimatedFilmBase: analysis?.filmBase ?? null,
+        estimatedDensityBalance: analysis ? analysis.densityBalance : decoded.estimatedDensityBalance ?? null,
+        conversionUpdate: savedAnalysis?.legacy && currentAnalysis
+          ? { saved: savedAnalysis, current: currentAnalysis, active: 'saved' }
+          : null,
         startupTone: decoded.startupTone ?? null,
         lightSourceId: resolveLightSourceIdForProfile(
           restoredProfile,

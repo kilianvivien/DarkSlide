@@ -532,4 +532,32 @@ describe('runBatch auto-crop and file entries', () => {
     // The second file is not read until the first one has been exported.
     expect(order.indexOf('read:b.tiff')).toBeGreaterThan(order.indexOf('export'));
   });
+
+  it('gives each file its own fitted tone, not the one of the current frame', async () => {
+    const profile = FILM_PROFILES.find((candidate) => candidate.id === 'generic-color')!;
+    const exported: Array<{ exposure: number; blackPoint: number }> = [];
+    const workerClient = {
+      detectFrame: vi.fn(async () => null),
+      computeFlare: vi.fn(async () => null),
+      export: vi.fn(async (payload: { settings: { exposure: number; blackPoint: number } }) => {
+        exported.push({ exposure: payload.settings.exposure, blackPoint: payload.settings.blackPoint });
+        return { blob: new Blob(['ok'], { type: 'image/jpeg' }), filename: 'frame.jpg' };
+      }),
+      evictPreviews: vi.fn(async () => ({ evicted: true })),
+    };
+    const entries = [{ exposure: 50, blackPoint: 10 }, { exposure: 0, blackPoint: 0 }].map((startupTone, index): BatchJobEntry => ({
+      id: `doc-${index}`, kind: 'open-tab', documentId: `doc-${index}`, sourceMetadata: createSourceMetadata(`doc-${index}`),
+      filename: `doc-${index}.tiff`, size: 1, status: 'pending', startupTone,
+    }));
+    const run = (settings: ReturnType<typeof createDefaultSettings>) => collectEvents(runBatch(
+      workerClient as never, entries, settings, profile, null, DEFAULT_COLOR_MANAGEMENT, null, DEFAULT_EXPORT_OPTIONS, null, { cancelled: false },
+    ));
+    // Fitted at 50, then raised by 4 by the user.
+    await run(createDefaultSettings({ exposure: 54, blackPoint: 10, fittedTone: { exposure: 50, blackPoint: 10 } }));
+    expect(exported).toEqual([{ exposure: 54, blackPoint: 10 }, { exposure: 4, blackPoint: 0 }]);
+    // Settings without a fitted part, such as a 1.3 preset, go to all as they are.
+    exported.length = 0;
+    await run(createDefaultSettings({ exposure: 12, blackPoint: 2 }));
+    expect(exported).toEqual([{ exposure: 12, blackPoint: 2 }, { exposure: 12, blackPoint: 2 }]);
+  });
 });

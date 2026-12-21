@@ -6,6 +6,7 @@ import type {
   ContactSheetRequest,
   ContactSheetResult,
   ConversionAnalysisRequest,
+  ConversionAnalysis,
   ConversionAnalysisResult,
   DecodeRequest,
   DecodedImage,
@@ -67,6 +68,7 @@ export type WorkerRequest =
   | { type: 'conversion-analysis'; payload: ConversionAnalysisRequest }
   | { type: 'detect-frame'; payload: DetectFramePayload }
   | { type: 'compute-flare'; payload: ComputeFlarePayload }
+  | { type: 'legacy-analysis'; payload: ComputeFlarePayload }
   | { type: 'dust-detect'; payload: DustDetectRequest }
   | { type: 'export'; payload: ExportRequest }
   | { type: 'contact-sheet'; payload: ContactSheetRequest }
@@ -91,6 +93,7 @@ export type WorkerSuccessPayload =
   | DetectedFrame
   | [number, number, number]
   | WorkerMemoryDiagnostics
+  | ConversionAnalysis
   | null
   | { loaded: true }
   | { cleared: true }

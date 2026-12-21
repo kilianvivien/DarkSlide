@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useState } from 'react';
 import { ColorProfileId, DocumentTab, FilmBaseSample, Roll } from '../types';
+import { refitTone } from '../utils/presetRecipe';
 
 const STORAGE_KEY = 'darkslide_rolls_v2';
 const LEGACY_STORAGE_KEY = 'darkslide_rolls_v1';
@@ -175,7 +176,7 @@ export function useRolls({
         ...currentTab,
         document: {
           ...currentTab.document,
-          settings: structuredClone(sourceTab.document.settings),
+          settings: refitTone(structuredClone(sourceTab.document.settings), currentTab.document.startupTone),
           labStyleId: sourceTab.document.labStyleId,
           lightSourceId: sourceTab.document.lightSourceId,
           dirty: true,

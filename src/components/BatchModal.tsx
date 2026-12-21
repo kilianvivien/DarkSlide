@@ -8,6 +8,7 @@ import { BatchJobEntry, runBatch } from '../utils/batchProcessor';
 import { ImageWorkerClient } from '../utils/imageWorkerClient';
 import { getColorProfileDescription } from '../utils/colorProfiles';
 import { customProfileHasEmbeddedCropOrRotation, getBatchEffectiveSettings } from '../utils/batchSettings';
+import { withStartupTone } from '../utils/presetRecipe';
 import { notifyExportFinished, primeExportNotificationsPermission } from '../utils/exportNotifications';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useModalA11y } from '../hooks/useModalA11y';
@@ -197,6 +198,7 @@ export function BatchModal({
         progress: existingEntry?.progress,
         histogram: tab.document.histogram,
         estimatedFlare: tab.document.estimatedFlare,
+        startupTone: tab.document.startupTone ?? null,
         };
       });
 
@@ -305,7 +307,7 @@ export function BatchModal({
     ? currentSettings
     : (sharedProfile
       ? getBatchEffectiveSettings(
-        sharedProfile.defaultSettings,
+        withStartupTone(sharedProfile.defaultSettings, sharedProfile, null),
         settingsSource === 'custom' && ignorePresetCropAndRotation,
       )
       : null);

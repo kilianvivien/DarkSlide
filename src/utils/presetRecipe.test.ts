@@ -3,7 +3,7 @@ import { createDefaultSettings, DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS
 import type { FilmProfile, WorkspaceDocument } from '../types';
 import { processFloatRaster, resolveDensityInversionParams } from './imagePipeline';
 import { createRawImportProfile } from './rawImport';
-import { buildProfileSettingsForDocument, createPresetRecipe, resolveDocumentProfile, resolveProfileApplication, withCameraRawChannelGains } from './presetRecipe';
+import { buildProfileSettingsForDocument, createPresetRecipe, refitTone, resolveDocumentProfile, resolveProfileApplication, withCameraRawChannelGains } from './presetRecipe';
 import { encodeProfileForTransport, validateDarkslideFile } from './presetStore';
 
 function makeDocument(profile: FilmProfile): WorkspaceDocument {
@@ -165,5 +165,32 @@ describe('resolveProfileApplication', () => {
     expect(saved.exposure).toBe(colorProfile.defaultSettings.exposure);
     const slide = buildProfileSettingsForDocument({ ...colorProfile, filmType: 'slide' }, document);
     expect(slide.exposure).toBe(colorProfile.defaultSettings.exposure);
+  });
+
+  it('swaps the fitted tone between negatives and keeps the user change on top', () => {
+    const profile = FILM_PROFILES.find((p) => p.id === 'generic-color')!;
+    const thin = makeDocument(profile);
+    thin.startupTone = { exposure: 50, blackPoint: 10 };
+    const opened = buildProfileSettingsForDocument(profile, thin);
+    const base = profile.defaultSettings;
+    expect(opened.exposure).toBe(base.exposure + 50);
+    const edited = { ...opened, exposure: opened.exposure + 7 };
+    const moved = refitTone(edited, { exposure: 5, blackPoint: 0 });
+    expect(moved.exposure).toBe(base.exposure + 5 + 7);
+    expect(moved.blackPoint).toBe(base.blackPoint);
+    expect(refitTone(moved, thin.startupTone)).toEqual(edited);
+
+    // Applying the same preset twice does not add the fit twice.
+    expect(buildProfileSettingsForDocument(profile, { ...thin, settings: opened }).exposure).toBe(opened.exposure);
+
+    // A preset saved from the thin negative carries the change, not its fit.
+    const recipe = createPresetRecipe({ ...thin, settings: edited }, profile, { id: 'custom-thin', name: 'Thin' }, []);
+    expect(recipe.defaultSettings.exposure).toBe(base.exposure + 7);
+    expect(buildProfileSettingsForDocument(recipe, thin).exposure).toBe(edited.exposure);
+  });
+
+  it('leaves settings without a fitted part exactly as they are', () => {
+    const settings = createDefaultSettings({ exposure: 12, blackPoint: 3 });
+    expect(refitTone(settings, { exposure: 40, blackPoint: 9 })).toBe(settings);
   });
 });

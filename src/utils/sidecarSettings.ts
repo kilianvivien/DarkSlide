@@ -1,5 +1,5 @@
 import { APP_VERSION_LABEL } from '../appVersion';
-import { SidecarFile } from '../types';
+import { ConversionAnalysis, SidecarFile } from '../types';
 import { normalizeExportOptions } from './exportOptions';
 
 export const SIDECAR_SUFFIX = '.darkslide-settings';
@@ -65,6 +65,17 @@ function isValidSidecar(value: unknown): value is SidecarFile {
     && !!sidecar.exportOptions;
 }
 
+function isValidAnalysis(value: unknown): value is ConversionAnalysis {
+  const analysis = value as Partial<ConversionAnalysis> | null | undefined;
+  const sample = analysis?.filmBase?.sample;
+  return !!sample
+    && [sample.r, sample.g, sample.b, analysis.filmBase!.confidence].every(Number.isFinite)
+    && typeof analysis.filmBase!.source === 'string'
+    && Array.isArray(analysis.flare) && analysis.flare.length === 3 && analysis.flare.every(Number.isFinite)
+    && (analysis.densityBalance === null
+      || [analysis.densityBalance?.scaleR, analysis.densityBalance?.scaleG, analysis.densityBalance?.scaleB].every(Number.isFinite));
+}
+
 export function parseSidecar(json: string): SidecarFile | null {
   try {
     const parsed = JSON.parse(json);
@@ -72,6 +83,7 @@ export function parseSidecar(json: string): SidecarFile | null {
       ? {
         ...parsed,
         exportOptions: normalizeExportOptions(parsed.exportOptions),
+        analysis: isValidAnalysis(parsed.analysis) ? parsed.analysis : undefined,
       }
       : null;
   } catch {

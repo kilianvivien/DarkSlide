@@ -1,5 +1,6 @@
 import { createDefaultSettings, FILM_PROFILES, FILM_STOCK_DENSITY_PRESETS, resolveLightSourceIdForProfile } from '../constants';
 import type { ConversionSettings, FilmProfile, ScannerType, StartupTone, WorkspaceDocument } from '../types';
+import { clamp } from './math';
 import { isRawWorkspaceDocument } from './pipelineIntent';
 
 export function preserveProfileCalibration(settings: ConversionSettings, profile: FilmProfile): ConversionSettings {
@@ -26,14 +27,30 @@ export function withCameraRawChannelGains(settings: ConversionSettings, profile:
   return { ...settings, redBalance: 1, greenBalance: 1, blueBalance: 1 };
 }
 
+const NO_FITTED_TONE: StartupTone = { exposure: 0, blackPoint: 0 };
+
+// Moves settings to another negative: takes out the tone fitted to the one
+// they came from and adds the new one's. Settings without a fitted part are
+// meant exactly as they are.
+export function refitTone(settings: ConversionSettings, tone: StartupTone | null | undefined): ConversionSettings {
+  if (!settings.fittedTone) return settings;
+  const next = tone ?? NO_FITTED_TONE;
+  return {
+    ...settings,
+    exposure: clamp(settings.exposure - settings.fittedTone.exposure + next.exposure, -100, 100),
+    blackPoint: clamp(settings.blackPoint - settings.fittedTone.blackPoint + next.blackPoint, 0, 80),
+    fittedTone: { ...next },
+  };
+}
+
 // Adds the exposure and black point fitted to this negative to a built-in
-// preset. A preset the user saved is applied exactly as saved, and a LUT does
-// its own conversion.
+// preset. A preset saved from a fitted negative gets the same treatment; one
+// saved by 1.3 is applied exactly as saved, and a LUT does its own conversion.
 export function withStartupTone(settings: ConversionSettings, profile: FilmProfile, tone: StartupTone | null | undefined): ConversionSettings {
-  if (!tone || !BUILTIN_PROFILE_IDS.has(profile.id) || profile.lut || (profile.filmType ?? 'negative') !== 'negative') {
-    return settings;
+  if (!BUILTIN_PROFILE_IDS.has(profile.id) || profile.lut || (profile.filmType ?? 'negative') !== 'negative') {
+    return refitTone(settings, tone);
   }
-  return { ...settings, exposure: settings.exposure + tone.exposure, blackPoint: settings.blackPoint + tone.blackPoint };
+  return refitTone({ ...settings, fittedTone: settings.fittedTone ?? NO_FITTED_TONE }, tone);
 }
 
 export function buildProfileSettingsForDocument(profile: FilmProfile, document: WorkspaceDocument | null) {
@@ -91,7 +108,8 @@ export function createPresetRecipe(
   metadata: { id: string; name: string; filmStock?: string; scannerType?: ScannerType | null; folderId?: string | null; saveFraming?: boolean },
   tags: string[],
 ): FilmProfile {
-  const settings = preserveProfileCalibration(document.settings, profile);
+  // The look only: the exposure this one negative needed stays with it.
+  const settings = refitTone(preserveProfileCalibration(document.settings, profile), null);
   if (!metadata.saveFraming) {
     settings.crop = { x: 0, y: 0, width: 1, height: 1, aspectRatio: null };
     settings.rotation = 0;

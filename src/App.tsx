@@ -36,7 +36,7 @@ import { BlockingOverlayState, createDocumentColorManagement, formatError, getCa
 import { loadMaxResidentDocs, MaxResidentDocs } from './utils/residentDocsStore';
 import { createFromCurrentSettings, loadQuickExportPresets, saveQuickExportPresets } from './utils/quickExportStore';
 import { usesColorChannelPipeline } from './utils/pipelineIntent';
-import { resolveDocumentProfile, resolveProfileApplication } from './utils/presetRecipe';
+import { refitTone, resolveDocumentProfile, resolveProfileApplication } from './utils/presetRecipe';
 import { useContactSheet } from './hooks/useContactSheet';
 import { loadFilmstripCollapsed, saveFilmstripCollapsed } from './utils/filmstripVisibility';
 import { normalizeExportOptions } from './utils/exportOptions';
@@ -2380,6 +2380,39 @@ export default function App() {
     }
   }, [documentState, setDocumentState, showTransientNotice, setError, tabsRef]);
 
+  // Switches a reopened 1.3 edit between its own analysis and today's. The
+  // settings stay untouched, so switching back restores the saved look.
+  const handleToggleConversionUpdate = useCallback(async () => {
+    const worker = workerClientRef.current;
+    const update = documentState?.conversionUpdate;
+    if (!worker || !documentState || !update) return;
+    const documentId = documentState.id;
+    const active = update.active === 'saved' ? 'current' : 'saved';
+    const analysis = update[active];
+    try {
+      const applied = await worker.applyFilmBaseEstimate({
+        documentId,
+        estimatedFilmBase: analysis.filmBase,
+        estimatedDensityBalance: analysis.densityBalance,
+      });
+      updateTabById(documentId, (tab) => ({
+        ...tab,
+        document: {
+          ...tab.document,
+          estimatedFilmBaseSample: applied.estimatedFilmBaseSample,
+          estimatedFilmBase: applied.estimatedFilmBase,
+          estimatedDensityBalance: applied.estimatedDensityBalance,
+          estimatedFlare: analysis.flare,
+          conversionUpdate: { ...update, active },
+          dirty: true,
+        },
+      }));
+      lastCompletedSettledRenderKeyRef.current = null;
+    } catch (updateError) {
+      setError(`Could not switch the conversion. ${formatError(updateError)}`);
+    }
+  }, [documentState, setError, updateTabById]);
+
   const handleToggleDustBrush = useCallback(() => {
     handleDustBrushActiveChange(!dustBrushActive);
   }, [dustBrushActive, handleDustBrushActiveChange]);
@@ -2548,7 +2581,11 @@ export default function App() {
       return;
     }
 
-    const defaults = activeProfile.defaultSettings;
+    // A tone fitted on import is not a manual change.
+    const defaults = refitTone(
+      { ...activeProfile.defaultSettings, fittedTone: activeProfile.defaultSettings.fittedTone ?? { exposure: 0, blackPoint: 0 } },
+      documentState.settings.fittedTone,
+    );
     const hasManualAdjustments = mode === 'whiteBalance'
       ? documentState.settings.temperature !== defaults.temperature
         || documentState.settings.tint !== defaults.tint
@@ -2625,6 +2662,7 @@ export default function App() {
       exposure: result.exposure,
       blackPoint: result.blackPoint,
       whitePoint: result.whitePoint,
+      fittedTone: undefined,
     };
 
     if (result.temperature !== null && result.tint !== null) {
@@ -2813,7 +2851,7 @@ export default function App() {
           ...before,
           document: {
             ...before.document,
-            settings: mergeSyncedSettings(source.settings, before.document.settings),
+            settings: refitTone(mergeSyncedSettings(source.settings, before.document.settings), before.document.startupTone),
             profileId: source.profileId,
             labStyleId: source.labStyleId,
             lightSourceId: source.lightSourceId,
@@ -3247,6 +3285,7 @@ export default function App() {
       onLevelAngleChange={handleOverlayLevelAngleChange}
       onToggleFilmBasePicker={handleFilmBasePickerToggle}
       onReanalyzeFilmBase={handleReanalyzeFilmBase}
+      onToggleConversionUpdate={handleToggleConversionUpdate}
       onExportClick={handleExportClick}
       onQuickExport={(preset) => { void handleQuickExport(preset); }}
       onSaveQuickExportPreset={handleSaveQuickExportPreset}

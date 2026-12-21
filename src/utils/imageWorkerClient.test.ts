@@ -238,6 +238,38 @@ describe('ImageWorkerClient', () => {
     client.terminate();
   });
 
+  it('puts a changed film base back after a restart, before rendering', async () => {
+    const { ImageWorkerClient } = await import('./imageWorkerClient');
+    const client = new ImageWorkerClient();
+    const first = MockWorker.instances[0];
+    const answer = (worker: typeof first, index: number, payload: unknown) => (
+      worker.onmessage?.({ data: { id: worker.postedMessages[index].id, ok: true, payload } } as MessageEvent)
+    );
+    const base = (r: number) => ({ sample: { r, g: 150, b: 140 }, source: 'frame-rebate' as const, confidence: 0.7, rejectedCandidates: 0, clamped: false });
+    const decoded = { metadata: { id: 'doc-1', name: 'scan.tiff', width: 1, height: 1 }, previewLevels: [], estimatedFilmBase: base(130) };
+    const initial = client.decode({ documentId: 'doc-1', buffer: new ArrayBuffer(8), fileName: 'scan.tiff', mime: 'image/tiff', size: 8 });
+    answer(first, 0, decoded);
+    await initial;
+    const applied = client.applyFilmBaseEstimate({ documentId: 'doc-1', estimatedFilmBase: base(100), estimatedDensityBalance: null });
+    await flushAsyncWork(8);
+    answer(first, 1, { type: 'reestimate-film-base', estimatedFilmBase: base(100), estimatedFilmBaseSample: base(100).sample, estimatedDensityBalance: null });
+    await applied;
+
+    first.onmessageerror?.({} as MessageEvent);
+    const second = MockWorker.instances[1];
+    const pending = client.render({ ...createRenderPayload(), documentId: 'doc-1' });
+    await flushAsyncWork(8);
+    answer(second, 0, decoded);
+    await flushAsyncWork(8);
+    expect(second.postedMessages[1]).toMatchObject({ type: 'apply-film-base-estimate', payload: { estimatedFilmBase: base(100) } });
+    answer(second, 1, {});
+    await flushAsyncWork(8);
+    expect(second.postedMessages[2].type).toBe('render');
+    answer(second, 2, { documentId: 'doc-1', revision: 1 });
+    await expect(pending).resolves.toMatchObject({ revision: 1 });
+    client.terminate();
+  });
+
   it('rejects pending requests on worker crash and recreates the worker', async () => {
     const { FatalImageWorkerError, ImageWorkerClient } = await import('./imageWorkerClient');
     const client = new ImageWorkerClient();

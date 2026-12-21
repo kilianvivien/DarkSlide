@@ -6,7 +6,8 @@ import { usesColorChannelPipeline } from './pipelineIntent';
 import { isRawExtension } from './rawImport';
 import { getAutoFrameCrop } from './frameDetection';
 import { isDesktopShell, saveExportBlob, saveToDirectory } from './fileBridge';
-import type { AutoAnalyzeResult } from '../types';
+import { refitTone } from './presetRecipe';
+import type { AutoAnalyzeResult, StartupTone } from '../types';
 
 export interface BatchJobEntry {
   id: string;
@@ -30,6 +31,7 @@ export interface BatchJobEntry {
     confidence: number;
   } | null;
   estimatedFlare?: [number, number, number] | null;
+  startupTone?: StartupTone | null;
 }
 
 export interface BatchRunOptions {
@@ -167,6 +169,7 @@ export async function* runBatch(
 ): AsyncGenerator<BatchProgressEvent> {
   let rollFlare: [number, number, number] | null = null;
   let rollAutoAnalysis: AutoAnalyzeResult | null = null;
+  const isNegative = (sharedProfile.filmType ?? 'negative') === 'negative';
 
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index];
@@ -201,6 +204,7 @@ export async function* runBatch(
           const decoded = await workerClient.decode(decodeRequest);
           sourceMetadata = decoded.metadata;
           entry.estimatedFlare = decoded.estimatedFlare;
+          entry.startupTone = decoded.startupTone ?? null;
         } else {
           if (!entry.file) {
             throw new Error(`Missing file for batch entry "${entry.filename}".`);
@@ -219,6 +223,7 @@ export async function* runBatch(
           });
           sourceMetadata = decoded.metadata;
           entry.estimatedFlare = decoded.estimatedFlare;
+          entry.startupTone = decoded.startupTone ?? null;
         }
       } else {
         yield { type: 'progress', entryId: entry.id, progress: 0.35 };
@@ -238,7 +243,8 @@ export async function* runBatch(
 
       yield { type: 'progress', entryId: entry.id, progress: 0.55 };
 
-      const entrySettings = structuredClone(sharedSettings);
+      // Every file shares the look but gets the exposure its own negative needs.
+      const entrySettings = refitTone(structuredClone(sharedSettings), isNegative ? entry.startupTone : null);
       if (entrySettings.dustRemoval) {
         entrySettings.dustRemoval = {
           ...entrySettings.dustRemoval,

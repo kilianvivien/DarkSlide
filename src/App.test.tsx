@@ -35,6 +35,7 @@ const workerState = vi.hoisted(() => ({
   sampleFilmBase: vi.fn(),
   reestimateFilmBase: vi.fn(),
   applyFilmBaseEstimate: vi.fn(),
+  legacyAnalysis: vi.fn(),
   disposeDocument: vi.fn(async () => ({ disposed: true })),
   evictPreviews: vi.fn(async () => ({ evicted: true })),
   trimResidentDocuments: vi.fn(async () => ({ evicted: true })),
@@ -187,6 +188,8 @@ vi.mock('./components/Sidebar', () => ({
     onExport,
     onTogglePicker,
     onReanalyzeFilmBase,
+    conversionUpdateState,
+    onToggleConversionUpdate,
     onSetPointPicker,
     onRedetectFrame,
   }: {
@@ -204,6 +207,8 @@ vi.mock('./components/Sidebar', () => ({
     onExport: () => void;
     onTogglePicker: () => void;
     onReanalyzeFilmBase?: () => void;
+    conversionUpdateState?: 'saved' | 'current' | null;
+    onToggleConversionUpdate?: () => void;
     onSetPointPicker?: (mode: 'black' | 'white' | 'grey' | null) => void;
     onRedetectFrame?: () => void;
   }) => {
@@ -231,6 +236,11 @@ vi.mock('./components/Sidebar', () => ({
         <button type="button" onClick={onReanalyzeFilmBase}>
           Re-analyze Film Base
         </button>
+        {conversionUpdateState && (
+          <button type="button" onClick={onToggleConversionUpdate}>
+            {conversionUpdateState === 'saved' ? 'Update conversion' : 'Back to 1.3'}
+          </button>
+        )}
         <button type="button" onClick={onRedetectFrame}>
           Redetect Frame
         </button>
@@ -507,6 +517,10 @@ vi.mock('./utils/imageWorkerClient', () => ({
       return workerState.reestimateFilmBase(...args);
     }
 
+    legacyAnalysis(...args: Parameters<typeof workerState.legacyAnalysis>) {
+      return workerState.legacyAnalysis(...args);
+    }
+
     applyFilmBaseEstimate(...args: Parameters<typeof workerState.applyFilmBaseEstimate>) {
       return workerState.applyFilmBaseEstimate(...args);
     }
@@ -741,6 +755,7 @@ describe('App import and preview pipeline', () => {
     workerState.sampleFilmBase.mockReset();
     workerState.reestimateFilmBase.mockReset();
     workerState.applyFilmBaseEstimate.mockReset();
+    workerState.legacyAnalysis.mockReset().mockResolvedValue(null);
     workerState.disposeDocument.mockClear();
     workerState.evictPreviews.mockClear();
     workerState.trimResidentDocuments.mockClear();
@@ -1099,6 +1114,64 @@ describe('App import and preview pipeline', () => {
       profileId: 'generic-bw', isColor: false, lightSourceBias: [1, 1, 1], labTemperatureBias: 0,
       settings: { temperature: 12, tint: -5 },
     });
+  });
+
+  it.each(['1.3', '1.4'] as const)('reopens a %s edit with the analysis it was made with', async (version) => {
+    const analysisFor = (r: number, flare: number) => ({
+      filmBase: { sample: { r, g: 150, b: 140 }, source: 'frame-rebate', confidence: 0.7, rejectedCandidates: 0, clamped: false },
+      densityBalance: null,
+      flare: [flare, flare, flare],
+    });
+    const old = { ...analysisFor(100, 0.1), legacy: true };
+    const stored = analysisFor(110, 0.2);
+    const current = analysisFor(130, 0.3);
+    fileBridgeState.isDesktopShell.mockReturnValue(true);
+    fileBridgeState.openImageFile.mockResolvedValue({ file: createFile('restored.tiff', 'image/tiff'), path: '/scans/restored.tiff', size: 12 });
+    fileBridgeState.confirmRestoreSidecar.mockResolvedValue(true);
+    fileBridgeState.readTextFileByPath.mockResolvedValue(JSON.stringify({
+      version: 1, generator: 'DarkSlide', createdAt: '2026-10-04T00:00:00Z',
+      sourceFile: { name: 'restored.tiff', size: 12, dimensions: { width: 300, height: 200 } },
+      settings: createDefaultSettings({ exposure: 9 }), profileId: 'generic-color', profileName: 'Generic Color', isColor: true,
+      colorManagement: DEFAULT_COLOR_MANAGEMENT, exportOptions: DEFAULT_EXPORT_OPTIONS,
+      lightSourceProfileId: null, labStyleId: null,
+      ...(version === '1.4' ? { analysis: stored } : {}),
+    }));
+    workerState.decode.mockResolvedValue({
+      ...createDecodedImage(300, 200),
+      estimatedFilmBase: current.filmBase, estimatedFilmBaseSample: current.filmBase.sample, estimatedFlare: current.flare,
+      startupTone: { exposure: 40, blackPoint: 5 },
+    });
+    workerState.legacyAnalysis.mockResolvedValue(old);
+    workerState.applyFilmBaseEstimate.mockImplementation(async (payload: { estimatedFilmBase: { sample: unknown } }) => ({
+      ...payload, estimatedFilmBaseSample: payload.estimatedFilmBase.sample,
+    }));
+    workerState.render.mockImplementation(async (payload: { documentId: string; revision: number }) => createRenderResult(payload.documentId, payload.revision, 300, 200));
+    render(<App />);
+    const settle = async () => {
+      await flushMicrotasks();
+      await act(async () => { vi.runOnlyPendingTimers(); });
+      await flushMicrotasks();
+    };
+    await act(async () => { fireEvent.click(screen.getByText('Select Files')); });
+    await settle();
+
+    const expected = version === '1.3' ? old : stored;
+    expect(workerState.legacyAnalysis).toHaveBeenCalledTimes(version === '1.3' ? 1 : 0);
+    expect(workerState.applyFilmBaseEstimate).toHaveBeenLastCalledWith(expect.objectContaining({ estimatedFilmBase: expected.filmBase }));
+    expect(workerState.render.mock.calls.at(-1)?.[0]).toMatchObject({ settings: { exposure: 9 }, flareFloor: expected.flare });
+    if (version === '1.4') {
+      expect(screen.queryByText('Update conversion')).toBeNull();
+      return;
+    }
+
+    fireEvent.click(screen.getByText('Update conversion'));
+    await settle();
+    expect(workerState.applyFilmBaseEstimate).toHaveBeenLastCalledWith(expect.objectContaining({ estimatedFilmBase: current.filmBase }));
+    expect(workerState.render.mock.calls.at(-1)?.[0]).toMatchObject({ settings: { exposure: 9 }, flareFloor: current.flare });
+
+    fireEvent.click(screen.getByText('Back to 1.3'));
+    await settle();
+    expect(workerState.render.mock.calls.at(-1)?.[0]).toMatchObject({ settings: { exposure: 9 }, flareFloor: old.flare });
   });
 
   it.each(['automatic', 'manual', 'legacy'] as const)('restores %s sidecar film base in a roll with a shared sample', async (mode) => {

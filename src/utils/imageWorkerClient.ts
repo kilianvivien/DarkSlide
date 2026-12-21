@@ -8,6 +8,7 @@ import {
   ContactSheetRequest,
   ContactSheetResult,
   ConversionAnalysisRequest,
+  ConversionAnalysis,
   ConversionAnalysisResult,
   ConversionParametersDebug,
   ConversionSettings,
@@ -98,6 +99,7 @@ const WORKER_REQUEST_TIMEOUT_MS: Record<WorkerRequest['type'], number> = {
   'conversion-analysis': 10_000,
   'detect-frame': 10_000,
   'compute-flare': 10_000,
+  'legacy-analysis': 10_000,
   'dust-detect': 10_000,
   export: 30_000,
   'contact-sheet': 30_000,
@@ -615,6 +617,18 @@ export class ImageWorkerClient {
     return message.includes(MISSING_DOCUMENT_MESSAGE);
   }
 
+  private storeRecoveredDocument(documentId: string, cached: CachedDecodeRequest) {
+    this.decodeCache.set(documentId, {
+      payload: cached.payload,
+      estimatedFilmBaseSample: cached.estimatedFilmBaseSample,
+      estimatedFilmBase: cached.estimatedFilmBase,
+      estimatedDensityBalance: cached.estimatedDensityBalance,
+      workerEpoch: this.workerEpoch,
+      evictionTimeout: null,
+    });
+    this.scheduleDecodeCacheEviction(documentId);
+  }
+
   private async recoverDocument(documentId: string) {
     const cached = this.decodeCache.get(documentId);
     if (!cached) {
@@ -636,15 +650,19 @@ export class ImageWorkerClient {
       return this.request<DecodedImage>('decode', recoveryPayload, [recoveryPayload.buffer]);
     })()
       .then(() => {
-        this.decodeCache.set(documentId, {
-          payload: cached.payload,
-          estimatedFilmBaseSample: cached.estimatedFilmBaseSample,
-          estimatedFilmBase: cached.estimatedFilmBase,
-          estimatedDensityBalance: cached.estimatedDensityBalance,
-          workerEpoch: this.workerEpoch,
-          evictionTimeout: null,
-        });
-        this.scheduleDecodeCacheEviction(documentId);
+        const store = () => this.storeRecoveredDocument(documentId, cached);
+        // The new decode measured the scan again. Put back the film base that
+        // was in use, which a re-analysis or a reopened edit may have set.
+        const calibration = this.documentCalibration.get(documentId);
+        if (!calibration?.estimatedFilmBase || calibration.estimatedFilmBase === cached.estimatedFilmBase) {
+          store();
+          return undefined;
+        }
+        return this.request('apply-film-base-estimate', {
+          documentId,
+          estimatedFilmBase: calibration.estimatedFilmBase,
+          estimatedDensityBalance: calibration.estimatedDensityBalance,
+        }).then(store);
       })
       .finally(() => {
         this.documentRecovery.delete(documentId);
@@ -1739,6 +1757,15 @@ export class ImageWorkerClient {
     return this.requestWithDocumentRecovery<DetectedFrame | null>(
       documentId,
       () => this.request<DetectedFrame | null>('detect-frame', { documentId }),
+      true,
+    );
+  }
+
+  async legacyAnalysis(documentId: string) {
+    await this.ensureDocumentLoaded(documentId);
+    return this.requestWithDocumentRecovery<ConversionAnalysis | null>(
+      documentId,
+      () => this.request<ConversionAnalysis | null>('legacy-analysis', { documentId }),
       true,
     );
   }

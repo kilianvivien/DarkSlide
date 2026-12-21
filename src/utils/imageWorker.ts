@@ -14,6 +14,7 @@ import {
   ContactSheetRequest,
   ContactSheetResult,
   ConversionAnalysisRequest,
+  ConversionAnalysis,
   ConversionAnalysisResult,
   ConversionParametersDebug,
   ConversionSettings,
@@ -81,6 +82,7 @@ import { extractExifMetadata, extractRasterColorProfile } from './imageMetadata'
 import { detectDustMarks } from './dustDetection';
 import { detectFrame } from './frameDetection';
 import { estimateFlare } from './flareEstimation';
+import { estimateLegacyFilmBase, estimateLegacyFlare } from './legacyAnalysis';
 import { applyDustRemoval, applyDustRemoval16 } from './dustRemoval';
 import { projectDustMarkFromTransformedSpace } from './dustGeometry';
 import {
@@ -1967,6 +1969,34 @@ function handleApplyFilmBaseEstimate(payload: ApplyFilmBaseEstimateRequest): Ree
   } satisfies ReestimateFilmBaseResult;
 }
 
+// What 1.3 measured on this scan: a RAW on its 16-bit data, anything else on
+// the 8-bit canvas.
+function handleLegacyAnalysis(documentId: string): ConversionAnalysis | null {
+  const document = getStoredDocument(documentId);
+  const { width, height } = document.sourceCanvas;
+  const profile = resolveStoredInputProfileId(document, 'auto', 'srgb');
+  const raw = document.metadata.mime.startsWith('image/x-raw') ? document.highDepthSource : undefined;
+  let estimate: FilmBaseEstimate | null = null;
+  if (raw) {
+    estimate = estimateLegacyFilmBase(raw.data, raw.width, raw.height, 3, 255 / 65535);
+  } else {
+    const context = document.sourceCanvas.getContext('2d', { willReadFrequently: true });
+    if (context) estimate = estimateLegacyFilmBase(context.getImageData(0, 0, width, height).data, width, height, 4, 1);
+  }
+  const balance = raw && estimate
+    ? computeRawDensityBalance(raw.data, raw.width, raw.height, estimate.sample, profile)
+    : estimateCanvasDensityBalance(document.sourceCanvas, estimate?.sample ?? null, profile);
+  const guarded = guardFilmBaseAgainstCrush(estimate, document.previews, balance, profile);
+  if (!guarded.estimate) return null;
+  const preview = readAnalysisPreview(documentId);
+  return {
+    filmBase: guarded.estimate,
+    densityBalance: document.cameraColorMatrix ? asCameraMeasuredBalance(guarded.densityBalance) : guarded.densityBalance,
+    flare: estimateLegacyFlare(preview.data, preview.width, preview.height),
+    legacy: true,
+  };
+}
+
 function canUseHighDepthExport(document: StoredDocument, payload: ExportRequest) {
   return Boolean(
     document.highDepthSource
@@ -2298,6 +2328,9 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
         return;
       case 'compute-flare':
         reply(request, handleComputeFlare(request.payload.documentId));
+        return;
+      case 'legacy-analysis':
+        reply(request, handleLegacyAnalysis(request.payload.documentId));
         return;
       case 'dust-detect':
         reply(request, handleDustDetect(request.payload));
