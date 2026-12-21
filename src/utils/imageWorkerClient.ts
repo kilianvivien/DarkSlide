@@ -1763,9 +1763,15 @@ export class ImageWorkerClient {
 
   async legacyAnalysis(documentId: string) {
     await this.ensureDocumentLoaded(documentId);
+    const source = this.decodeCache.get(documentId)?.payload;
     return this.requestWithDocumentRecovery<ConversionAnalysis | null>(
       documentId,
-      () => this.request<ConversionAnalysis | null>('legacy-analysis', { documentId }),
+      async () => {
+        if (!source?.nativeRawPath) return this.request<ConversionAnalysis | null>('legacy-analysis', { documentId });
+        const { invoke } = await import('@tauri-apps/api/core');
+        const rawBuffer = normalizeRawIpcBuffer(await invoke<unknown>('decode_raw_binary', { path: source.nativeRawPath, classic: true }));
+        return this.request<ConversionAnalysis | null>('legacy-analysis', { documentId, rawBuffer, rawFlatField: source.rawFlatField }, [rawBuffer]);
+      },
       true,
     );
   }

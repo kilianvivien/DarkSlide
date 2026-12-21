@@ -238,6 +238,24 @@ describe('ImageWorkerClient', () => {
     client.terminate();
   });
 
+  it('analyses a RAW edit from 1.3 on the pixels 1.3 decoded', async () => {
+    const { ImageWorkerClient } = await import('./imageWorkerClient');
+    const client = new ImageWorkerClient();
+    const worker = MockWorker.instances[0];
+    const initial = client.decode({ documentId: 'raw-doc', buffer: new ArrayBuffer(74), fileName: 'scan.nef', mime: 'image/x-raw-ipc', nativeRawPath: '/scan.nef', size: 74 });
+    worker.onmessage?.({ data: { id: worker.postedMessages[0].id, ok: true, payload: { metadata: { id: 'raw-doc', name: 'scan.nef', width: 1, height: 1 }, previewLevels: [] } } } as MessageEvent);
+    await initial;
+    const classic = new ArrayBuffer(74);
+    nativeState.invoke.mockReset().mockResolvedValue(classic);
+    const pending = client.legacyAnalysis('raw-doc');
+    await vi.waitFor(() => expect(worker.postedMessages).toHaveLength(2));
+    expect(nativeState.invoke).toHaveBeenCalledExactlyOnceWith('decode_raw_binary', { path: '/scan.nef', classic: true });
+    expect(worker.postedMessages[1]).toMatchObject({ type: 'legacy-analysis', payload: { documentId: 'raw-doc', rawBuffer: classic } });
+    worker.onmessage?.({ data: { id: worker.postedMessages[1].id, ok: true, payload: null } } as MessageEvent);
+    await expect(pending).resolves.toBeNull();
+    client.terminate();
+  });
+
   it('puts a changed film base back after a restart, before rendering', async () => {
     const { ImageWorkerClient } = await import('./imageWorkerClient');
     const client = new ImageWorkerClient();

@@ -1,4 +1,6 @@
 
+mod film_demosaic;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7,6 +9,9 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use rawler::decoders::RawDecodeParams;
 use rawler::rawsource::RawSource;
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
+use rawler::imgop::sensor::SensorType;
+use rawler::pixarray::Color2D;
+use rawler::rawimage::RawPhotometricInterpretation;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tauri::menu::{AboutMetadataBuilder, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
@@ -156,27 +161,31 @@ fn encode_raw_ipc_payload(decoded: &DecodedRaw) -> Result<Vec<u8>, String> {
 
 async fn run_raw_decode<T: Send + 'static>(
     path: String,
+    classic: bool,
     finish: impl FnOnce(DecodedRaw) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     // Developing a RAW takes seconds; keep it off the main (UI) thread.
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = raw_decode_limiter().acquire()?;
-        finish(decode_raw_pixels(&path)?)
+        finish(decode_raw_pixels(&path, classic)?)
     })
     .await
     .map_err(|error| error.to_string())?
 }
 
+// `classic` gives the pixels DarkSlide 1.3 worked from. Edits saved by 1.3 are
+// analysed on them, as a small change can make its film base finder choose
+// another area.
 #[tauri::command]
-async fn decode_raw_binary(path: String) -> Result<tauri::ipc::Response, String> {
-    let bytes = run_raw_decode(path, |decoded| encode_raw_ipc_payload(&decoded)).await?;
+async fn decode_raw_binary(path: String, classic: Option<bool>) -> Result<tauri::ipc::Response, String> {
+    let bytes = run_raw_decode(path, classic.unwrap_or(false), |decoded| encode_raw_ipc_payload(&decoded)).await?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
 // JSON variant kept for compatibility; the app uses decode_raw_binary.
 #[tauri::command]
 async fn decode_raw(path: String) -> Result<RawDecodeResult, String> {
-    run_raw_decode(path, |decoded| {
+    run_raw_decode(path, false, |decoded| {
         Ok(RawDecodeResult {
             width: decoded.width,
             height: decoded.height,
@@ -288,8 +297,47 @@ fn develop_calibrated_rgb16(raw_image: &rawler::RawImage) -> Result<(u32, u32, V
     Ok((rgb.width(), rgb.height(), rgb.into_raw()))
 }
 
-fn decode_raw_pixels(path: &str) -> Result<DecodedRaw, String> {
-    decode_raw_pixels_timed(path, &mut RawDecodeTimings::default())
+/// Bayer sensors, with the demosaic made for film.
+fn develop_film_bayer(raw_image: &rawler::RawImage) -> Option<(u32, u32, Vec<u16>)> {
+    let RawPhotometricInterpretation::Cfa(config) = &raw_image.photometric else { return None };
+    let cfa = &config.cfa;
+    if raw_image.cpp != 1 || raw_image.fuji_rotation_width.is_some() || config.sensor != SensorType::Bayer
+        || !cfa.is_rgb() || (cfa.width, cfa.height) != (2, 2) {
+        return None;
+    }
+    let Intermediate::Monochrome(sensor) = (RawDevelop { steps: vec![ProcessingStep::Rescale] })
+        .develop_intermediate(raw_image).ok()? else { return None };
+    let active = raw_image.active_area.unwrap_or(sensor.rect());
+    let pattern = [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(y, x)| cfa.color_at(active.p.y + y, active.p.x + x));
+    let mosaic = sensor.crop(active);
+    let (width, height) = (mosaic.width, mosaic.height);
+    let pixels = film_demosaic::demosaic(&mosaic.data, width, height, pattern)?;
+    let picture = Color2D::<f32, 3>::new_with(pixels, width, height);
+    let picture = match raw_image.crop_area.map(|crop| crop.adapt(&active)) {
+        Some(crop) if crop.d != picture.dim() => picture.crop(crop),
+        _ => picture,
+    };
+    Some((picture.width as u32, picture.height as u32, camera_native_to_srgb_u16(&picture.data)))
+}
+
+/// Any other three-colour sensor, with rawler's own demosaic.
+fn develop_native(raw_image: &rawler::RawImage) -> Option<(u32, u32, Vec<u16>)> {
+    let developed = RawDevelop {
+        steps: vec![
+            ProcessingStep::Rescale,
+            ProcessingStep::Demosaic,
+            ProcessingStep::CropActiveArea,
+            ProcessingStep::CropDefault,
+        ],
+    }.develop_intermediate(raw_image).ok()?;
+    match developed {
+        Intermediate::ThreeColor(pixels) => Some((pixels.width as u32, pixels.height as u32, camera_native_to_srgb_u16(&pixels.data))),
+        _ => None,
+    }
+}
+
+fn decode_raw_pixels(path: &str, classic: bool) -> Result<DecodedRaw, String> {
+    decode_raw_pixels_timed(path, classic, &mut RawDecodeTimings::default())
 }
 
 #[derive(Default, Serialize)]
@@ -315,10 +363,10 @@ pub struct RawPerformanceReport {
 
 /// Release-build benchmark entry point; optionally saves the exact binary
 /// handoff for end-to-end/browser parity tests using real camera files.
-pub fn benchmark_raw(path: &str, output: Option<&str>) -> Result<RawPerformanceReport, String> {
+pub fn benchmark_raw(path: &str, output: Option<&str>, classic: bool) -> Result<RawPerformanceReport, String> {
     let start = std::time::Instant::now();
     let mut timings = RawDecodeTimings::default();
-    let decoded = decode_raw_pixels_timed(path, &mut timings)?;
+    let decoded = decode_raw_pixels_timed(path, classic, &mut timings)?;
     let pack = std::time::Instant::now();
     let bytes = encode_raw_ipc_payload(&decoded)?;
     timings.pack_ms = pack.elapsed().as_secs_f64() * 1000.0;
@@ -328,7 +376,7 @@ pub fn benchmark_raw(path: &str, output: Option<&str>) -> Result<RawPerformanceR
         orientation: decoded.orientation, payload_bytes: bytes.len(), timings })
 }
 
-fn decode_raw_pixels_timed(path: &str, timings: &mut RawDecodeTimings) -> Result<DecodedRaw, String> {
+fn decode_raw_pixels_timed(path: &str, classic: bool, timings: &mut RawDecodeTimings) -> Result<DecodedRaw, String> {
     let start = std::time::Instant::now();
     let raw_source = RawSource::new(Path::new(path)).map_err(|error| error.to_string())?;
     let decoder = rawler::get_decoder(&raw_source).map_err(|error| error.to_string())?;
@@ -356,24 +404,8 @@ fn decode_raw_pixels_timed(path: &str, timings: &mut RawDecodeTimings) -> Result
     // keeps every sample below sensor clipping whatever the scan exposure,
     // light source or camera. Camera white balance is never applied: it is
     // tuned for the photographed scene, not for film.
-    let native = RawDevelop {
-        steps: vec![
-            ProcessingStep::Rescale,
-            ProcessingStep::Demosaic,
-            ProcessingStep::CropActiveArea,
-            ProcessingStep::CropDefault,
-        ],
-    }
-        .develop_intermediate(&raw_image)
-        .ok()
-        .and_then(|intermediate| match intermediate {
-            Intermediate::ThreeColor(pixels) => Some((
-                pixels.width as u32,
-                pixels.height as u32,
-                camera_native_to_srgb_u16(&pixels.data),
-            )),
-            _ => None,
-        });
+    let film = if classic { None } else { develop_film_bayer(&raw_image) };
+    let native = film.or_else(|| develop_native(&raw_image));
     // Monochrome and four-colour sensors keep the calibrated development.
     let (width, height, data, camera_to_srgb) = match native {
         Some((width, height, data)) => (width, height, data, camera_to_srgb_matrix(&raw_image)),

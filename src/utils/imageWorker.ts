@@ -95,6 +95,7 @@ import { usesColorChannelPipeline } from './pipelineIntent';
 import { encodeExportRaster } from './exportEncoder';
 import {
   WorkerError,
+  LegacyAnalysisPayload,
   WorkerMessage,
   WorkerResponse,
   WorkerSuccessPayload,
@@ -1971,11 +1972,18 @@ function handleApplyFilmBaseEstimate(payload: ApplyFilmBaseEstimateRequest): Ree
 
 // What 1.3 measured on this scan: a RAW on its 16-bit data, anything else on
 // the 8-bit canvas.
-function handleLegacyAnalysis(documentId: string): ConversionAnalysis | null {
+function handleLegacyAnalysis({ documentId, rawBuffer, rawFlatField }: LegacyAnalysisPayload): ConversionAnalysis | null {
   const document = getStoredDocument(documentId);
   const { width, height } = document.sourceCanvas;
   const profile = resolveStoredInputProfileId(document, 'auto', 'srgb');
-  const raw = document.metadata.mime.startsWith('image/x-raw') ? document.highDepthSource : undefined;
+  let raw: { data: Uint16Array; width: number; height: number } | undefined;
+  if (rawBuffer) {
+    const decoded = decodeRawIpcPayload(rawBuffer);
+    applyFlatFieldToRawResult(decoded, rawFlatField ?? null);
+    raw = { data: decoded.data as Uint16Array, width: decoded.width, height: decoded.height };
+  } else if (document.metadata.mime.startsWith('image/x-raw')) {
+    raw = document.highDepthSource;
+  }
   let estimate: FilmBaseEstimate | null = null;
   if (raw) {
     estimate = estimateLegacyFilmBase(raw.data, raw.width, raw.height, 3, 255 / 65535);
@@ -2330,7 +2338,7 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
         reply(request, handleComputeFlare(request.payload.documentId));
         return;
       case 'legacy-analysis':
-        reply(request, handleLegacyAnalysis(request.payload.documentId));
+        reply(request, handleLegacyAnalysis(request.payload));
         return;
       case 'dust-detect':
         reply(request, handleDustDetect(request.payload));

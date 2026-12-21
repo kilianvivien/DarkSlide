@@ -45,6 +45,13 @@ export interface DetectFramePayload {
   documentId: string;
 }
 
+export interface LegacyAnalysisPayload {
+  documentId: string;
+  // For a RAW, the file as 1.3 decoded it.
+  rawBuffer?: ArrayBuffer;
+  rawFlatField?: DecodeRequest['rawFlatField'];
+}
+
 export interface ComputeFlarePayload {
   documentId: string;
 }
@@ -68,7 +75,7 @@ export type WorkerRequest =
   | { type: 'conversion-analysis'; payload: ConversionAnalysisRequest }
   | { type: 'detect-frame'; payload: DetectFramePayload }
   | { type: 'compute-flare'; payload: ComputeFlarePayload }
-  | { type: 'legacy-analysis'; payload: ComputeFlarePayload }
+  | { type: 'legacy-analysis'; payload: LegacyAnalysisPayload }
   | { type: 'dust-detect'; payload: DustDetectRequest }
   | { type: 'export'; payload: ExportRequest }
   | { type: 'contact-sheet'; payload: ContactSheetRequest }
