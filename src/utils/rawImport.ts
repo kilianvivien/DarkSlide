@@ -4,6 +4,7 @@ import { IS_LITTLE_ENDIAN } from './binaryEncoding';
 import { decodeProfileChannel, encodeProfileChannel, getColorProfileIdFromName } from './colorProfiles';
 import { applyFlatField, type FlatFieldProfile } from './flatField';
 import { clamp } from './math';
+import { HOLDER_STEP, measurePictureArea } from './pictureArea';
 import { findFilmBase, type PixelBox } from './filmBaseFinder';
 import { preserveProfileCalibration } from './presetRecipe';
 import { EXPOSURE_UNITS_PER_STOP } from './whiteBalance';
@@ -391,10 +392,19 @@ const STARTUP_SHADOW = 0.08;
 const STARTUP_HIGHLIGHT = 0.82;
 // Limits keep a foggy morning foggy and a night scene dark. Well-exposed
 // negatives need up to about 30; only thin ones reach further.
-const STARTUP_EXPOSURE_RANGE = [-10, 60] as const;
+const STARTUP_EXPOSURE_RANGE = [-10, 72] as const;
 const STARTUP_BLACK_POINT_MAX = 40;
-const STARTUP_SAMPLES = 60_000;
-const HOLDER_STEP = 2.2;
+// A thin negative holds the picture in a small density range. Stretching that
+// to a full tone range stretches grain and colour differences just as much, so
+// part of it is taken back. Starts above what a well-exposed negative needs,
+// also when no clear film is visible and the base is only estimated (37).
+const THIN_EXPOSURE = [40, 55] as const;
+// Softer contrast darkens the highlights, so exposure goes up with it, and
+// further on the very thinnest film.
+const THIN_EXTRA_EXPOSURE = 12;
+const THIN_EXTRA_EXPOSURE_MAX = 22;
+const THIN_CONTRAST = -24;
+const THIN_SATURATION = -20;
 const CLEAR_FILM_STEP = 0.03;
 
 // Fits the starting exposure and black point to the density range of the
@@ -414,34 +424,7 @@ export function estimateStartupTone(
     || estimatedFilmBase.source === 'low-confidence' || estimatedFilmBase.confidence < FILM_BASE_CONFIDENCE.reject) {
     return NEUTRAL_STARTUP_TONE;
   }
-  const baseG = clamp(decodeProfileChannel(profileId, estimatedFilmBase.sample.g / 255), 1e-6, 1);
-  const step = Math.max(1, Math.round(Math.sqrt((width * height) / STARTUP_SAMPLES)));
-  const columns = Math.floor((width - 1) / step) + 1;
-  const rows = Math.floor((height - 1) / step) + 1;
-  const densities = new Float32Array(columns * rows);
-  const filmInColumn = new Uint32Array(columns);
-  const filmInRow = new Uint32Array(rows);
-  for (let row = 0; row < rows; row += 1) {
-    for (let column = 0; column < columns; column += 1) {
-      const light = decodeProfileChannel(profileId, pixels[(row * step * width + column * step) * stride + 1] / channelMax);
-      const density = -Math.log10(Math.max(light, 1e-6) / baseG);
-      densities[row * columns + column] = density;
-      if (density < HOLDER_STEP) {
-        filmInColumn[column] += 1;
-        filmInRow[row] += 1;
-      }
-    }
-  }
-  const extent = (counts: Uint32Array) => {
-    const enough = counts.reduce((most, count) => Math.max(most, count), 0) * 0.6;
-    const first = counts.findIndex((count) => count >= enough);
-    let last = counts.length - 1;
-    while (last > first && counts[last] < enough) last -= 1;
-    const margin = (last - first + 1) * 0.06;
-    return [Math.ceil(first + margin), Math.floor(last - margin)];
-  };
-  const [left, right] = extent(filmInColumn);
-  const [top, bottom] = extent(filmInRow);
+  const { densities, columns, left, right, top, bottom } = measurePictureArea(pixels, width, height, stride, channelMax, estimatedFilmBase.sample.g, profileId);
   const picture: number[] = [];
   for (let row = top; row <= bottom; row += 1) {
     for (let column = left; column <= right; column += 1) {
@@ -474,7 +457,11 @@ export function estimateStartupTone(
     const wanted = (shadowLevel - STARTUP_SHADOW * (defaultWhite / 255)) / (1 - STARTUP_SHADOW);
     blackPoint = clamp(wanted * 255 - defaultBlack, 0, STARTUP_BLACK_POINT_MAX);
   }
-  return { exposure: Math.round(exposure), blackPoint: Math.round(blackPoint) };
+  const beyond = Math.max(0, (exposure - THIN_EXPOSURE[0]) / (THIN_EXPOSURE[1] - THIN_EXPOSURE[0]));
+  const thinness = Math.min(1, beyond);
+  const tone: StartupTone = { exposure: Math.min(100, Math.round(exposure + Math.min(THIN_EXTRA_EXPOSURE * beyond, THIN_EXTRA_EXPOSURE_MAX))), blackPoint: Math.round(blackPoint) };
+  if (thinness === 0) return tone;
+  return { ...tone, contrast: Math.round(THIN_CONTRAST * thinness), saturation: Math.round(THIN_SATURATION * thinness) };
 }
 
 export function createRawImportProfile(baseProfile: FilmProfile, settings: ConversionSettings): FilmProfile {

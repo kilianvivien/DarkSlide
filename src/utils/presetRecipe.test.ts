@@ -180,6 +180,12 @@ describe('resolveProfileApplication', () => {
     expect(moved.blackPoint).toBe(base.blackPoint);
     expect(refitTone(moved, thin.startupTone)).toEqual(edited);
 
+    // A thin negative also softens contrast and colour; a normal one does not.
+    const soft = refitTone(edited, { exposure: 80, blackPoint: 0, contrast: -15, saturation: -20 });
+    expect([soft.contrast, soft.saturation]).toEqual([base.contrast - 15, base.saturation - 20]);
+    expect(refitTone({ ...soft, saturation: soft.saturation + 5 }, thin.startupTone).saturation).toBe(base.saturation + 5);
+    expect(refitTone(soft, thin.startupTone)).toEqual(edited);
+
     // Applying the same preset twice does not add the fit twice.
     expect(buildProfileSettingsForDocument(profile, { ...thin, settings: opened }).exposure).toBe(opened.exposure);
 

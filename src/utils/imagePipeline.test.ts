@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createDefaultSettings, FILM_PROFILES } from '../constants';
-import { applyContrast, applyCrushGuard, applyToneStage, buildFloatCurveTables, buildProcessingUniforms, composeCameraColorMatrix, computeDensityBalance, computeResidualBaseOffset, createCenteredAspectCrop, createCurveLut, FLOAT_CURVE_TABLE_SIZE, FloatRgbRaster, getCropPixelBounds, getRotatedDimensions, getTransformedDimensions, getInversionWorkingProfile, processFloatRaster, processImageData, resolveDensityInversionParams, resolveEffectiveSettings, resolveToneStageParams, rotateCropClockwise, wouldBaseCrushImage } from './imagePipeline';
+import { applyContrast, applyCrushGuard, applyToneStage, buildFloatCurveTables, buildProcessingUniforms, composeCameraColorMatrix, computeDensityBalance, computeRawDensityBalance, computeResidualBaseOffset, createCenteredAspectCrop, createCurveLut, FLOAT_CURVE_TABLE_SIZE, FloatRgbRaster, getCropPixelBounds, getRotatedDimensions, getTransformedDimensions, getInversionWorkingProfile, processFloatRaster, processImageData, resolveDensityInversionParams, resolveEffectiveSettings, resolveToneStageParams, rotateCropClockwise, wouldBaseCrushImage } from './imagePipeline';
 import { ColorMatrix, FilmBaseEstimate } from '../types';
 import { convertRgbBetweenProfiles, decodeProfileChannel, encodeProfileChannel } from './colorProfiles';
 
@@ -443,6 +443,31 @@ describe('computeDensityBalance', () => {
     expect(balance.scaleB).toBeLessThan(2);
     expect(balance.scaleR).not.toBeCloseTo(1, 3);
     expect(balance.scaleB).not.toBeCloseTo(1, 3);
+  });
+
+  it('takes magenta out of the highlights on thin film only', () => {
+    // Densities per channel above a clear base; the last patch is the brightest.
+    const film = (tones: number[][]) => {
+      const data = new Uint16Array(200 * 200 * 3);
+      for (let pixel = 0; pixel < 200 * 200; pixel += 1) {
+        const tone = pixel % 50 === 0 ? tones[tones.length - 1] : tones[pixel % (tones.length - 1)];
+        tone.forEach((density, channel) => {
+          data[pixel * 3 + channel] = Math.round(encodeProfileChannel('srgb', 0.5 * 10 ** -density) * 65535);
+        });
+      }
+      const code = encodeProfileChannel('srgb', 0.5) * 255;
+      return computeRawDensityBalance(data, 200, 200, { r: code, g: code, b: code });
+    };
+    const tones = (scale: number, highlight: number[]) => (
+      [...[0.05, 0.1, 0.15, 0.2, 0.25, 0.3].map((density) => [density * scale, density * scale, density * scale]), highlight]
+    );
+    const magenta = film(tones(1, [0.45, 0.4, 0.45]));
+    expect(magenta.scaleR).toBeCloseTo(1 - 0.05 / 0.45, 2);
+    expect(magenta.scaleB).toBeCloseTo(1 - 0.05 / 0.45, 2);
+    const warm = film(tones(1, [0.45, 0.4, 0.35]));
+    expect([warm.scaleR, warm.scaleB]).toEqual([expect.closeTo(1, 2), expect.closeTo(1, 2)]);
+    const normal = film(tones(3, [1.35, 1.2, 1.35]));
+    expect([normal.scaleR, normal.scaleB]).toEqual([expect.closeTo(1, 2), expect.closeTo(1, 2)]);
   });
 
   it('rejects a clamp-boundary blue scale as untrustworthy (Img2188 shape)', () => {

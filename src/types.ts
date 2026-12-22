@@ -249,7 +249,7 @@ export interface ConversionSettings {
   // Explicit film calibration survives renaming/saving a profile. Missing
   // values retain the legacy stock-ID lookup and per-image automatic analysis.
   densityBalance?: DensityBalance | null;
-  // The part of exposure and blackPoint that was fitted to this one negative.
+  // The part of the tone that was fitted to this one negative.
   // Presets, synced frames and batch files swap it for their own; missing
   // means the values are meant exactly as they are.
   fittedTone?: StartupTone;
@@ -484,6 +484,9 @@ export interface ConversionAnalysis {
 export interface StartupTone {
   exposure: number;
   blackPoint: number;
+  // Only on thin negatives: added to the look's own contrast and saturation.
+  contrast?: number;
+  saturation?: number;
 }
 
 export interface DecodedImage {

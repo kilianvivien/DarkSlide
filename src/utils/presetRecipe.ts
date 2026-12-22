@@ -39,6 +39,8 @@ export function refitTone(settings: ConversionSettings, tone: StartupTone | null
     ...settings,
     exposure: clamp(settings.exposure - settings.fittedTone.exposure + next.exposure, -100, 100),
     blackPoint: clamp(settings.blackPoint - settings.fittedTone.blackPoint + next.blackPoint, 0, 80),
+    contrast: clamp(settings.contrast - (settings.fittedTone.contrast ?? 0) + (next.contrast ?? 0), -100, 100),
+    saturation: clamp(settings.saturation - (settings.fittedTone.saturation ?? 0) + (next.saturation ?? 0), 0, 200),
     fittedTone: { ...next },
   };
 }

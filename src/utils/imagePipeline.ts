@@ -22,6 +22,7 @@ import { DENSITY_TO_POSITIVE_GAMMA, FILM_BASE_CONFIDENCE, FILM_STOCK_DENSITY_PRE
 import { convertRgbBetweenProfiles, decodeProfileChannel, encodeProfileChannel, getLinearTransformMatrix, getTransferMode } from './colorProfiles';
 import { sampleCubeLut } from './cubeLut';
 import { clamp } from './math';
+import { HOLDER_STEP, measurePictureArea } from './pictureArea';
 import { createLinearGainApplier, isIdentityGains, resolveExposureGain, resolveWhiteBalanceGains, type RgbGains } from './whiteBalance';
 
 const LUMA_R = 0.299;
@@ -36,6 +37,10 @@ const DENSITY_BALANCE_CLAMP_HIGH = 2;
 const DENSITY_BALANCE_MAX_TRANSMITTANCE_RATIO = 10 ** -3;
 const DENSITY_BALANCE_MIN_LINEAR = 1e-5;
 const DENSITY_BALANCE_MIN_SPREAD = 0.05;
+// Where the green density of the brightest tones makes a negative thin: fully
+// at or below the first, not at all from the second.
+const THIN_HIGHLIGHT_DENSITY = [0.55, 0.65] as const;
+const THIN_MAX_MAGENTA = 0.06;
 const CAMERA_MEASURED_MAX_OFFSET_RED = 0.12;
 const CAMERA_MEASURED_MAX_OFFSET_BLUE = 0.06;
 let scratchUint8: Uint8ClampedArray | null = null;
@@ -864,6 +869,31 @@ export function computeRawDensityBalance(
   return computeRasterDensityBalance(rgb, width, height, 3, 65535, filmBaseSample, profileId);
 }
 
+// Density above the film base that the brightest 1% of the picture reaches.
+function measureHighlightDensity(
+  data: ArrayLike<number>,
+  width: number,
+  height: number,
+  channels: 3 | 4,
+  channelMax: number,
+  filmBaseGreen: number,
+  base: [number, number, number],
+  profileId: InputProfileSpec,
+) {
+  const area = measurePictureArea(data, width, height, channels, channelMax, filmBaseGreen, profileId);
+  const picture: [number[], number[], number[]] = [[], [], []];
+  for (let row = area.top; row <= area.bottom; row += 1) {
+    for (let column = area.left; column <= area.right; column += 1) {
+      if (area.densities[row * area.columns + column] >= HOLDER_STEP) continue;
+      const index = (row * area.step * width + column * area.step) * channels;
+      picture.forEach((list, channel) => {
+        list.push(-Math.log10(Math.max(decodeProfileChannel(profileId, data[index + channel] / channelMax), DENSITY_EPSILON) / base[channel]));
+      });
+    }
+  }
+  return picture.map((list) => list.sort((first, second) => first - second)[Math.floor((list.length - 1) * 0.99)] ?? 0);
+}
+
 function computeRasterDensityBalance(
   data: ArrayLike<number>,
   width: number,
@@ -967,13 +997,34 @@ function computeRasterDensityBalance(
   // green after scaling; it is relative to `filmBaseSample` and only applied,
   // damped, to camera-measured balances (see resolveDensityInversionParams).
   const lowG = bandMean(densitiesG, 0.05, 0.25);
+  const [topR, topG, topB] = measureHighlightDensity(data, width, height, channels, channelMax, filmBaseSample.g, [baseR, baseG, baseB], profileId);
+  const [thin, normal] = THIN_HIGHLIGHT_DENSITY;
+  const thinness = topG > 0 ? clamp((normal - topG) / (normal - thin), 0, 1) : 0;
+  // The thin band of a thin negative is a large part of its whole range, so an
+  // offset that adds red or blue there tints the picture. It fades out as film gets
+  // thinner; one that takes red or blue away stays.
+  const settle = (offset: number, limit: number) => (
+    offset > 0 && thinness > 0 ? Math.min(offset, limit) * (1 - thinness) : offset
+  );
+  const offsetR = settle(lowG - scaleR * bandMean(densitiesR, 0.05, 0.25), CAMERA_MEASURED_MAX_OFFSET_RED);
+  const offsetB = settle(lowG - scaleB * bandMean(densitiesB, 0.05, 0.25), CAMERA_MEASURED_MAX_OFFSET_BLUE);
+
+  // On thin film the brightest tones can end up magenta: red and blue both
+  // above green. Light can be warm or cool, but hardly ever that, so the share
+  // they have in common comes off. A warm or a cool highlight keeps its colour.
+  const magenta = thinness > 0 ? thinness * clamp(Math.min(
+    scaleR * topR + clamp(offsetR, -CAMERA_MEASURED_MAX_OFFSET_RED, CAMERA_MEASURED_MAX_OFFSET_RED) - topG,
+    scaleB * topB + clamp(offsetB, -CAMERA_MEASURED_MAX_OFFSET_BLUE, CAMERA_MEASURED_MAX_OFFSET_BLUE) - topG,
+  ), 0, THIN_MAX_MAGENTA) : 0;
+  if (magenta === 0) return { scaleR, scaleG: 1, scaleB, source: 'auto-histogram', offsetR, offsetB };
+
   return {
-    scaleR,
+    scaleR: scaleR - magenta / topR,
     scaleG: 1,
-    scaleB,
+    scaleB: scaleB - magenta / topB,
     source: 'auto-histogram',
-    offsetR: lowG - scaleR * bandMean(densitiesR, 0.05, 0.25),
-    offsetB: lowG - scaleB * bandMean(densitiesB, 0.05, 0.25),
+    offsetR,
+    offsetB,
   };
 }
 

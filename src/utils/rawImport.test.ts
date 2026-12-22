@@ -319,7 +319,7 @@ describe('rawImport', () => {
       expect(normal).toBeGreaterThan(5);
       expect(normal).toBeLessThan(30);
       expect(thin).toBeGreaterThan(40);
-      expect(estimate(0.2).exposure).toBe(60);
+      expect(estimate(0.2).exposure).toBe(94);
       expect(estimate(2.1).exposure).toBeLessThanOrEqual(0);
     });
 
