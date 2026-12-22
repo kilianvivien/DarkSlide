@@ -3,6 +3,7 @@ import {
   buildPngChunk,
   concatUint8Arrays,
   deflateStore,
+  IS_LITTLE_ENDIAN,
   writeUint16Be,
   writeUint16Le,
   writeUint32Be,
@@ -278,20 +279,23 @@ export function encodePng(raster: ExportRaster, bitDepth: ExportBitDepth, iccPro
 // Quantize in bounded strips, in the destination byte order. Neither encoder
 // needs a second full-image RGB buffer or a concatenated output allocation.
 function rgbStrip(raster: ExportRaster, firstRow: number, rows: number, bitDepth: ExportBitDepth, littleEndian = false) {
-  const bytes = new Uint8Array(raster.width * rows * 3 * (bitDepth === 16 ? 2 : 1));
-  let offset = 0;
-  for (let y = firstRow; y < firstRow + rows; y++) {
-    for (let x = 0; x < raster.width; x++) {
-      for (let c = 0; c < 3; c++) {
-        const sample = isImageDataRaster(raster) ? raster.data[(y * raster.width + x) * 4 + c] / 255 : getRasterSample(raster, x, y, c);
-        if (bitDepth === 16) {
-          (littleEndian ? writeUint16Le : writeUint16Be)(bytes, offset, toUint16Sample(sample));
-          offset += 2;
-        } else { bytes[offset++] = toUint8Sample(sample); }
-      }
+  const { data } = raster;
+  const count = raster.width * rows * 3;
+  const channels = isImageDataRaster(raster) ? 4 : raster.channels ?? 3;
+  const highest = bitDepth === 16 ? 65_535 : 255;
+  const scale = isImageDataRaster(raster) ? highest / 255 : highest;
+  const samples = bitDepth === 16 ? new Uint16Array(count) : new Uint8Array(count);
+  const swap = bitDepth === 16 && littleEndian !== IS_LITTLE_ENDIAN;
+  let source = firstRow * raster.width * channels;
+  for (let target = 0; target < count; target += 3) {
+    for (let channel = 0; channel < 3; channel += 1) {
+      const value = data[source + channel] * scale;
+      const code = value > 0 ? (value < highest ? Math.round(value) : highest) : 0;
+      samples[target + channel] = swap ? ((code & 255) << 8) | (code >>> 8) : code;
     }
+    source += channels;
   }
-  return bytes;
+  return new Uint8Array(samples.buffer);
 }
 
 export async function encodePngBlob(raster: ExportRaster, bitDepth: ExportBitDepth, iccProfile?: Uint8Array | null, profileName?: string | null) {
@@ -303,13 +307,19 @@ export async function encodePngBlob(raster: ExportRaster, bitDepth: ExportBitDep
   ihdr[8] = bitDepth; ihdr[9] = 2;
   const parts: BlobPart[] = [PNG_SIGNATURE, buildPngChunk('IHDR', ihdr)];
   if (iccProfile) parts.push(createIccPngChunk(iccProfile, profileName ?? undefined));
+  const rowBytes = raster.width * 3 * (bitDepth === 16 ? 2 : 1);
+  const rowsPerStrip = Math.max(1, Math.floor(512 * 1024 / rowBytes));
   let y = 0;
   const input = new ReadableStream<Uint8Array<ArrayBuffer>>({
     pull(controller) {
       if (y >= raster.height) { controller.close(); return; }
-      const bytes = rgbStrip(raster, y++, 1, bitDepth);
-      const row = new Uint8Array(bytes.length + 1); row.set(bytes, 1);
-      controller.enqueue(row);
+      const rows = Math.min(rowsPerStrip, raster.height - y);
+      const bytes = rgbStrip(raster, y, rows, bitDepth);
+      y += rows;
+      // Each scanline starts with its filter type, 0 for none.
+      const lines = new Uint8Array((rowBytes + 1) * rows);
+      for (let row = 0; row < rows; row += 1) lines.set(bytes.subarray(row * rowBytes, (row + 1) * rowBytes), row * (rowBytes + 1) + 1);
+      controller.enqueue(lines);
     },
   });
   const reader = input.pipeThrough(new CompressionStream('deflate')).getReader();

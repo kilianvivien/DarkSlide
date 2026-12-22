@@ -1,5 +1,6 @@
 import UTIF from 'utif';
 import { MAX_HIGH_DEPTH_RAW_PIXELS } from '../constants';
+import { IS_LITTLE_ENDIAN } from './binaryEncoding';
 import { rgb16ToRgba8 } from './rawImport';
 
 type TiffFrame = {
@@ -220,6 +221,15 @@ function readInterleavedSamples<TFrame extends TiffFrame>(
   return output;
 }
 
+// Little-endian samples, read in place where the platform and alignment allow.
+function readSampleCodes(bytes: Uint8Array, bits: 8 | 16, count: number): Uint8Array | Uint16Array {
+  if (bits === 8) return bytes;
+  if (IS_LITTLE_ENDIAN && bytes.byteOffset % 2 === 0) return new Uint16Array(bytes.buffer, bytes.byteOffset, count);
+  const values = new Uint16Array(count);
+  for (let index = 0; index < count; index += 1) values[index] = bytes[index * 2] | (bytes[index * 2 + 1] << 8);
+  return values;
+}
+
 function readPixels<TFrame extends TiffFrame>(
   buffer: ArrayBuffer,
   decoder: TiffDecoder<TFrame>,
@@ -252,23 +262,23 @@ function readPixels<TFrame extends TiffFrame>(
     throw new TiffDecodeError('TIFF_UNSUPPORTED', 'The TIFF file is missing part of its pixel data.');
   }
 
-  const sampleAt = layout.bits === 16
-    ? (index: number) => bytes[index * 2] | (bytes[index * 2 + 1] << 8)
-    : (index: number) => bytes[index] * 257;
+  const values = readSampleCodes(bytes, layout.bits, pixels * samples);
   const colorSamples = photometric === 2 ? 3 : 1;
+  const [green, blue] = colorSamples === 3 ? [1, 2] : [0, 0];
+  const invert = photometric === 0 ? 65535 : 0;
+  const scale = layout.bits === 16 ? 1 : 257;
   const rgb16 = new Uint16Array(pixels * 3);
-  for (let pixel = 0; pixel < pixels; pixel += 1) {
-    for (let channel = 0; channel < 3; channel += 1) {
-      const value = sampleAt(pixel * samples + (colorSamples === 3 ? channel : 0));
-      rgb16[pixel * 3 + channel] = photometric === 0 ? 65535 - value : value;
-    }
+  for (let source = 0, target = 0; target < rgb16.length; source += samples, target += 3) {
+    rgb16[target] = (values[source] * scale) ^ invert;
+    rgb16[target + 1] = (values[source + green] * scale) ^ invert;
+    rgb16[target + 2] = (values[source + blue] * scale) ^ invert;
   }
 
   const data = new Uint8ClampedArray(rgb16ToRgba8(rgb16, width, height).buffer);
   let transparent = false;
   if (hasAlpha) {
     for (let pixel = 0; pixel < pixels; pixel += 1) {
-      const alpha = sampleAt(pixel * samples + colorSamples);
+      const alpha = values[pixel * samples + colorSamples] * scale;
       data[pixel * 4 + 3] = Math.round(alpha / 257);
       transparent ||= alpha < 65535;
     }

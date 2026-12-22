@@ -1,5 +1,6 @@
 import { createDefaultSettings, DENSITY_TO_POSITIVE_GAMMA, FILM_BASE_CONFIDENCE, MAX_HIGH_DEPTH_RAW_PIXELS, RAW_EXTENSIONS } from '../constants';
 import { ColorMatrix, ConversionSettings, DecodeRequest, FilmBaseEstimate, FilmBaseSample, FilmProfile, InputProfileSpec, RawDecodeResult, StartupTone } from '../types';
+import { IS_LITTLE_ENDIAN } from './binaryEncoding';
 import { decodeProfileChannel, encodeProfileChannel, getColorProfileIdFromName } from './colorProfiles';
 import { applyFlatField, type FlatFieldProfile } from './flatField';
 import { clamp } from './math';
@@ -61,6 +62,16 @@ export function rgb16ToRgba8(rgb: ArrayLike<number>, width: number, height: numb
   }
 
   const rgba = new Uint8Array(width * height * 4);
+  if (rgb instanceof Uint16Array) {
+    // Same as dividing by 257 and rounding, for every 16-bit code.
+    for (let sourceIndex = 0, targetIndex = 0; sourceIndex < expectedLength; sourceIndex += 3, targetIndex += 4) {
+      rgba[targetIndex] = (rgb[sourceIndex] * 255 + 32895) >>> 16;
+      rgba[targetIndex + 1] = (rgb[sourceIndex + 1] * 255 + 32895) >>> 16;
+      rgba[targetIndex + 2] = (rgb[sourceIndex + 2] * 255 + 32895) >>> 16;
+      rgba[targetIndex + 3] = 255;
+    }
+    return rgba;
+  }
   for (let sourceIndex = 0, targetIndex = 0; sourceIndex < rgb.length; sourceIndex += 3, targetIndex += 4) {
     rgba[targetIndex] = Math.round((rgb[sourceIndex] ?? 0) / 257);
     rgba[targetIndex + 1] = Math.round((rgb[sourceIndex + 1] ?? 0) / 257);
@@ -78,8 +89,6 @@ const RAW_IPC_COLOR_SPACE_SRGB = 0;
 const RAW_IPC_COLOR_SPACE_CAMERA = 1;
 // Refuse to allocate for anything larger than any real sensor produces.
 export const MAX_RAW_IPC_PIXELS = 400_000_000;
-
-const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 function toRawIpcBytes(payload: unknown): Uint8Array {
   if (payload instanceof ArrayBuffer) return new Uint8Array(payload);

@@ -4,7 +4,7 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createDefaultSettings } from '../constants';
 import type { ColorProfileId, FilmProfileType } from '../types';
 import { ImageKernels, setImageKernels } from './imageKernels';
-import { processFloatRaster } from './imagePipeline';
+import { processFloatRaster, processImageData } from './imagePipeline';
 import { applyFlatField, type FlatFieldProfile } from './flatField';
 
 let kernels: ImageKernels;
@@ -52,6 +52,33 @@ describe('Rust image kernel parity', () => {
       }
       }
     }
+  });
+  it.each([['16-bit codes', true], ['resampled values between them', false]])('converts %s like the reference', (_name, coded) => {
+    const samples = Float32Array.from({ length: 30_000 }, (_, i) => {
+      const value = ((i * 7919) % 65536) / 65535;
+      return coded ? value : (value + ((i * 104729) % 1000) / 1000 / 65535) * 0.999;
+    });
+    for (const exposure of [0, 60]) {
+      const settings = createDefaultSettings({ exposure, temperature: 12, filmBaseSample: { r: 210, g: 181, b: 128 } });
+      const run = () => processFloatRaster({ width: 100, height: 100, data: samples.slice() }, settings, true, 'processed').data;
+      setImageKernels(null); const expected = run();
+      setImageKernels(kernels); const actual = run();
+      let error = 0;
+      for (let i = 0; i < actual.length; i++) error = Math.max(error, Math.abs(actual[i] - expected[i]));
+      expect(error).toBeLessThan(1 / 65535);
+    }
+  });
+  it('converts 8-bit previews like the reference and leaves alpha alone', () => {
+    const settings = createDefaultSettings({ exposure: 20, temperature: 12, filmBaseSample: { r: 210, g: 181, b: 128 } });
+    const run = () => {
+      const data = Uint8ClampedArray.from({ length: 256 * 256 * 4 }, (_, i) => (i * 7919) >>> 5);
+      const histogram = processImageData({ width: 256, height: 256, data } as unknown as ImageData, settings, true, 'processed');
+      return { data, histogram };
+    };
+    setImageKernels(null); const expected = run();
+    setImageKernels(kernels); const actual = run();
+    expect(actual.histogram).toEqual(expected.histogram);
+    expect(actual.data).toEqual(expected.data);
   });
   it('keeps identity geometry exact and uses the same bilinear edge behavior', () => {
     const source = Uint16Array.from({ length: 7 * 5 * 3 }, (_, i) => (i * 613) % 65536);

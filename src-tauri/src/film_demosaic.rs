@@ -69,25 +69,63 @@ pub fn demosaic(mosaic: &[f32], width: usize, height: usize, cfa: [usize; 4]) ->
         .map(|(i, value)| scales[cfa[((i / width) & 1) * 2 + ((i % width) & 1)]].forward(*value)).collect();
     let (padded, stride) = pad(&density, width, height);
     let mut output = vec![[0.0f32; 3]; width * height];
-    output.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
-        for (x, pixel) in row.iter_mut().enumerate() {
-            let phase = (y & 1) * 2 + (x & 1);
+    output.par_chunks_mut(width).enumerate().for_each_init(|| RowFilter::new(stride), |work, (y, row)| {
+        work.load(&padded[(y + PAD - RADIUS) * stride..][..SIZE * stride], stride);
+        for first in 0..2 {
+            let phase = (y & 1) * 2 + first;
             let color = cfa[phase];
-            pixel[color] = mosaic[y * width + x].max(0.0);
-            let start = (y + PAD - RADIUS) * stride + x + PAD - RADIUS;
             for (filter, target) in filters[phase].iter().zip(missing(color)) {
-                let mut sum = 0.0;
-                for (line, weights) in filter.chunks_exact(SIZE).enumerate() {
-                    let samples = &padded[start + line * stride..][..SIZE];
-                    for (sample, weight) in samples.iter().zip(weights) {
-                        sum += sample * weight;
-                    }
+                let sums = work.apply(filter, first, (width - first).div_ceil(2));
+                for (pixel, (x, sum)) in row[first..].iter_mut().step_by(2).zip((first..).step_by(2).zip(sums)) {
+                    pixel[target] = scales[target].back(keep_in_range(*sum, &padded, stride, (y + PAD) * stride + x + PAD, phase, target, &cfa));
                 }
-                pixel[target] = scales[target].back(keep_in_range(sum, &padded, stride, (y + PAD) * stride + x + PAD, phase, target, &cfa));
+            }
+            for (pixel, value) in row[first..].iter_mut().step_by(2).zip(mosaic[y * width + first..].iter().step_by(2)) {
+                pixel[color] = value.max(0.0);
             }
         }
     });
     Some(output)
+}
+
+/// Runs a filter along one row at every other pixel. Splitting the lines into
+/// even and odd columns puts the samples a tap needs next to each other, so
+/// the compiler can work on several pixels at once. Each pixel still adds its
+/// products in the same order, line by line.
+struct RowFilter {
+    columns: Vec<f32>,
+    half: usize,
+    sums: Vec<f32>,
+}
+
+impl RowFilter {
+    fn new(stride: usize) -> Self {
+        let half = stride.div_ceil(2);
+        RowFilter { columns: vec![0.0; 2 * SIZE * half], half, sums: vec![0.0; half] }
+    }
+    fn load(&mut self, lines: &[f32], stride: usize) {
+        for (line, split) in lines.chunks_exact(stride).zip(self.columns.chunks_exact_mut(2 * self.half)) {
+            let (even, odd) = split.split_at_mut(self.half);
+            even.iter_mut().zip(line.iter().step_by(2)).for_each(|(to, from)| *to = *from);
+            odd.iter_mut().zip(line[1..].iter().step_by(2)).for_each(|(to, from)| *to = *from);
+        }
+    }
+    fn apply(&mut self, filter: &Filter, first: usize, count: usize) -> &[f32] {
+        let sums = &mut self.sums[..count];
+        sums.fill(0.0);
+        for (split, weights) in self.columns.chunks_exact(2 * self.half).zip(filter.chunks_exact(SIZE)) {
+            let taps: [&[f32]; SIZE] = std::array::from_fn(|tap| {
+                let column = first + PAD - RADIUS + tap;
+                &split[(column & 1) * self.half + column / 2..][..count]
+            });
+            for (i, sum) in sums.iter_mut().enumerate() {
+                for (tap, weight) in taps.iter().zip(weights) {
+                    *sum += tap[i] * weight;
+                }
+            }
+        }
+        sums
+    }
 }
 
 /// A linear filter overshoots beside the film holder or bare light. Allow

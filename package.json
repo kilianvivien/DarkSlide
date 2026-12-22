@@ -12,6 +12,7 @@
     "lint": "eslint .",
     "test": "vitest run",
     "bench": "node evaluation/bench/run.mjs",
+    "bench:speed": "node evaluation/bench/speed.mjs",
     "evaluate:color": "node scripts/color-accuracy.mjs",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",

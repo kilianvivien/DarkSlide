@@ -29,20 +29,39 @@ export class ImageKernels {
         : new Float32Array(this.exports.memory.buffer, pointer, length);
   }
   process(data: Float32Array, channels: number, params: Float64Array, curves: Float32Array) {
+    this.convert(data.length, channels, params, curves,
+      (batch, offset) => batch.set(data.subarray(offset, offset + batch.length)),
+      (batch, offset) => data.set(batch, offset));
+  }
+  // The same conversion on 8-bit RGBA. Alpha is left alone.
+  processBytes(data: Uint8ClampedArray, params: Float64Array, curves: Float32Array) {
+    this.convert(data.length, 4, params, curves,
+      (batch, offset) => { for (let i = 0; i < batch.length; i += 1) batch[i] = data[offset + i] / 255; },
+      (batch, offset) => {
+        for (let i = 0; i < batch.length; i += 4) {
+          data[offset + i] = Math.round(batch[i] * 255);
+          data[offset + i + 1] = Math.round(batch[i + 1] * 255);
+          data[offset + i + 2] = Math.round(batch[i + 2] * 255);
+        }
+      });
+  }
+  private convert(total: number, channels: number, params: Float64Array, curves: Float32Array,
+    read: (batch: Float32Array, offset: number) => void, write: (batch: Float32Array, offset: number) => void) {
     const handles: number[] = [];
     try {
       const p = this.allocate(1, params.length); handles.push(p);
       const c = this.allocate(0, curves.length); handles.push(c);
-      const length = Math.min(data.length, BATCH_PIXELS * channels);
+      const length = Math.min(total, BATCH_PIXELS * channels);
       const d = this.allocate(0, length); handles.push(d);
       this.view(1, p, params.length).set(params);
       this.view(0, c, curves.length).set(curves);
-      for (let offset = 0; offset < data.length; offset += length) {
-        const count = Math.min(length, data.length - offset);
+      for (let offset = 0; offset < total; offset += length) {
+        const count = Math.min(length, total - offset);
         // The padding in the last batch is never copied back to the raster.
-        this.view(0, d, length).set(data.subarray(offset, offset + count));
+        read(this.view(0, d, count) as Float32Array, offset);
         if (!this.exports.process(d, channels, p, c)) throw new Error('Invalid image kernel parameters.');
-        data.set(this.view(0, d, count) as Float32Array, offset);
+        // The first batch builds tables, which can move the memory.
+        write(this.view(0, d, count) as Float32Array, offset);
       }
     } finally { handles.forEach((handle) => this.exports.release(handle)); }
   }
@@ -109,5 +128,10 @@ export function loadImageKernels() {
 // WebAssembly linear memory cannot shrink. Drop a large export instance once
 // its buffers have been released so inactive documents do not retain it.
 export function recycleImageKernels() {
-  if (kernels && kernels.memoryBytes > 32 * 1024 * 1024) { kernels = null; loading = null; }
+  if (kernels && kernels.memoryBytes > 32 * 1024 * 1024) {
+    kernels = null;
+    loading = null;
+    // Previews use the kernels too, so replace the instance straight away.
+    void loadImageKernels();
+  }
 }

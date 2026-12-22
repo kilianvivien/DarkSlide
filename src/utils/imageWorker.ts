@@ -84,6 +84,7 @@ import { detectFrame } from './frameDetection';
 import { estimateFlare } from './flareEstimation';
 import { estimateLegacyFilmBase, estimateLegacyFlare } from './legacyAnalysis';
 import { applyDustRemoval, applyDustRemoval16 } from './dustRemoval';
+import { copyQuarterTurn } from './highDepthGeometry';
 import { projectDustMarkFromTransformedSpace } from './dustGeometry';
 import {
   prepareGeometryCacheEntry,
@@ -744,6 +745,11 @@ function transformHighDepthSource(source: HighDepthSource, settings: ConversionS
   );
   const cropBounds = getCropPixelBounds(normalizeCrop(settings), rotatedWidth, rotatedHeight);
 
+  const copied = copyQuarterTurn(source.data, source.width, source.height, rotation, cropBounds);
+  if (copied) {
+    return { width: cropBounds.width, height: cropBounds.height, data: copied, channels: 3 as const };
+  }
+
   const radians = (rotation * Math.PI) / 180;
   const cosine = Math.cos(radians);
   const sine = Math.sin(radians);
@@ -1327,8 +1333,9 @@ function handleDustDetect(payload: DustDetectRequest) {
 }
 
 async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
+  // Previews convert with the kernels as well when there is no GPU.
+  await loadImageKernels();
   if (payload.mime === 'image/x-raw-ipc') {
-    await loadImageKernels();
     const startedAt = performance.now();
     const raw = decodeRawIpcPayload(payload.buffer);
     const flatField = applyFlatFieldToRawResult(raw, payload.rawFlatField ?? null);

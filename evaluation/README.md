@@ -160,3 +160,5 @@ The evaluator, schema, and much of this procedure were contributed by [tdurieux]
 ## Film bench
 
 `npm run bench -- <name>` measures film base detection and automatic dust on local scans listed in `bench/manifest.json`. The scans live in `Resources/Bench/scans`, outside git, so the command only works where they are present. It needs Rust to decode scans the first time. Reports go to `Resources/Bench/results/<name>/`.
+
+`npm run bench:speed` times the pipeline instead, on a synthetic negative, so it runs anywhere. See [PERFORMANCE.md](../PERFORMANCE.md).

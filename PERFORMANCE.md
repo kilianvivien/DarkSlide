@@ -121,3 +121,35 @@ macOS app bundling passed. The rebuilt desktop app imported Img1875.nef and
 saved a 6048 × 4032 TIFF with 16 bits per channel and a 516-byte ICC profile.
 Automatic native folder saving has unit coverage; its separate desktop UI
 smoke check was not completed before the requested wrap-up.
+
+## Second pass
+
+Run `npm run bench:speed` to time the heavy stages on a synthetic 24 MP
+negative. It needs no scans and prints a hash of every result, so a change that
+should not alter pixels can be checked by comparing hashes.
+
+| Stage, 6048 × 4032 | Before | After | Result |
+| --- | ---: | ---: | --- |
+| 16-bit export: colour conversion (WASM) | 16.9 s | 2.8 s | within one 16-bit step |
+| 16-bit export: unrotated or quarter-turn geometry | 1054 ms | 209 ms | identical unrotated |
+| 16-bit export: TIFF encoding | 999 ms | 768 ms | identical |
+| 16-bit export: PNG encoding | 5.2 s | 4.5 s | identical pixels |
+| Import: 16-bit to 8-bit preview | 708 ms | 129 ms | identical |
+| Import: 16-bit TIFF decode | 1252 ms | 509 ms | identical |
+| RAW demosaic, synthetic mosaic | 910 ms | 645 ms | identical |
+| Preview without a GPU, 2048 px | 2037 ms | 366 ms | identical |
+
+Measured on a 4-core Linux container with Node 22, best of up to three runs.
+Real scans and the desktop app on macOS have not been measured yet.
+
+- The conversion computed several powers and logarithms per sample. Up to the
+  colour matrix each channel depends only on its own 16-bit code, so each result
+  is now computed once and looked up. Later transfer curves are read from tables
+  with 65536 steps per unit. Over 144 combinations of settings and colour spaces
+  the largest difference was 0.55 of a 16-bit step, and at most 0.13% of samples
+  rounded to the neighbouring code.
+- Quarter turns copy samples instead of resampling them. This also removes black
+  pixels that rounding left along the edges of 16-bit exports turned by 90, 180
+  or 270 degrees.
+- The demosaic filters whole rows at a time, which lets the compiler use vector
+  instructions. The order of additions per pixel is unchanged.

@@ -1441,12 +1441,14 @@ export function buildCurveLutBuffer(
   labStyleToneCurve?: CurvePoint[],
   labStyleChannelCurves?: CurveChannelOverrides,
 ) {
-  const tables = buildFloatCurveTables(settings, labStyleToneCurve, labStyleChannelCurves);
+  return joinCurveTables(buildFloatCurveTables(settings, labStyleToneCurve, labStyleChannelCurves));
+}
+
+function joinCurveTables(tables: ReturnType<typeof buildFloatCurveTables>) {
   const result = new Float32Array(FLOAT_CURVE_TABLE_SIZE * 3);
   result.set(tables.r);
   result.set(tables.g, FLOAT_CURVE_TABLE_SIZE);
   result.set(tables.b, FLOAT_CURVE_TABLE_SIZE * 2);
-
   return result;
 }
 
@@ -1731,7 +1733,18 @@ export function processImageData(
     lightSourceBias,
   );
 
-  for (let index = 0; index < data.length; index += 4) {
+  const kernels = getImageKernels();
+  const useRust = kernels && typeof inputProfileId === 'string' && !cubeLut;
+  if (useRust) {
+    const parameters = new Float64Array([...buildProcessingParameters(settings, isColor, comparisonMode,
+      maskTuning, colorMatrix, tonalCharacter, labTonalCharacterOverride, labSaturationBias, labTemperatureBias,
+      highlightDensityEstimate, inputProfileId, outputProfileId, profileId, filmType, residualBaseOffset,
+      flareFloor, lightSourceBias, estimatedFilmBaseSample, estimatedDensityBalance, null),
+      inputProfileId === outputProfileId ? 0 : 1]);
+    kernels.processBytes(data, parameters, joinCurveTables(curveTables));
+  }
+
+  for (let index = 0; !useRust && index < data.length; index += 4) {
     let r = data[index] / 255;
     let g = data[index + 1] / 255;
     let b = data[index + 2] / 255;
@@ -1920,9 +1933,7 @@ export function processFloatRaster(
       highlightDensityEstimate, inputProfileId, outputProfileId, profileId, filmType, residualBaseOffset,
       flareFloor, lightSourceBias, estimatedFilmBaseSample, estimatedDensityBalance, null),
       inputProfileId === outputProfileId ? 0 : 1]);
-    const curves = new Float32Array(curveTables.r.length * 3);
-    curves.set(curveTables.r); curves.set(curveTables.g, curveTables.r.length); curves.set(curveTables.b, curveTables.r.length * 2);
-    kernels.process(data, channels, parameters, curves);
+    kernels.process(data, channels, parameters, joinCurveTables(curveTables));
   }
 
   for (let pixel = 0; !useRust && pixel < raster.width * raster.height; pixel += 1) {
