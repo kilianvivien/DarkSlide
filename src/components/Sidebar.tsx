@@ -26,7 +26,7 @@ import { CurvesControl } from './CurvesControl';
 import { Histogram } from './Histogram';
 import { Slider } from './Slider';
 import { GroupSwitch } from './GroupSwitch';
-import { ExportFramesControl, FrameExportProgress } from './ExportFramesControl';
+import { ExportFramesControl, FailedFrame, FrameExportProgress } from './ExportFramesControl';
 import { ARMED, FIELD_LABEL, HEADER_ACTION, PANEL_BUTTON, panelToggleButton, SECTION_TITLE, segmentTrack, SELECT_INPUT, segmentItem } from './ui';
 
 const noop = () => undefined;
@@ -174,6 +174,8 @@ interface SidebarProps {
   frameExportProgress?: FrameExportProgress | null;
   onExportFrames?: (scope: 'selected' | 'all') => void;
   onCancelFrameExport?: () => void;
+  failedFrames?: FailedFrame[];
+  onRetryFailedFrames?: () => void;
   isExporting: boolean;
   contentScrollTop?: number;
   onContentScrollTopChange?: (scrollTop: number) => void;
@@ -258,6 +260,8 @@ export const Sidebar = memo(function Sidebar({
   frameExportProgress = null,
   onExportFrames = noop,
   onCancelFrameExport = noop,
+  failedFrames,
+  onRetryFailedFrames = noop,
   contentScrollTop = 0,
   onContentScrollTopChange,
 }: SidebarProps) {
@@ -858,6 +862,8 @@ export const Sidebar = memo(function Sidebar({
                   onExportCurrent={onExport}
                   onExportFrames={onExportFrames}
                   onCancel={onCancelFrameExport}
+                  failures={failedFrames}
+                  onRetryFailed={onRetryFailedFrames}
                 />
 
                 <section>

@@ -20,7 +20,9 @@ import { PresetsPane } from './PresetsPane';
 import { CropOverlay } from './CropOverlay';
 import { DustOverlay } from './DustOverlay';
 import { MagnifierLoupe } from './MagnifierLoupe';
+import { PreviousSessions } from './PreviousSessions';
 import { RecentFilesList } from './RecentFilesList';
+import type { SavedSession } from '../utils/sessionStore';
 import { ErrorBoundary } from './ErrorBoundary';
 import { ToastHost } from './ToastHost';
 import { DEFAULT_COLOR_MANAGEMENT } from '../constants';
@@ -63,7 +65,7 @@ import { ContactSheetPane } from './ContactSheetPane';
 import { ContactSheetPreview } from './ContactSheetPreview';
 import { ContactSheetController } from '../hooks/useContactSheet';
 import { ActivityCard } from './ActivityCard';
-import { FrameExportProgress } from './ExportFramesControl';
+import { FailedFrame, FrameExportProgress } from './ExportFramesControl';
 import { ImportOverlay } from './ImportOverlay';
 import { FilmstripThumbnail } from '../utils/filmstripThumbnails';
 import { PRIMARY_BUTTON } from './ui';
@@ -197,10 +199,15 @@ type AppShellProps = {
   frameExportProgress: FrameExportProgress | null;
   onExportFramesInScope: (scope: 'selected' | 'all') => void;
   onCancelFrameExport: () => void;
+  failedFrames: FailedFrame[];
+  onRetryFailedFrames: () => void;
   onReset: () => void;
   onOpenInEditor: () => void;
   onDownload: () => void;
   onFileChange: (event: React.ChangeEvent<HTMLInputElement>) => Promise<void>;
+  previousSessions: SavedSession[];
+  onRestoreSession: (session: SavedSession) => void;
+  onForgetSession: (session: SavedSession) => void;
   onRecentImport: (file: File, path?: string | null, size?: number) => Promise<string | null>;
   onReorderTabs: (sourceId: string, targetId: string) => void;
   onSyncRollSettings: (tabId: string, rollId: string) => void;
@@ -420,10 +427,15 @@ export function AppShell({
   frameExportProgress,
   onExportFramesInScope,
   onCancelFrameExport,
+  failedFrames,
+  onRetryFailedFrames,
   onReset,
   onOpenInEditor,
   onDownload,
   onFileChange,
+  previousSessions,
+  onRestoreSession,
+  onForgetSession,
   onRecentImport,
   onReorderTabs,
   onSyncRollSettings,
@@ -695,6 +707,8 @@ export function AppShell({
                     frameExportProgress={frameExportProgress}
                     onExportFrames={onExportFramesInScope}
                     onCancelFrameExport={onCancelFrameExport}
+                    failedFrames={failedFrames}
+                    onRetryFailedFrames={onRetryFailedFrames}
                     isExporting={isExporting}
                     contentScrollTop={activeTab?.sidebarScrollTop ?? 0}
                     onContentScrollTopChange={onSidebarScrollTopChange}
@@ -853,7 +867,7 @@ export function AppShell({
             <div
               data-testid="image-drop-zone"
               ref={viewportRef}
-              className={`relative flex flex-1 items-center justify-center overflow-hidden ${documentState ? 'px-4 pb-3 pt-4' : 'p-8'} ${isDragActive ? 'bg-zinc-900/60' : ''}`}
+              className={`relative flex flex-1 items-center justify-center ${documentState ? 'overflow-hidden px-4 pb-3 pt-4' : 'overflow-y-auto p-8'} ${isDragActive ? 'bg-zinc-900/60' : ''}`}
               onDragOver={(event) => {
                 event.preventDefault();
                 onSetIsDragActive(true);
@@ -893,7 +907,7 @@ export function AppShell({
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
                     exit={{ opacity: 0, scale: 0.95 }}
-                    className="flex max-w-md flex-col items-center text-center"
+                    className="my-auto flex max-w-md flex-col items-center text-center"
                   >
                     <div className="mb-9">
                       <FilmStripArt />
@@ -915,6 +929,7 @@ export function AppShell({
                         Select Folder
                       </button>
                     </div>
+                    <PreviousSessions sessions={previousSessions} onRestore={onRestoreSession} onForget={onForgetSession} />
                     <RecentFilesList
                       onImport={(file, path, size) => void onRecentImport(file, path, size)}
                       onOpenPicker={() => void onOpenImage()}

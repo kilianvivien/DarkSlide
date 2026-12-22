@@ -11,6 +11,7 @@ import {
   FilmBaseEstimate,
   FilmProfile,
   Roll,
+  SidecarFile,
   WorkspaceDocument,
 } from '../types';
 import {
@@ -27,7 +28,7 @@ import { addRecentFile } from '../utils/recentFilesStore';
 import { getFileExtension, sanitizeFilenameBase } from '../utils/imagePipeline';
 import { refitTone, withCameraRawChannelGains, withStartupTone } from '../utils/presetRecipe';
 import { AUTO_APPLY_NONE_PRESET_ID, loadPreferences } from '../utils/preferenceStore';
-import { confirmRestoreSidecar, isDesktopShell, readTextFileByPath } from '../utils/fileBridge';
+import { confirmRestoreSidecar, isDesktopShell, readSidecars } from '../utils/fileBridge';
 import {
   buildRawInitialSettings,
   createRawImportProfile,
@@ -36,7 +37,8 @@ import {
   rotationFromExifOrientation,
 } from '../utils/rawImport';
 import { ImageWorkerClient } from '../utils/imageWorkerClient';
-import { getSidecarCandidatePaths, parseSidecar } from '../utils/sidecarSettings';
+import { applySavedEdit, type SavedFrame } from '../utils/sessionStore';
+import { parseSidecar } from '../utils/sidecarSettings';
 
 type BlockingOverlayState = {
   title: string;
@@ -183,7 +185,7 @@ export function useFileImport({
   const [isImporting, setIsImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
 
-  const importFile = useCallback(async (file: File, nativePath?: string | null, nativeFileSize?: number, position?: { index: number; total: number }) => {
+  const importFile = useCallback(async (file: File, nativePath?: string | null, nativeFileSize?: number, position?: { index: number; total: number }, saved?: SavedFrame) => {
     const worker = workerClientRef.current;
     if (!worker) return null;
     const sourceFileSize = nativeFileSize ?? file.size;
@@ -241,6 +243,7 @@ export function useFileImport({
       if (existingTab) {
         tabsApi.activateDocument(existingTab.id);
         setBlockingOverlay(null);
+        setIsImporting(false);
         return existingTab.id;
       }
     }
@@ -262,7 +265,8 @@ export function useFileImport({
     importSessionRef.current = importSession;
 
     const documentId = crypto.randomUUID();
-    const rollId = resolveRollId?.(nativePath, file.name) ?? null;
+    const savedRoll = saved ? getRollById?.(saved.edit.rollId) : null;
+    const rollId = savedRoll?.id ?? resolveRollId?.(nativePath, file.name) ?? null;
     const roll = getRollById?.(rollId) ?? null;
     const rawDefaultProfile = resolveRawStartupProfile(roll, persistedProfilesRef.current, fallbackProfile);
     const parsedPrefs = loadPreferences();
@@ -526,21 +530,11 @@ export function useFileImport({
       const resolvedProfile = rawImport && preferredImportProfile
         ? activeImportProfile
         : (rawImportProfile ?? activeImportProfile);
-      let restoredSidecar = null;
+      let restoredSidecar: SidecarFile | null = null;
 
-      if (nativePath && isDesktopShell() && !ignoredSidecarsRef.current.has(nativePath)) {
-        for (const candidatePath of getSidecarCandidatePaths(nativePath)) {
-          try {
-            const content = await readTextFileByPath(candidatePath);
-            const parsed = parseSidecar(content);
-            if (parsed) {
-              restoredSidecar = parsed;
-              break;
-            }
-          } catch {
-            // Ignore missing sidecar candidates.
-          }
-        }
+      if (!saved && nativePath && isDesktopShell() && !ignoredSidecarsRef.current.has(nativePath)) {
+        const contents = await readSidecars(nativePath).catch(() => []);
+        restoredSidecar = contents.map(parseSidecar).find((parsed) => parsed !== null) ?? null;
       }
 
       const shouldRestoreSidecar = restoredSidecar
@@ -643,7 +637,14 @@ export function useFileImport({
         }
       }
 
-      tabsApi.replaceDocument(documentId, nextDocument);
+      if (saved?.edit.estimatedFilmBase) {
+        await worker.applyFilmBaseEstimate({
+          documentId,
+          estimatedFilmBase: saved.edit.estimatedFilmBase,
+          estimatedDensityBalance: saved.edit.estimatedDensityBalance ?? null,
+        });
+      }
+      tabsApi.replaceDocument(documentId, saved ? applySavedEdit(nextDocument, saved.edit) : nextDocument);
 
       if (decoded.metadata.unsupportedColorProfileName) {
         setTransientNotice({

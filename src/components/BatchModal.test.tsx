@@ -448,4 +448,40 @@ describe('BatchModal', () => {
       });
     });
   });
+
+  it('lists failed files with the reason and retries only those', async () => {
+    fileBridgeState.isDesktopShell.mockReturnValue(true);
+    fileBridgeState.openDirectory.mockResolvedValue('/Out');
+    fileBridgeState.openMultipleImageFiles.mockResolvedValue(
+      ['bad.tiff', 'good.tiff'].map((name) => ({ file: new File(['x'], name, { type: 'image/tiff' }), path: `/scans/${name}`, size: 10 })),
+    );
+    const runs: Array<{ entries: Array<{ id: string; filename: string; sequence?: number }>; rollState: unknown }> = [];
+    runBatchState.runBatch.mockImplementation(async function* (...args: unknown[]) {
+      const entries = args[1] as typeof runs[number]['entries'];
+      const options = args[10] as { rollState: unknown };
+      const firstRun = runs.length === 0;
+      runs.push({ entries, rollState: options.rollState });
+      for (const entry of entries) {
+        yield firstRun && entry.filename === 'bad.tiff'
+          ? { type: 'error' as const, entryId: entry.id, message: 'The file is damaged' }
+          : { type: 'done' as const, entryId: entry.id };
+      }
+      yield { type: 'complete' as const };
+    });
+
+    renderModal({ customProfiles: [] });
+    fireEvent.click(await screen.findByRole('button', { name: /Add Files/i }));
+    await screen.findByText('good.tiff');
+    fireEvent.click(screen.getByRole('button', { name: 'Convert 3 files' }));
+
+    const failures = await screen.findByRole('region', { name: 'Failed files' });
+    expect(failures).toHaveTextContent('2 converted, 1 failed.');
+    expect(failures).toHaveTextContent('bad.tiff · The file is damaged');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry 1 failed' }));
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Failed files' })).not.toBeInTheDocument());
+    // The same number in the file name and the same first-frame measurements.
+    expect(runs[1].entries).toEqual([expect.objectContaining({ filename: 'bad.tiff', sequence: 2 })]);
+    expect(runs[1].rollState).toBe(runs[0].rollState);
+  });
 });

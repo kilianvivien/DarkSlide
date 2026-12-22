@@ -1,4 +1,5 @@
 
+mod file_access;
 mod film_demosaic;
 
 use std::fs;
@@ -14,9 +15,11 @@ use rawler::pixarray::Color2D;
 use rawler::rawimage::RawPhotometricInterpretation;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use file_access::{FileAccess, IMAGE_EXTENSIONS, RAW_EXTENSIONS, TEXT_EXTENSIONS};
 use tauri::menu::{AboutMetadataBuilder, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::Emitter;
 use tauri::Manager;
+use tauri_plugin_fs::FsExt;
 #[cfg(target_os = "macos")]
 use tauri::RunEvent;
 
@@ -43,18 +46,6 @@ const RAW_IPC_VERSION: u16 = 2;
 const RAW_IPC_HEADER_BYTES: usize = 68;
 // Full-size RAW buffers are large; bound how many are developed at once.
 const RAW_DECODE_CONCURRENCY: usize = 2;
-
-#[derive(Serialize)]
-struct RawDecodeResult {
-    width: u32,
-    height: u32,
-    data: Vec<u16>,
-    color_space: String,
-    #[serde(rename = "bitDepth")]
-    bit_depth: u8,
-    transfer: String,
-    orientation: Option<u16>,
-}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -176,27 +167,27 @@ async fn run_raw_decode<T: Send + 'static>(
 // `classic` gives the pixels DarkSlide 1.3 worked from. Edits saved by 1.3 are
 // analysed on them, as a small change can make its film base finder choose
 // another area.
-#[tauri::command]
-async fn decode_raw_binary(path: String, classic: Option<bool>) -> Result<tauri::ipc::Response, String> {
-    let bytes = run_raw_decode(path, classic.unwrap_or(false), |decoded| encode_raw_ipc_payload(&decoded)).await?;
-    Ok(tauri::ipc::Response::new(bytes))
+/// Runs a file task off the interface thread, with what the user has allowed.
+async fn with_file_access<T: Send + 'static>(
+    app: tauri::AppHandle,
+    task: impl FnOnce(&FileAccess, file_access::Granted) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let access = app.state::<FileAccess>();
+        let scope = app.try_fs_scope();
+        task(&access, &|path| scope.as_ref().is_some_and(|scope| scope.is_allowed(path)))
+    }).await.map_err(|error| error.to_string())?
 }
 
-// JSON variant kept for compatibility; the app uses decode_raw_binary.
 #[tauri::command]
-async fn decode_raw(path: String) -> Result<RawDecodeResult, String> {
-    run_raw_decode(path, false, |decoded| {
-        Ok(RawDecodeResult {
-            width: decoded.width,
-            height: decoded.height,
-            data: decoded.data,
-            color_space: "sRGB".to_string(),
-            bit_depth: 16,
-            transfer: "srgb".to_string(),
-            orientation: decoded.orientation,
-        })
-    })
-    .await
+async fn decode_raw_binary(app: tauri::AppHandle, path: String, classic: Option<bool>) -> Result<tauri::ipc::Response, String> {
+    let path = with_file_access(app, move |access, granted| {
+        let path = access.readable(Path::new(&path), RAW_EXTENSIONS, granted)?;
+        access.remember_file(&path);
+        path.into_os_string().into_string().map_err(|_| "The file path contains unsupported characters.".to_string())
+    }).await?;
+    let bytes = run_raw_decode(path, classic.unwrap_or(false), |decoded| encode_raw_ipc_payload(&decoded)).await?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 // sRGB primaries to XYZ (D65), as rawler uses for its own calibration.
@@ -459,66 +450,58 @@ fn next_available_file_path(destination_directory: &Path, filename: &str) -> Res
 fn save_blob_to_directory_inner(
     bytes: &[u8],
     filename: &str,
-    destination_directory: &str,
+    destination_directory: &Path,
 ) -> Result<String, String> {
     let sanitized_filename = Path::new(filename)
         .file_name()
         .and_then(|value| value.to_str())
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| "Cannot save exported file without a filename.".to_string())?;
-    let destination_path = PathBuf::from(destination_directory);
-
-    if destination_path.exists() {
-        if !destination_path.is_dir() {
-            return Err(format!(
-                "Destination is not a directory: {}",
-                destination_path.display()
-            ));
-        }
-    } else {
-        fs::create_dir_all(&destination_path).map_err(|error| {
-            format!(
-                "Failed to create destination directory {}: {error}",
-                destination_path.display()
-            )
-        })?;
-    }
-
-    let saved_path = next_available_file_path(&destination_path, sanitized_filename)?;
-    fs::write(&saved_path, bytes)
-        .map_err(|error| format!("Failed to write exported file {}: {error}", saved_path.display()))?;
+    let saved_path = file_access::write_new_atomically(destination_directory, bytes, || {
+        next_available_file_path(destination_directory, sanitized_filename)
+    })?;
 
     Ok(saved_path.to_string_lossy().into_owned())
 }
 
-#[tauri::command]
-fn save_blob_to_directory(
-    bytes: Vec<u8>,
-    filename: String,
-    destination_directory: String,
-) -> Result<SavedFileResult, String> {
-    let saved_path = save_blob_to_directory_inner(&bytes, &filename, &destination_directory)?;
-    Ok(SavedFileResult { saved_path })
+fn request_header(request: &tauri::ipc::Request<'_>, name: &str) -> Result<String, String> {
+    let value = request.headers().get(name).and_then(|value| value.to_str().ok())
+        .ok_or_else(|| format!("Missing export header: {name}"))?;
+    percent_encoding::percent_decode_str(value).decode_utf8()
+        .map(|value| value.into_owned()).map_err(|error| error.to_string())
+}
+
+fn request_bytes(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, String> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        _ => Err("Export requires a binary request body.".into()),
+    }
 }
 
 #[tauri::command]
-async fn save_blob_to_directory_binary(request: tauri::ipc::Request<'_>) -> Result<SavedFileResult, String> {
-    let header = |name: &str| -> Result<String, String> {
-        let value = request.headers().get(name).and_then(|value| value.to_str().ok())
-            .ok_or_else(|| format!("Missing export header: {name}"))?;
-        percent_encoding::percent_decode_str(value).decode_utf8()
-            .map(|value| value.into_owned()).map_err(|error| error.to_string())
-    };
-    let filename = header("x-darkslide-filename")?;
-    let directory = header("x-darkslide-directory")?;
-    let bytes = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
-        _ => return Err("Export requires a binary request body.".into()),
-    };
-    tauri::async_runtime::spawn_blocking(move || {
-        save_blob_to_directory_inner(&bytes, &filename, &directory)
+async fn save_blob_to_directory_binary(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<SavedFileResult, String> {
+    let filename = request_header(&request, "x-darkslide-filename")?;
+    let directory = request_header(&request, "x-darkslide-directory")?;
+    let bytes = request_bytes(&request)?;
+    with_file_access(app, move |access, granted| {
+        let folder = access.writable_folder(Path::new(&directory), granted)?;
+        save_blob_to_directory_inner(&bytes, &filename, &folder)
             .map(|saved_path| SavedFileResult { saved_path })
-    }).await.map_err(|error| error.to_string())?
+    }).await
+}
+
+/// Writes an export to the exact name chosen in the save dialog.
+#[tauri::command]
+async fn save_file_binary(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let path = request_header(&request, "x-darkslide-path")?;
+    let bytes = request_bytes(&request)?;
+    with_file_access(app, move |access, granted| {
+        let path = access.writable_file(Path::new(&path), granted)?;
+        if !file_access::has_extension(&path, IMAGE_EXTENSIONS) {
+            return Err("Exports must keep an image file extension.".to_string());
+        }
+        file_access::write_atomically(&path, &bytes)
+    }).await
 }
 
 #[cfg(target_os = "macos")]
@@ -616,34 +599,93 @@ fn open_url_in_browser(url: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn read_file_by_path(path: String) -> Result<tauri::ipc::Response, String> {
-    fs::read(&path)
-        .map(tauri::ipc::Response::new)
-        .map_err(|error| format!("Failed to read {path}: {error}"))
+async fn read_file_by_path(app: tauri::AppHandle, path: String) -> Result<tauri::ipc::Response, String> {
+    with_file_access(app, move |access, granted| {
+        let resolved = access.readable(Path::new(&path), IMAGE_EXTENSIONS, granted)?;
+        let bytes = fs::read(&resolved).map_err(|error| format!("Failed to read {path}: {error}"))?;
+        access.remember_file(&resolved);
+        Ok(tauri::ipc::Response::new(bytes))
+    }).await
 }
 
 #[tauri::command]
-fn read_text_file_by_path(path: String) -> Result<String, String> {
-    fs::read_to_string(&path).map_err(|error| format!("Failed to read {path}: {error}"))
+async fn file_size_by_path(app: tauri::AppHandle, path: String) -> Result<u64, String> {
+    with_file_access(app, move |access, granted| {
+        let resolved = access.readable(Path::new(&path), &[IMAGE_EXTENSIONS, RAW_EXTENSIONS].concat(), granted)?;
+        fs::metadata(resolved).map(|metadata| metadata.len()).map_err(|error| format!("Failed to stat {path}: {error}"))
+    }).await
+}
+
+/// Presets and LUTs chosen in an open dialog.
+#[tauri::command]
+async fn read_text_file_by_path(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    with_file_access(app, move |access, granted| {
+        let resolved = access.readable(Path::new(&path), TEXT_EXTENSIONS, granted)?;
+        fs::read_to_string(resolved).map_err(|error| format!("Failed to read {path}: {error}"))
+    }).await
+}
+
+/// Presets and LUTs named in a save dialog.
+#[tauri::command]
+async fn write_text_file_by_path(app: tauri::AppHandle, path: String, content: String) -> Result<(), String> {
+    with_file_access(app, move |access, granted| {
+        let path = access.writable_file(Path::new(&path), granted)?;
+        if !file_access::has_extension(&path, TEXT_EXTENSIONS) {
+            return Err("This file must keep its preset or LUT extension.".to_string());
+        }
+        file_access::write_atomically(&path, content.as_bytes())
+    }).await
 }
 
 #[tauri::command]
-fn file_size_by_path(path: String) -> Result<u64, String> {
-    fs::metadata(&path)
-        .map(|m| m.len())
-        .map_err(|error| format!("Failed to stat {path}: {error}"))
+async fn read_sidecars(app: tauri::AppHandle, source_path: String) -> Result<Vec<String>, String> {
+    with_file_access(app, move |access, granted| {
+        access.readable(Path::new(&source_path), &[IMAGE_EXTENSIONS, RAW_EXTENSIONS].concat(), granted)?;
+        // The names follow the path the user sees, not where a link leads.
+        Ok(file_access::read_sidecar(Path::new(&source_path)))
+    }).await
 }
 
 #[tauri::command]
-fn write_text_file_by_path(path: String, content: String) -> Result<(), String> {
-    fs::write(&path, content).map_err(|error| format!("Failed to write {path}: {error}"))
+async fn write_sidecar(app: tauri::AppHandle, export_path: String, content: String) -> Result<(), String> {
+    with_file_access(app, move |access, granted| {
+        let path = access.writable_file(Path::new(&export_path), granted)?;
+        if !path.is_file() || !file_access::has_extension(&path, IMAGE_EXTENSIONS) {
+            return Err(format!("There is no export at {export_path}"));
+        }
+        file_access::write_sidecar(&path, &content)
+    }).await
 }
 
 #[tauri::command]
-fn drain_opened_files(state: tauri::State<'_, PendingOpenedFiles>) -> Vec<String> {
+async fn list_folder_images(app: tauri::AppHandle, path: String) -> Result<Vec<String>, String> {
+    with_file_access(app, move |access, granted| {
+        let folder = access.readable_folder(Path::new(&path), granted)?;
+        Ok(file_access::list_images(&folder)?.into_iter()
+            .filter_map(|path| path.into_os_string().into_string().ok()).collect())
+    }).await
+}
+
+#[tauri::command]
+async fn remember_export_folder(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    with_file_access(app, move |access, granted| access.remember_folder(Path::new(&path), granted)).await
+}
+
+#[tauri::command]
+async fn forget_opened_files(app: tauri::AppHandle, keep: Vec<PathBuf>) -> Result<(), String> {
+    with_file_access(app, move |access, _| { access.forget_files(&keep); Ok(()) }).await
+}
+
+#[tauri::command]
+fn drain_opened_files(app: tauri::AppHandle, state: tauri::State<'_, PendingOpenedFiles>) -> Vec<String> {
     let mut pending = state.0.lock().expect("pending opened files mutex poisoned");
     pending.listener_ready = true;
-    pending.paths.drain(..).collect()
+    let paths: Vec<String> = pending.paths.drain(..).collect();
+    // Files opened at launch can arrive before the file scope exists.
+    if let Some(scope) = app.try_fs_scope() {
+        for path in &paths { let _ = scope.allow_file(path); }
+    }
+    paths
 }
 
 #[derive(Deserialize)]
@@ -723,9 +765,14 @@ fn emit_opened_file_paths(app: &tauri::AppHandle, state: &PendingOpenedFiles, pa
 
 #[tauri::command]
 #[cfg(target_os = "macos")]
-fn open_saved_file_in_editor(path: String, editor_path: Option<String>) -> Result<(), String> {
-    let command = build_open_saved_file_command(&path, editor_path.as_deref());
-    run_open_saved_file_command(command)
+async fn open_saved_file_in_editor(app: tauri::AppHandle, path: String, editor_path: Option<String>) -> Result<(), String> {
+    with_file_access(app, move |access, granted| {
+        let resolved = access.writable_file(Path::new(&path), granted)?;
+        if !file_access::has_extension(&resolved, IMAGE_EXTENSIONS) {
+            return Err(format!("{path} is not an exported image."));
+        }
+        run_open_saved_file_command(build_open_saved_file_command(&resolved.to_string_lossy(), editor_path.as_deref()))
+    }).await
 }
 
 #[tauri::command]
@@ -749,19 +796,27 @@ pub fn run() {
         // FFI boundary and aborts the process.
         .manage(PendingOpenedFiles::default())
         .invoke_handler(tauri::generate_handler![
-            decode_raw,
             decode_raw_binary,
-            save_blob_to_directory,
             save_blob_to_directory_binary,
+            save_file_binary,
             open_saved_file_in_editor,
             read_file_by_path,
             read_text_file_by_path,
             file_size_by_path,
             write_text_file_by_path,
+            read_sidecars,
+            write_sidecar,
+            list_folder_images,
+            remember_export_folder,
+            forget_opened_files,
             drain_opened_files,
             update_recent_files_menu
         ])
         .setup(|app| {
+            app.manage(FileAccess::load(
+                app.path().app_config_dir()?.join("file-access.json"),
+                app.path().download_dir().ok(),
+            ));
             let import_item = MenuItemBuilder::with_id("open", "Import...")
                 .accelerator("CmdOrCtrl+O")
                 .build(app)?;
@@ -958,6 +1013,9 @@ let zoom_fit_item = MenuItemBuilder::with_id("zoom-fit", "Zoom to Fit")
                 let app = app.clone();
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     let paths = file_paths_from_opened_urls(urls);
+                    if let Some(scope) = app.try_fs_scope() {
+                        for path in &paths { let _ = scope.allow_file(path); }
+                    }
                     if let Some(state) = app.try_state::<PendingOpenedFiles>() {
                         emit_opened_file_paths(&app, &state, paths);
                     }
@@ -1095,9 +1153,10 @@ mod tests {
     #[test]
     fn save_blob_to_directory_writes_and_dedupes_files() {
         let directory = unique_test_directory("save");
-        let first_path = save_blob_to_directory_inner(&[1, 2, 3], "scan.jpg", &directory.to_string_lossy())
+        fs::create_dir_all(&directory).expect("temp directory should be created");
+        let first_path = save_blob_to_directory_inner(&[1, 2, 3], "scan.jpg", &directory)
             .expect("first file should be saved");
-        let second_path = save_blob_to_directory_inner(&[4, 5, 6], "scan.jpg", &directory.to_string_lossy())
+        let second_path = save_blob_to_directory_inner(&[4, 5, 6], "scan.jpg", &directory)
             .expect("second file should be saved");
 
         assert_eq!(first_path, directory.join("scan.jpg").to_string_lossy());

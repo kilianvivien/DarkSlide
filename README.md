@@ -38,7 +38,8 @@ Edits are non-destructive, and image processing stays on your machine. **No subs
 - **Filmstrip workflow** — import several files or a folder, browse numbered frame thumbnails, and select multiple frames. Folder groups keep related scans together.
 - **Sync selected frames** — share a look or film base across a roll while preserving each frame's crop and repairs. Add film stock metadata from Roll Info.
 - **Flexible exports** — export the current frame, a selection, or all open frames with their individual edits. Save JPEG, WebP, PNG, or TIFF, including 16-bit PNG and TIFF output.
-- **Batch conversion** — apply one shared recipe to files you haven't opened using **File → Convert Files**.
+- **Batch conversion** — apply one shared recipe to files you haven't opened using **File → Convert Files**. If some files fail, the rest still finish and you can retry only those.
+- **Pick up where you left off** — after a quit or crash, the desktop app offers to reopen your last frames with their edits.
 - **Contact sheets** — build a grid from open frames or unopened files, with a live preview before export.
 
 ## Browser or desktop

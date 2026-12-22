@@ -115,7 +115,7 @@ const fileBridgeState = vi.hoisted(() => ({
   confirmFilmBaseReanalysis: vi.fn(),
   confirmReplacePresetLibrary: vi.fn(),
   confirmRestoreSidecar: vi.fn(),
-  readTextFileByPath: vi.fn(),
+  readSidecars: vi.fn(async (): Promise<string[]> => []),
   saveToDirectory: vi.fn(),
   saveExportBlob: vi.fn<(...args: unknown[]) => Promise<'saved' | 'cancelled'>>(),
   savePresetBackupFile: vi.fn<(...args: unknown[]) => Promise<'saved' | 'cancelled'>>(),
@@ -581,7 +581,7 @@ vi.mock('./utils/fileBridge', () => ({
   confirmFilmBaseReanalysis: fileBridgeState.confirmFilmBaseReanalysis,
   confirmReplacePresetLibrary: fileBridgeState.confirmReplacePresetLibrary,
   confirmRestoreSidecar: fileBridgeState.confirmRestoreSidecar,
-  readTextFileByPath: fileBridgeState.readTextFileByPath,
+  readSidecars: fileBridgeState.readSidecars,
   saveToDirectory: fileBridgeState.saveToDirectory,
   saveExportBlob: fileBridgeState.saveExportBlob,
   savePresetBackupFile: fileBridgeState.savePresetBackupFile,
@@ -787,7 +787,7 @@ describe('App import and preview pipeline', () => {
     fileBridgeState.confirmFilmBaseReanalysis.mockReset();
     fileBridgeState.confirmReplacePresetLibrary.mockReset();
     fileBridgeState.confirmRestoreSidecar.mockReset();
-    fileBridgeState.readTextFileByPath.mockReset();
+    fileBridgeState.readSidecars.mockReset().mockResolvedValue([]);
     fileBridgeState.saveToDirectory.mockReset();
     fileBridgeState.saveExportBlob.mockReset();
     fileBridgeState.savePresetBackupFile.mockReset();
@@ -1093,14 +1093,14 @@ describe('App import and preview pipeline', () => {
     fileBridgeState.isDesktopShell.mockReturnValue(true);
     fileBridgeState.openImageFile.mockResolvedValue({ file: createFile('restored.tiff', 'image/tiff'), path: '/scans/restored.tiff', size: 12 });
     fileBridgeState.confirmRestoreSidecar.mockResolvedValue(true);
-    fileBridgeState.readTextFileByPath.mockResolvedValue(JSON.stringify({
+    fileBridgeState.readSidecars.mockResolvedValue([JSON.stringify({
       version: 1, generator: 'DarkSlide', createdAt: '2026-10-04T00:00:00Z',
       sourceFile: { name: 'restored.tiff', size: 12, dimensions: { width: 300, height: 200 } },
       settings: createDefaultSettings({ temperature: 12, tint: -5 }),
       profileId: 'generic-bw', profileName: 'Generic B&W', isColor: false,
       colorManagement: DEFAULT_COLOR_MANAGEMENT, exportOptions: DEFAULT_EXPORT_OPTIONS,
       lightSourceProfileId: null, labStyleId: null,
-    }));
+    })]);
     localStorage.setItem('darkslide_default_light_source', 'cs-lite');
     localStorage.setItem('darkslide_default_lab_style', 'frontier');
     workerState.decode.mockResolvedValue(createDecodedImage(300, 200));
@@ -1128,14 +1128,14 @@ describe('App import and preview pipeline', () => {
     fileBridgeState.isDesktopShell.mockReturnValue(true);
     fileBridgeState.openImageFile.mockResolvedValue({ file: createFile('restored.tiff', 'image/tiff'), path: '/scans/restored.tiff', size: 12 });
     fileBridgeState.confirmRestoreSidecar.mockResolvedValue(true);
-    fileBridgeState.readTextFileByPath.mockResolvedValue(JSON.stringify({
+    fileBridgeState.readSidecars.mockResolvedValue([JSON.stringify({
       version: 1, generator: 'DarkSlide', createdAt: '2026-10-04T00:00:00Z',
       sourceFile: { name: 'restored.tiff', size: 12, dimensions: { width: 300, height: 200 } },
       settings: createDefaultSettings({ exposure: 9 }), profileId: 'generic-color', profileName: 'Generic Color', isColor: true,
       colorManagement: DEFAULT_COLOR_MANAGEMENT, exportOptions: DEFAULT_EXPORT_OPTIONS,
       lightSourceProfileId: null, labStyleId: null,
       ...(version === '1.4' ? { analysis: stored } : {}),
-    }));
+    })]);
     workerState.decode.mockResolvedValue({
       ...createDecodedImage(300, 200),
       estimatedFilmBase: current.filmBase, estimatedFilmBaseSample: current.filmBase.sample, estimatedFlare: current.flare,
@@ -1187,13 +1187,13 @@ describe('App import and preview pipeline', () => {
     fileBridgeState.isDesktopShell.mockReturnValue(true);
     fileBridgeState.openImageFile.mockResolvedValue({ file: createFile('restored.tiff', 'image/tiff'), path: '/scans/restored.tiff', size: 12 });
     fileBridgeState.confirmRestoreSidecar.mockResolvedValue(true);
-    fileBridgeState.readTextFileByPath.mockResolvedValue(JSON.stringify({
+    fileBridgeState.readSidecars.mockResolvedValue([JSON.stringify({
       version: 1, generator: 'DarkSlide', createdAt: '2026-10-04T00:00:00Z',
       sourceFile: { name: 'restored.tiff', size: 12, dimensions: { width: 300, height: 200 } },
       settings, profileId: 'generic-color', profileName: 'Generic Color', isColor: true,
       colorManagement: DEFAULT_COLOR_MANAGEMENT, exportOptions: DEFAULT_EXPORT_OPTIONS,
       lightSourceProfileId: null, labStyleId: null,
-    }));
+    })]);
     workerState.decode.mockResolvedValue(createDecodedImage(300, 200));
     workerState.render.mockImplementation(async (payload: { documentId: string; revision: number }) => createRenderResult(payload.documentId, payload.revision, 300, 200));
     render(<App />);

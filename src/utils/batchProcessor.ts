@@ -21,6 +21,8 @@ export interface BatchJobEntry {
   status: 'pending' | 'processing' | 'done' | 'error';
   errorMessage?: string;
   progress?: number;
+  /** Position used by {n} in file names. Kept so a retried file gets the same number. */
+  sequence?: number;
   histogram?: HistogramData | null;
   detectedFrame?: {
     top: number;
@@ -34,7 +36,14 @@ export interface BatchJobEntry {
   startupTone?: StartupTone | null;
 }
 
+/** What the first good file decides for the others. Pass it again when retrying. */
+export interface BatchRollState {
+  flare: [number, number, number] | null;
+  autoAnalysis: AutoAnalyzeResult | null;
+}
+
 export interface BatchRunOptions {
+  rollState?: BatchRollState;
   autoCrop?: boolean;
   autoDustRemoval?: boolean;
   flareMode?: 'per-image' | 'first-frame';
@@ -167,8 +176,7 @@ export async function* runBatch(
   cancelToken: { cancelled: boolean },
   options: BatchRunOptions = {},
 ): AsyncGenerator<BatchProgressEvent> {
-  let rollFlare: [number, number, number] | null = null;
-  let rollAutoAnalysis: AutoAnalyzeResult | null = null;
+  const roll: BatchRollState = options.rollState ?? { flare: null, autoAnalysis: null };
   const isNegative = (sharedProfile.filmType ?? 'negative') === 'negative';
 
   for (let index = 0; index < entries.length; index += 1) {
@@ -281,10 +289,10 @@ export async function* runBatch(
       }
 
       const flareFloor: [number, number, number] | null = options.flareMode === 'first-frame'
-        ? (rollFlare ?? entry.estimatedFlare ?? null)
+        ? (roll.flare ?? entry.estimatedFlare ?? null)
         : (entry.estimatedFlare ?? null);
-      if (options.flareMode === 'first-frame' && !rollFlare && flareFloor) {
-        rollFlare = flareFloor;
+      if (options.flareMode === 'first-frame' && !roll.flare && flareFloor) {
+        roll.flare = flareFloor;
       }
 
       const inputProfileId = resolveBatchInputProfileId(sourceMetadata, sharedColorManagement);
@@ -313,8 +321,8 @@ export async function* runBatch(
       let highlightDensityEstimate = baseHighlightAnalysis.highlightDensityEstimate;
 
       if ((options.autoMode ?? 'off') !== 'off') {
-        const autoResult: Awaited<ReturnType<typeof workerClient.autoAnalyze>> = (options.autoMode === 'first-frame' && rollAutoAnalysis)
-          ? rollAutoAnalysis
+        const autoResult: Awaited<ReturnType<typeof workerClient.autoAnalyze>> = (options.autoMode === 'first-frame' && roll.autoAnalysis)
+          ? roll.autoAnalysis
           : await workerClient.autoAnalyze({
             documentId,
             settings: entrySettings,
@@ -338,8 +346,8 @@ export async function* runBatch(
             lightSourceBias: sharedLightSourceBias ?? [1, 1, 1],
           });
 
-        if (options.autoMode === 'first-frame' && !rollAutoAnalysis) {
-          rollAutoAnalysis = autoResult;
+        if (options.autoMode === 'first-frame' && !roll.autoAnalysis) {
+          roll.autoAnalysis = autoResult;
         }
 
         entrySettings.exposure = autoResult.exposure;
@@ -399,7 +407,7 @@ export async function* runBatch(
       });
       yield { type: 'progress', entryId: entry.id, progress: 0.85 };
 
-      const outputFilename = applyNamingTemplate(entry.filename, exportOptions.filenameBase, index + 1, exportOptions.format);
+      const outputFilename = applyNamingTemplate(entry.filename, exportOptions.filenameBase, entry.sequence ?? index + 1, exportOptions.format);
       await saveBatchExport(result.blob, outputFilename, exportOptions.format, outputPath);
       await workerClient.evictPreviews(documentId).catch(() => {
         // Ignore cache eviction failures after a successful export.

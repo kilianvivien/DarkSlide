@@ -39,4 +39,13 @@ describe('ExportFramesControl', () => {
     fireEvent.click(screen.getByRole('button', { name: /Cancel/ }));
     expect(onCancel).toHaveBeenCalledOnce();
   });
+
+  it('names the frames that failed and offers to retry them', () => {
+    const onRetryFailed = vi.fn();
+    setup({ failures: [{ id: 'a', name: 'frame-07.nef', message: 'File not found' }], onRetryFailed });
+    expect(screen.getByRole('alert')).toHaveTextContent('1 frame was not exported');
+    expect(screen.getByRole('alert')).toHaveTextContent('frame-07.nef · File not found');
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(onRetryFailed).toHaveBeenCalledOnce();
+  });
 });

@@ -2,32 +2,6 @@ import { APP_VERSION_LABEL } from '../appVersion';
 import { ConversionAnalysis, SidecarFile } from '../types';
 import { normalizeExportOptions } from './exportOptions';
 
-export const SIDECAR_SUFFIX = '.darkslide-settings';
-
-export function getSidecarPathForExport(exportPath: string) {
-  return `${exportPath}${SIDECAR_SUFFIX}`;
-}
-
-export function getSidecarCandidatePaths(sourcePath: string) {
-  const normalized = sourcePath.replace(/\\/g, '/');
-  const lastSlash = normalized.lastIndexOf('/');
-  const directory = lastSlash >= 0 ? normalized.slice(0, lastSlash) : '';
-  const fileName = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
-  const basename = fileName.replace(/\.[^.]+$/, '');
-
-  const paths = [
-    `${sourcePath}${SIDECAR_SUFFIX}`,
-  ];
-
-  if (directory) {
-    paths.push(`${directory}/${basename}${SIDECAR_SUFFIX}`);
-  } else {
-    paths.push(`${basename}${SIDECAR_SUFFIX}`);
-  }
-
-  return Array.from(new Set(paths));
-}
-
 export function buildSidecarFile(sidecar: Omit<SidecarFile, 'version' | 'generator' | 'createdAt'>): SidecarFile {
   return {
     version: 1,

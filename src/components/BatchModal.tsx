@@ -6,7 +6,7 @@ import { AlertCircle, Check, CheckCircle2, ChevronDown, Download, FileImage, Fil
 import { DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS, FILM_PROFILES, LAB_STYLE_PROFILES_MAP, MAX_FILE_SIZE_BYTES, RAW_EXTENSIONS } from '../constants';
 import { ColorManagementSettings, ColorProfileId, ConversionSettings, DocumentTab, ExportOptions, FilmProfile, LabStyleProfile, LightSourceProfile, NotificationSettings } from '../types';
 import { getDesktopDownloadsDirectory, isDesktopShell, openDirectory, openImageFolder, openMultipleImageFiles } from '../utils/fileBridge';
-import { BatchJobEntry, runBatch } from '../utils/batchProcessor';
+import { BatchJobEntry, BatchRollState, runBatch } from '../utils/batchProcessor';
 import { ImageWorkerClient } from '../utils/imageWorkerClient';
 import { getColorProfileDescription } from '../utils/colorProfiles';
 import { customProfileHasEmbeddedCropOrRotation, getBatchEffectiveSettings } from '../utils/batchSettings';
@@ -53,6 +53,9 @@ const STATUS_STYLE: Record<BatchJobEntry['status'], { label: string; text: strin
   done: { label: 'Done', text: 'text-emerald-400' },
   error: { label: 'Error', text: 'text-red-400' },
 };
+
+/** Never tried: the file was refused when it was added. */
+const isRejected = (entry: BatchJobEntry) => Boolean(entry.errorMessage) && entry.status !== 'error';
 
 function StepNumber({ children }: { children: React.ReactNode }) {
   return (
@@ -145,6 +148,8 @@ export function BatchModal({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const modalRef = useRef<HTMLDivElement>(null);
   const cancelTokenRef = useRef({ cancelled: false });
+  const rollStateRef = useRef<BatchRollState>({ flare: null, autoAnalysis: null });
+  const [runIds, setRunIds] = useState<ReadonlySet<string>>(new Set());
   const desktopShell = isDesktopShell();
 
   useFocusTrap(modalRef, isOpen);
@@ -316,13 +321,17 @@ export function BatchModal({
   const selectedCustomProfileHasEmbeddedTransforms = settingsSource === 'custom'
     && customProfileHasEmbeddedCropOrRotation(selectedCustomProfile);
 
-  const handleStart = async () => {
+  const handleStart = async (retryFailed = false) => {
     if (!workerClient || !sharedSettings || !sharedProfile) {
       setError('Choose a settings source before starting the batch.');
       return;
     }
 
-    const runnableEntries = entries.filter((entry) => !entry.errorMessage);
+    if (!retryFailed) rollStateRef.current = { flare: null, autoAnalysis: null };
+    const runnableEntries = entries
+      .filter((entry) => !isRejected(entry))
+      .map((entry, index) => ({ ...entry, sequence: retryFailed ? entry.sequence : index + 1 }))
+      .filter((entry) => !retryFailed || entry.status === 'error');
     if (runnableEntries.length === 0) {
       setError('Add at least one supported file before starting the batch.');
       return;
@@ -351,16 +360,17 @@ export function BatchModal({
     if (notificationSettings.enabled && notificationSettings.batchComplete) {
       await primeExportNotificationsPermission();
     }
-    setEntries((current) => current.map((entry) => ({
-      ...entry,
-      status: entry.errorMessage ? 'error' : 'pending',
-      progress: entry.errorMessage ? undefined : 0,
-    })));
+    const running = new Map(runnableEntries.map((entry) => [entry.id, entry]));
+    setRunIds(new Set(running.keys()));
+    setEntries((current) => current.map((entry) => {
+      const next = running.get(entry.id);
+      return next ? { ...entry, status: 'pending', progress: 0, errorMessage: undefined, sequence: next.sequence } : entry;
+    }));
 
     try {
       let successCount = 0;
       let failureCount = 0;
-      const shouldClearEntriesAfterSuccess = runnableEntries.length === entries.length;
+      const shouldClearEntriesAfterSuccess = entries.every((entry) => running.has(entry.id) || entry.status === 'done');
 
       for await (const event of runBatch(
         workerClient,
@@ -382,6 +392,7 @@ export function BatchModal({
           autoDustRemoval: batchAutoDustRemoval,
           flareMode: batchFlareMode,
           autoMode: batchAutoMode,
+          rollState: rollStateRef.current,
         },
       )) {
         if (event.type === 'done') {
@@ -434,11 +445,15 @@ export function BatchModal({
     }
   };
 
-  const runnableCount = entries.filter((entry) => !entry.errorMessage).length;
+  const runnableCount = entries.filter((entry) => !isRejected(entry)).length;
   const totalSize = entries.reduce((sum, entry) => sum + entry.size, 0);
-  const finishedCount = entries.filter((entry) => entry.status === 'done' || entry.status === 'error').length;
-  const overallProgress = runnableCount > 0
-    ? entries.reduce((sum, entry) => sum + (entry.errorMessage && entry.status !== 'error' ? 0 : (entry.status === 'done' ? 1 : entry.progress ?? 0)), 0) / runnableCount
+  const failed = entries.filter((entry) => entry.status === 'error');
+  const doneCount = entries.filter((entry) => entry.status === 'done').length;
+  // Progress covers the files of this run; a retry leaves the finished ones alone.
+  const runEntries = entries.filter((entry) => runIds.has(entry.id));
+  const finishedCount = runEntries.filter((entry) => entry.status === 'done' || entry.status === 'error').length;
+  const overallProgress = runEntries.length > 0
+    ? runEntries.reduce((sum, entry) => sum + (entry.status === 'done' || entry.status === 'error' ? 1 : entry.progress ?? 0), 0) / runEntries.length
     : 0;
   const startLabel = `Convert ${runnableCount} file${runnableCount === 1 ? '' : 's'}`;
   const isPngOrTiff = exportOptions.format === 'image/png' || exportOptions.format === 'image/tiff';
@@ -887,13 +902,34 @@ export function BatchModal({
                 </div>
               )}
 
+              {failed.length > 0 && !isRunning && (
+                <section aria-label="Failed files" className="border-t border-red-900/40 bg-red-950/20 px-5 py-3">
+                  <div className="flex items-center gap-3">
+                    <AlertCircle size={14} className="shrink-0 text-red-300" />
+                    <p role="status" className="min-w-0 flex-1 text-xs text-red-200">
+                      {doneCount} converted, {failed.length} failed.
+                    </p>
+                    <button type="button" onClick={() => void handleStart(true)} className={SMALL_BUTTON}>
+                      Retry {failed.length} failed
+                    </button>
+                  </div>
+                  <ul className="mt-2 max-h-24 space-y-1 overflow-y-auto pl-[26px] text-[11px]">
+                    {failed.map((entry) => (
+                      <li key={entry.id} className="break-words text-zinc-400">
+                        <span className="text-zinc-200">{entry.filename}</span> · {entry.errorMessage}
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+
               {/* Footer */}
               <div className="flex items-center gap-4 border-t border-zinc-800/80 px-5 py-3.5">
                 <div className="min-w-0 flex-1">
                   {isRunning ? (
                     <div className="max-w-sm">
                       <div className="mb-1.5 flex justify-between text-[11px] tabular-nums text-zinc-400">
-                        <span>Converting {Math.min(finishedCount + 1, runnableCount)} of {runnableCount}</span>
+                        <span>Converting {Math.min(finishedCount + 1, runEntries.length)} of {runEntries.length}</span>
                         <span>{Math.round(overallProgress * 100)}%</span>
                       </div>
                       <ProgressBar label="Converting files" fraction={overallProgress} />

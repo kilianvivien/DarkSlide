@@ -15,7 +15,7 @@ import {
   saveExportBlob,
   saveExportBlobDetailed,
   saveToDirectory,
-  writeTextFileByPath,
+  writeSidecar,
 } from '../utils/fileBridge';
 import { getCanvas2dContext, getNativePathFromFile, getOpenInEditorErrorContext, getResolvedInputProfileId, TransientNoticeState, waitForNextPaint } from '../utils/appHelpers';
 import { savePreferences, UserPreferences } from '../utils/preferenceStore';
@@ -47,7 +47,7 @@ import {
   Roll,
   EditorTool,
 } from '../types';
-import { buildSidecarFile, getSidecarPathForExport, serializeSidecar } from '../utils/sidecarSettings';
+import { buildSidecarFile, serializeSidecar } from '../utils/sidecarSettings';
 import { sanitizeFilenameBase } from '../utils/imagePipeline';
 import { normalizeExportOptions } from '../utils/exportOptions';
 
@@ -1024,7 +1024,7 @@ export function useWorkspaceCommands({
               ...(documentState.conversionUpdate?.active === 'saved' ? { legacy: true as const } : {}),
             } : undefined,
           });
-          await writeTextFileByPath(getSidecarPathForExport(saved.path), serializeSidecar(sidecar));
+          await writeSidecar(saved.path, serializeSidecar(sidecar));
         }
 
         appendDiagnostic({ level: 'info', code: 'EXPORT_SUCCESS', message: result.filename, context: { format: exportOptions.format } });

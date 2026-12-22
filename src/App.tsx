@@ -18,6 +18,8 @@ import { useWorkspaceCommands } from './hooks/useWorkspaceCommands';
 import { useCustomLightSources } from './hooks/useCustomLightSources';
 import { useViewportZoom, WheelZoomOptions } from './hooks/useViewportZoom';
 import { useRolls } from './hooks/useRolls';
+import { useSessionRecovery } from './hooks/useSessionRecovery';
+import { MissingScansModal } from './components/MissingScansModal';
 import { isUpdateOffered, updateDownloadPercent, useAutoUpdate } from './hooks/useAutoUpdate';
 import { appendDiagnostic } from './utils/diagnostics';
 import { confirmDeleteRoll, confirmFilmBaseReanalysis, confirmIncludeManualCrops, confirmOverwriteAutoAdjust, confirmReplacePresetLibrary, confirmRestartForUpdate, confirmSyncFilmBase, confirmSyncSettings, isDesktopShell, openDirectory, openImageFileByPath, openPresetBackupFile, promptText, registerBeforeUnloadGuard, savePresetBackupFile, saveExportBlob, saveToDirectory } from './utils/fileBridge';
@@ -29,7 +31,7 @@ import { applyStabilizedFrameToTab, planRollFrames, RollFrameMeasurement } from 
 import { captureThumbnail, FilmstripThumbnail, getThumbnailKey } from './utils/filmstripThumbnails';
 import { applySelectionClick, FilmstripSelection, reconcileSelection } from './utils/filmstripSelection';
 import { mergeSyncedSettings } from './utils/settingsSync';
-import { FrameExportProgress } from './components/ExportFramesControl';
+import { FailedFrame, FrameExportProgress } from './components/ExportFramesControl';
 import { appendDocumentHistory } from './hooks/useDocumentTabs';
 import { analyzeMonochromeSuggestion } from './utils/autoAnalysis';
 import { createPresetBackupFile, validatePresetBackupFile } from './utils/presetStore';
@@ -54,6 +56,9 @@ function createDocumentHistoryEntry(document: Pick<WorkspaceDocument, 'settings'
 // How long the viewport must hold still before the preview is re-rendered at
 // its new resolution.
 const VIEWPORT_RESIZE_SETTLE_MS = 160;
+
+// Keeps the start of a desktop error, such as "File not found".
+const formatFullError = (error: unknown) => formatError(error, { preservePrefix: true });
 
 export default function App() {
   const RENDER_INDICATOR_DELAY_MS = 450;
@@ -1974,6 +1979,9 @@ export default function App() {
     getRollById,
   });
 
+  const sessionRecovery = useSessionRecovery({ tabs, activeTabId, setActiveTabId, importFile, formatError: formatFullError });
+  const flushSession = sessionRecovery.flush;
+
   const handleOverlayLevelAngleChange = useCallback((levelAngle: number) => {
     handleSettingsChange({ levelAngle });
   }, [handleSettingsChange]);
@@ -2004,11 +2012,11 @@ export default function App() {
 
         setIsDragActive(false);
         void (async () => {
-          for (const path of payload.paths) {
+          for (const [index, path] of payload.paths.entries()) {
             try {
               const result = await openImageFileByPath(path);
               if (result) {
-                await importFile(result.file, result.path, result.size);
+                await importFile(result.file, result.path, result.size, payload.paths.length > 1 ? { index, total: payload.paths.length } : undefined);
               }
             } catch (dropError) {
               const message = formatError(dropError, { preservePrefix: true });
@@ -2989,11 +2997,12 @@ export default function App() {
   // shared recipe is applied.
   const [frameExportProgress, setFrameExportProgress] = useState<FrameExportProgress | null>(null);
   const frameExportCancelledRef = useRef(false);
+  const [failedFrames, setFailedFrames] = useState<{ frames: FailedFrame[]; outputPath: string | null }>({ frames: [], outputPath: null });
 
-  const handleExportFrames = useCallback(async (tabIds: string[]) => {
+  const handleExportFrames = useCallback(async (tabIds: string[], retryPath: string | null = null) => {
     if (tabIds.length === 0 || frameExportProgress) return;
-    let outputPath: string | null = null;
-    if (usesNativeFileDialogs) {
+    let outputPath = retryPath;
+    if (usesNativeFileDialogs && !outputPath) {
       outputPath = await openDirectory();
       if (!outputPath) return;
     }
@@ -3002,7 +3011,8 @@ export default function App() {
     frameExportCancelledRef.current = false;
     setIsRunningSelectionAction(true);
     let exported = 0;
-    const failures: string[] = [];
+    const failures: FailedFrame[] = [];
+    setFailedFrames({ frames: failures, outputPath });
     try {
       for (const [index, tabId] of tabIds.entries()) {
         if (frameExportCancelledRef.current) break;
@@ -3019,7 +3029,7 @@ export default function App() {
           }
           exported += 1;
         } catch (exportError) {
-          failures.push(name);
+          failures.push({ id: tabId, name, message: formatError(exportError) });
           appendDiagnostic({ level: 'error', code: 'FRAME_EXPORT_FAILED', message: formatError(exportError), context: { tabId } });
         }
       }
@@ -3028,10 +3038,11 @@ export default function App() {
       setIsRunningSelectionAction(false);
     }
 
+    setFailedFrames({ frames: failures, outputPath });
     const cancelled = frameExportCancelledRef.current;
     showTransientNotice(
       failures.length
-        ? `Exported ${exported} of ${tabIds.length} frames. Failed: ${failures.join(', ')}.`
+        ? `Exported ${exported} of ${tabIds.length} frames. The Export panel lists the ${failures.length} that failed.`
         : `${cancelled ? 'Export cancelled after' : 'Exported'} ${exported} frame${exported === 1 ? '' : 's'}${outputPath && exported > 0 ? ` to ${outputPath}` : ''}.`,
       failures.length || cancelled ? 'warning' : 'success',
     );
@@ -3040,6 +3051,15 @@ export default function App() {
   const handleExportFramesInScope = useCallback((scope: 'selected' | 'all') => {
     void handleExportFrames(scope === 'selected' ? filmstripSelection.ids : tabsRef.current.map((tab) => tab.id));
   }, [filmstripSelection.ids, handleExportFrames, tabsRef]);
+
+  // A frame closed since the export can no longer be retried.
+  const retryableFrames = useMemo(
+    () => failedFrames.frames.filter((frame) => tabs.some((tab) => tab.id === frame.id)),
+    [failedFrames, tabs],
+  );
+  const handleRetryFailedFrames = useCallback(() => {
+    void handleExportFrames(retryableFrames.map((frame) => frame.id), failedFrames.outputPath);
+  }, [failedFrames.outputPath, handleExportFrames, retryableFrames]);
 
   const handleCancelFrameExport = useCallback(() => {
     // Stops after the frame currently being written.
@@ -3097,18 +3117,19 @@ export default function App() {
       return;
     }
     try {
+      await flushSession();
       await restartForUpdate();
     } catch (error) {
       showTransientNotice(`Could not restart: ${error instanceof Error ? error.message : String(error)}`);
     }
-  }, [restartForUpdate, showTransientNotice, tabsRef]);
+  }, [flushSession, restartForUpdate, showTransientNotice, tabsRef]);
 
   const handleOpenFilesByPath = useCallback(async (paths: string[]) => {
-    for (const path of paths) {
+    for (const [index, path] of paths.entries()) {
       try {
         const result = await openImageFileByPath(path);
         if (result) {
-          await importFile(result.file, result.path, result.size);
+          await importFile(result.file, result.path, result.size, paths.length > 1 ? { index, total: paths.length } : undefined);
         }
       } catch (openError) {
         const message = formatError(openError);
@@ -3288,10 +3309,15 @@ export default function App() {
       frameExportProgress={frameExportProgress}
       onExportFramesInScope={handleExportFramesInScope}
       onCancelFrameExport={handleCancelFrameExport}
+      failedFrames={retryableFrames}
+      onRetryFailedFrames={handleRetryFailedFrames}
       onReset={handleReset}
       onOpenInEditor={() => { void handleOpenInEditor(); }}
       onDownload={() => { void handleDownload(); }}
       onFileChange={handleFileChange}
+      previousSessions={sessionRecovery.previousSessions}
+      onRestoreSession={(session) => void sessionRecovery.restore(session)}
+      onForgetSession={(session) => void sessionRecovery.forget(session)}
       onRecentImport={importFile}
       onReorderTabs={handleReorderTabs}
       onSyncRollSettings={handleSyncRollSettings}
@@ -3403,6 +3429,13 @@ export default function App() {
       )}
 
 
+      <MissingScansModal
+        frames={sessionRecovery.missing?.frames ?? []}
+        onLocate={() => void sessionRecovery.locateMissing().catch((error: unknown) => setError(formatError(error)))}
+        onRetry={() => void sessionRecovery.retryMissing()}
+        onLater={sessionRecovery.keepMissing}
+        onForget={() => { if (sessionRecovery.missing) void sessionRecovery.forget(sessionRecovery.missing.session); }}
+      />
       <DustReviewModal
         isOpen={isDustReviewOpen}
         marks={isDustReviewOpen ? (documentState?.settings.dustRemoval?.marks ?? []).filter((mark) => mark.review) : []}

@@ -560,4 +560,37 @@ describe('runBatch auto-crop and file entries', () => {
     await run(createDefaultSettings({ exposure: 12, blackPoint: 2 }));
     expect(exported).toEqual([{ exposure: 12, blackPoint: 2 }, { exposure: 12, blackPoint: 2 }]);
   });
+
+  it('carries on after a damaged file, then retries it as part of the same roll', async () => {
+    const profile = FILM_PROFILES.find((candidate) => candidate.id === 'generic-color') ?? FILM_PROFILES[0];
+    let damaged = true;
+    const workerClient = {
+      detectFrame: vi.fn(async () => null),
+      computeFlare: vi.fn(async (id: string): Promise<[number, number, number]> => (id === 'a' ? [0.1, 0.1, 0.1] : [0.3, 0.3, 0.3])),
+      export: vi.fn(async (payload: { documentId: string; flareFloor: unknown }) => {
+        if (payload.documentId === 'b' && damaged) throw new Error('Damaged');
+        return { blob: new Blob(['ok']), filename: 'x.jpg' };
+      }),
+      evictPreviews: vi.fn(async () => ({ evicted: true })),
+    };
+    const entries = ['a', 'b', 'c'].map((id, index): BatchJobEntry => ({
+      id, kind: 'open-tab', documentId: id, sourceMetadata: createSourceMetadata(id), filename: `${id}.tiff`, size: 1, status: 'pending', sequence: index + 1,
+    }));
+    const rollState = { flare: null, autoAnalysis: null };
+    const run = (list: BatchJobEntry[]) => collectEvents(runBatch(
+      workerClient as never, list, createDefaultSettings(), profile, null, DEFAULT_COLOR_MANAGEMENT, null,
+      { ...DEFAULT_EXPORT_OPTIONS, filenameBase: 'roll_{n}' }, null, { cancelled: false }, { flareMode: 'first-frame', rollState },
+    ));
+
+    const first = await run(entries);
+    expect(first.filter((event) => event.type === 'done').map((event) => 'entryId' in event && event.entryId)).toEqual(['a', 'c']);
+    expect(first).toContainEqual({ type: 'error', entryId: 'b', message: 'Damaged' });
+    expect(first.at(-1)).toEqual({ type: 'complete' });
+
+    damaged = false;
+    fileBridgeState.saveExportBlob.mockClear();
+    await run([{ ...entries[1], estimatedFlare: null }]);
+    expect(fileBridgeState.saveExportBlob).toHaveBeenCalledWith(expect.any(Blob), 'roll_2.jpg', DEFAULT_EXPORT_OPTIONS.format);
+    expect(workerClient.export).toHaveBeenLastCalledWith(expect.objectContaining({ flareFloor: [0.1, 0.1, 0.1] }));
+  });
 });

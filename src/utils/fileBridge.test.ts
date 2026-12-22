@@ -11,8 +11,9 @@ const dialogState = vi.hoisted(() => ({
   ask: vi.fn(),
 }));
 
+// Stands in for the desktop file commands in src-tauri/src/lib.rs.
 const fsState = vi.hoisted(() => ({
-  readDir: vi.fn(),
+  listImages: vi.fn(),
   readFile: vi.fn(),
   stat: vi.fn(),
   writeFile: vi.fn(),
@@ -35,14 +36,18 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
   ask: dialogState.ask,
 }));
 
-vi.mock('@tauri-apps/plugin-fs', () => ({
-  readDir: fsState.readDir,
-  readFile: fsState.readFile,
-  stat: fsState.stat,
-  writeFile: fsState.writeFile,
-  readTextFile: fsState.readTextFile,
-  writeTextFile: fsState.writeTextFile,
-}));
+async function runDesktopCommand(command: string, args: unknown, options?: { headers: Record<string, string> }) {
+  const { path, content } = args as { path: string; content: string };
+  switch (command) {
+    case 'read_file_by_path': return (await fsState.readFile(path) as Uint8Array).slice().buffer;
+    case 'file_size_by_path': return fsState.stat(path);
+    case 'list_folder_images': return fsState.listImages(path);
+    case 'read_text_file_by_path': return fsState.readTextFile(path);
+    case 'write_text_file_by_path': return fsState.writeTextFile(path, content);
+    case 'save_file_binary': return fsState.writeFile(decodeURIComponent(options!.headers['x-darkslide-path']), args);
+    default: return undefined;
+  }
+}
 
 vi.mock('@tauri-apps/api/path', () => ({
   downloadDir: pathState.downloadDir,
@@ -56,14 +61,14 @@ describe('fileBridge', () => {
     dialogState.open.mockReset();
     dialogState.save.mockReset();
     dialogState.ask.mockReset();
-    fsState.readDir.mockReset();
+    fsState.listImages.mockReset();
     fsState.readFile.mockReset();
     fsState.stat.mockReset();
     fsState.writeFile.mockReset();
     fsState.readTextFile.mockReset();
     fsState.writeTextFile.mockReset();
     pathState.downloadDir.mockReset();
-    coreState.invoke.mockReset();
+    coreState.invoke.mockReset().mockImplementation(runDesktopCommand);
   });
 
   afterEach(() => {
@@ -103,7 +108,7 @@ describe('fileBridge', () => {
   it('opens RAW files through the desktop dialog without reading them into JS first', async () => {
     coreState.isTauri.mockReturnValue(true);
     dialogState.open.mockResolvedValue('/Users/tester/Desktop/scan.nef');
-    fsState.stat.mockResolvedValue({ size: 30_955_119 });
+    fsState.stat.mockResolvedValue(30_955_119);
 
     const result = await openImageFile();
 
@@ -117,33 +122,20 @@ describe('fileBridge', () => {
   it('opens a desktop folder of scans recursively', async () => {
     coreState.isTauri.mockReturnValue(true);
     dialogState.open.mockResolvedValue('/Users/tester/Desktop/Scans');
-    fsState.readDir.mockImplementation(async (path: string) => {
-      if (path === '/Users/tester/Desktop/Scans') {
-        return [
-          { name: 'roll-a', isDirectory: true },
-          { name: 'notes.txt', isDirectory: false },
-        ];
-      }
-
-      if (path === '/Users/tester/Desktop/Scans/roll-a') {
-        return [
-          { name: 'frame-01.tiff', isDirectory: false },
-          { name: 'frame-02.jpg', isDirectory: false },
-        ];
-      }
-
-      return [];
-    });
-    fsState.readFile.mockResolvedValue(new Uint8Array([1, 2, 3]));
+    fsState.listImages.mockResolvedValue([
+      '/Users/tester/Desktop/Scans/roll-a/frame-01.tiff',
+      '/Users/tester/Desktop/Scans/roll-a/frame-02.jpg',
+    ]);
+    fsState.stat.mockResolvedValue(3);
     const result = await openImageFolder();
 
     expect(dialogState.open).toHaveBeenCalledWith(expect.objectContaining({
       title: 'Open Folder of Scans',
       directory: true,
       multiple: false,
+      recursive: true,
     }));
-    expect(fsState.readDir).toHaveBeenCalledWith('/Users/tester/Desktop/Scans');
-    expect(fsState.readDir).toHaveBeenCalledWith('/Users/tester/Desktop/Scans/roll-a');
+    expect(fsState.listImages).toHaveBeenCalledWith('/Users/tester/Desktop/Scans');
     expect(result.map((entry) => entry.path)).toEqual([
       '/Users/tester/Desktop/Scans/roll-a/frame-01.tiff',
       '/Users/tester/Desktop/Scans/roll-a/frame-02.jpg',
@@ -157,7 +149,7 @@ describe('fileBridge', () => {
       '/Users/tester/Desktop/frame-02.jpg',
       '/Users/tester/Desktop/frame-03.nef',
     ]);
-    fsState.stat.mockResolvedValue({ size: 4 });
+    fsState.stat.mockResolvedValue(4);
     fsState.readFile.mockResolvedValue(new Uint8Array([1, 2, 3, 4]));
 
     const result = await openMultipleImageFiles();
@@ -180,11 +172,11 @@ describe('fileBridge', () => {
   it('returns lazy references when opening a folder', async () => {
     coreState.isTauri.mockReturnValue(true);
     dialogState.open.mockResolvedValue('/Users/tester/Desktop/Scans');
-    fsState.readDir.mockResolvedValue([
-      { name: 'frame-01.tiff', isDirectory: false },
-      { name: 'frame-02.tiff', isDirectory: false },
+    fsState.listImages.mockResolvedValue([
+      '/Users/tester/Desktop/Scans/frame-01.tiff',
+      '/Users/tester/Desktop/Scans/frame-02.tiff',
     ]);
-    fsState.stat.mockResolvedValue({ size: 90_000_000 });
+    fsState.stat.mockResolvedValue(90_000_000);
     fsState.readFile.mockResolvedValue(new Uint8Array([9]));
 
     const result = await openImageFolder();
@@ -231,6 +223,38 @@ describe('fileBridge', () => {
     );
     expect(second).toBe('cancelled');
     expect(fsState.writeFile).toHaveBeenCalledTimes(1);
+  });
+
+  it('records a chosen export folder so it still works after a restart', async () => {
+    coreState.isTauri.mockReturnValue(true);
+    dialogState.open.mockResolvedValue('/Users/tester/Exports');
+
+    await expect(openDirectory()).resolves.toBe('/Users/tester/Exports');
+    expect(coreState.invoke).toHaveBeenCalledWith('remember_export_folder', { path: '/Users/tester/Exports' });
+  });
+
+  it('asks once to confirm an export folder the desktop side does not know', async () => {
+    coreState.isTauri.mockReturnValue(true);
+    dialogState.open.mockResolvedValue('/Volumes/Archive/Scans');
+    coreState.invoke.mockImplementation(async (command: string, _bytes: unknown, options?: { headers: Record<string, string> }) => {
+      if (command !== 'save_blob_to_directory_binary') return undefined;
+      const folder = decodeURIComponent(options!.headers['x-darkslide-directory']);
+      if (folder === '/Old/Scans') throw 'DarkSlide needs your permission to use /Old/Scans. Choose it again to continue.';
+      return { savedPath: `${folder}/a.jpg` };
+    });
+
+    await expect(saveToDirectory(new Blob(['a']), 'a.jpg', '/Old/Scans')).resolves.toBe('/Volumes/Archive/Scans/a.jpg');
+    await expect(saveToDirectory(new Blob(['b']), 'b.jpg', '/Old/Scans')).resolves.toBe('/Volumes/Archive/Scans/a.jpg');
+    expect(dialogState.open).toHaveBeenCalledTimes(1);
+    expect(dialogState.open).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: '/Old/Scans', directory: true }));
+  });
+
+  it('does not ask for a folder when saving fails for another reason', async () => {
+    coreState.isTauri.mockReturnValue(true);
+    coreState.invoke.mockRejectedValue('Failed to write to /Out: No space left on device');
+
+    await expect(saveToDirectory(new Blob(['a']), 'a.jpg', '/Out')).rejects.toContain('No space left');
+    expect(dialogState.open).not.toHaveBeenCalled();
   });
 
   it('opens a browser directory picker when available', async () => {

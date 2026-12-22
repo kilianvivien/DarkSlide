@@ -12,7 +12,15 @@ export interface FrameExportProgress {
   currentName: string | null;
 }
 
+export interface FailedFrame {
+  id: string;
+  name: string;
+  message: string;
+}
+
 interface ExportFramesControlProps {
+  failures?: FailedFrame[];
+  onRetryFailed?: () => void;
   selectedCount: number;
   totalCount: number;
   isExporting: boolean;
@@ -27,6 +35,8 @@ interface ExportFramesControlProps {
  * the panel's format, size and colour settings apply to all of them.
  */
 export const ExportFramesControl = memo(function ExportFramesControl({
+  failures = [],
+  onRetryFailed,
   selectedCount,
   totalCount,
   isExporting,
@@ -112,6 +122,26 @@ export const ExportFramesControl = memo(function ExportFramesControl({
             {isExporting ? 'Exporting...' : count === 1 ? 'Export Image' : `Export ${count} Frames`}
           </span>
         </button>
+      )}
+      {failures.length > 0 && !progress && (
+        <div role="alert" className="rounded-lg border border-red-900/50 bg-red-950/20 p-3 text-[11px]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-red-200">{failures.length === 1 ? '1 frame was' : `${failures.length} frames were`} not exported</span>
+            <button
+              type="button"
+              onClick={onRetryFailed}
+              disabled={busy}
+              className="shrink-0 rounded-md border border-zinc-700 px-2 py-1 text-zinc-200 transition-colors hover:bg-zinc-800 disabled:opacity-40"
+            >
+              Retry
+            </button>
+          </div>
+          <ul className="mt-1.5 max-h-24 space-y-1 overflow-y-auto text-zinc-400">
+            {failures.map((frame) => (
+              <li key={frame.id} className="break-words"><span className="text-zinc-200">{frame.name}</span> · {frame.message}</li>
+            ))}
+          </ul>
+        </div>
       )}
       {scope !== 'current' && !progress && (
         <p className="text-[10px] leading-relaxed text-zinc-500">
