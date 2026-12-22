@@ -1,7 +1,7 @@
 import {
   CUBE_LUT_EXPORT_SIZE,
   createDefaultSettings,
-  LAB_STYLE_PROFILES_MAP,
+  resolveLabStyle,
   LIGHT_SOURCE_PROFILES,
 } from '../constants';
 import type { ConversionSettings, CubeLut, FilmProfile } from '../types';
@@ -97,7 +97,7 @@ export function bakePresetToCubeLut(
   const lightSourceBias = (profile.lightSourceId
     ? LIGHT_SOURCE_PROFILES.find((candidate) => candidate.id === profile.lightSourceId)?.spectralBias
     : undefined) ?? [1, 1, 1];
-  const labStyle = profile.labStyleId ? LAB_STYLE_PROFILES_MAP[profile.labStyleId] ?? null : null;
+  const labStyle = resolveLabStyle(profile.labStyleId, profile, profile.defaultSettings);
 
   processFloatRaster(
     { width: entries, height: 1, data, channels: 3 },

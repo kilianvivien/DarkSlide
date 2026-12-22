@@ -1,7 +1,7 @@
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { createDefaultSettings, DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS, FILM_PROFILES } from '../constants';
+import { createDefaultSettings, DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS, FILM_PROFILES, LAB_STYLE_PROFILES } from '../constants';
 
 vi.mock('motion/react', async () => {
   const ReactModule = await import('react');
@@ -294,5 +294,50 @@ describe('Sidebar adjustment groups', () => {
     expect(range).toHaveTextContent('White Point');
     expect(color).toHaveTextContent('Saturation');
     expect(color).toHaveTextContent('Red Balance');
+  });
+});
+
+describe('Sidebar lab styles', () => {
+  it.each([
+    ['lab-noritsu', true],
+    ['lab-noritsu-2', false],
+  ])('offers a 1.3 style only on a picture that uses it (%s)', (activeLabStyleId, legacyShown) => {
+    render(
+      <Sidebar
+        settings={createDefaultSettings()}
+        exportOptions={{ ...DEFAULT_EXPORT_OPTIONS, filenameBase: 'test' }}
+        quickExportPresets={[]}
+        colorManagement={DEFAULT_COLOR_MANAGEMENT}
+        sourceMetadata={null}
+        cropImageWidth={4032}
+        cropImageHeight={6048}
+        onLevelInteractionChange={vi.fn()}
+        onSettingsChange={vi.fn()}
+        onExportOptionsChange={vi.fn()}
+        onColorManagementChange={vi.fn()}
+        activeProfile={FILM_PROFILES[0]}
+        histogramData={null}
+        isPickingFilmBase={false}
+        onTogglePicker={vi.fn()}
+        onExport={vi.fn()}
+        onQuickExport={vi.fn()}
+        onSaveQuickExportPreset={vi.fn()}
+        onDeleteQuickExportPreset={vi.fn()}
+        onOpenBatchExport={vi.fn()}
+        isExporting={false}
+        activeTab="adjust"
+        cropTab="Film"
+        onCropTabChange={vi.fn()}
+        onCropDone={vi.fn()}
+        onResetCrop={vi.fn()}
+        activePointPicker={null}
+        onSetPointPicker={vi.fn()}
+        activeLabStyleId={activeLabStyleId}
+        labStyleProfiles={LAB_STYLE_PROFILES}
+      />,
+    );
+
+    expect(screen.getByLabelText('Lab Style')).toHaveValue(activeLabStyleId);
+    expect(screen.queryAllByRole('option', { name: /\(1\.3\)/ })).toHaveLength(legacyShown ? 1 : 0);
   });
 });

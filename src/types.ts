@@ -206,6 +206,9 @@ export interface LabStyleProfile {
   tonalCharacterOverride?: Partial<TonalCharacter>;
   saturationBias: number;
   temperatureBias: number;
+  // Used instead of the curves above on a black-and-white picture: a little
+  // contrast and no tint. Missing on the styles as they were in 1.3.
+  blackAndWhiteToneCurve?: CurvePoint[];
 }
 
 export interface MaskTuning {

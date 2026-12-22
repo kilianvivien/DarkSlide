@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
   ASPECT_RATIOS,
+  createDefaultSettings,
   FILM_PROFILES,
   FILM_STOCK_DENSITY_PRESETS,
-  LIGHT_SOURCE_PROFILES,
-  createDefaultSettings,
+  getCurrentLabStyleId,
   getSuggestedCsLiteLightSourceId,
   isCsLiteLightSourceId,
+  LAB_STYLE_PROFILES,
+  LAB_STYLE_PROFILES_MAP,
+  LEGACY_LAB_STYLE_PROFILES,
+  LIGHT_SOURCE_PROFILES,
+  resolveLabStyle,
   resolveLightSourceIdForProfile,
 } from './constants';
 
@@ -146,5 +151,36 @@ describe('LIGHT_SOURCE_PROFILES', () => {
     expect(resolveLightSourceIdForProfile({ type: 'color', filmType: 'slide' }, 'cs-lite')).toBe('cs-lite-warm');
     expect(resolveLightSourceIdForProfile({ type: 'color', filmType: 'negative' }, 'daylight')).toBe('daylight');
     expect(resolveLightSourceIdForProfile({ type: 'color', filmType: 'negative' }, 'auto')).toBeNull();
+  });
+});
+
+describe('lab styles', () => {
+  const color = FILM_PROFILES.find((profile) => profile.id === 'generic-color')!;
+  const blackAndWhite = FILM_PROFILES.find((profile) => profile.id === 'generic-bw')!;
+  const settings = createDefaultSettings();
+
+  it('keeps the 1.3 styles for edits that already use them', () => {
+    expect(LEGACY_LAB_STYLE_PROFILES.map((profile) => profile.id)).toEqual(['lab-frontier-classic', 'lab-frontier-modern', 'lab-noritsu', 'lab-agfa']);
+    const classic = LAB_STYLE_PROFILES_MAP['lab-frontier-classic'];
+    expect(classic.toneCurve.map((point) => point.y)).toEqual([10, 28, 84, 150, 214, 246]);
+    expect([classic.saturationBias, classic.temperatureBias]).toEqual([10, 8]);
+    LEGACY_LAB_STYLE_PROFILES.forEach((legacy) => {
+      expect(LAB_STYLE_PROFILES.some((profile) => profile.id === legacy.id)).toBe(false);
+      expect(resolveLabStyle(legacy.id, blackAndWhite, settings)).toBe(legacy);
+      expect(LAB_STYLE_PROFILES.some((profile) => profile.id === getCurrentLabStyleId(legacy.id))).toBe(true);
+    });
+    expect(getCurrentLabStyleId('lab-neutral')).toBe('lab-neutral');
+    expect(getCurrentLabStyleId('')).toBe('');
+  });
+
+  it('never tints a black-and-white picture', () => {
+    LAB_STYLE_PROFILES.forEach((profile) => {
+      expect(resolveLabStyle(profile.id, blackAndWhite, settings)?.channelCurves).toBeUndefined();
+      const mixed = { ...settings, blackAndWhite: { ...settings.blackAndWhite, enabled: true } };
+      expect(resolveLabStyle(profile.id, color, mixed)?.channelCurves).toBeUndefined();
+      expect(resolveLabStyle(profile.id, color, settings)).toBe(profile);
+    });
+    expect(resolveLabStyle(null, color, settings)).toBeNull();
+    expect(resolveLabStyle('unknown', color, settings)).toBeNull();
   });
 });

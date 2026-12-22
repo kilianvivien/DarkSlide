@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Analytics } from '@vercel/analytics/react';
-import { DEFAULT_DUST_REMOVAL, DEFAULT_EXPORT_OPTIONS, DEFAULT_NOTIFICATION_SETTINGS, FILM_PROFILES, LAB_STYLE_PROFILES, LAB_STYLE_PROFILES_MAP, LIGHT_SOURCE_PROFILES, resolveDustRemovalSettings } from './constants';
+import { DEFAULT_DUST_REMOVAL, DEFAULT_EXPORT_OPTIONS, DEFAULT_NOTIFICATION_SETTINGS, FILM_PROFILES, getCurrentLabStyleId, LAB_STYLE_PROFILES, LIGHT_SOURCE_PROFILES, resolveLabStyle, resolveDustRemovalSettings } from './constants';
 import { DustAnswers, withAnswers, withDetectedMarks, withMarks } from './utils/dustReview';
 import { useEvent } from './hooks/useEvent';
 import { AppShell } from './components/AppShell';
@@ -198,7 +198,7 @@ export default function App() {
   ));
   const [defaultLabStyleId, setDefaultLabStyleId] = useState<string>(() => (
     typeof window !== 'undefined'
-      ? window.localStorage.getItem('darkslide_default_lab_style') ?? ''
+      ? getCurrentLabStyleId(window.localStorage.getItem('darkslide_default_lab_style') ?? '')
       : ''
   ));
   const [defaultImportPresetId, setDefaultImportPresetId] = useState<string | null>(() => initialPreferences?.autoApplyPresetId ?? null);
@@ -553,10 +553,7 @@ export default function App() {
   // Review of the doubtful dust marks, one at a time. It belongs to one document.
   const [dustReviewDocumentId, setDustReviewDocumentId] = useState<string | null>(null);
   const isDustReviewOpen = dustReviewDocumentId !== null && dustReviewDocumentId === documentState?.id;
-  const activeLabStyle = useMemo(
-    () => (documentState?.labStyleId ? LAB_STYLE_PROFILES_MAP[documentState.labStyleId] ?? null : null),
-    [documentState?.labStyleId],
-  );
+  const activeLabStyle = documentState ? resolveLabStyle(documentState.labStyleId, activeProfile, documentState.settings) : null;
   const previewProfile = documentState && previewProfileId && previewProfileId !== documentState.profileId
     ? profilesById.get(previewProfileId) ?? null
     : null;
@@ -578,7 +575,7 @@ export default function App() {
     return {
       profile: previewProfile,
       settings,
-      labStyle: applied.labStyleId ? LAB_STYLE_PROFILES_MAP[applied.labStyleId] ?? null : null,
+      labStyle: resolveLabStyle(applied.labStyleId, previewProfile, settings),
       lightSourceId: applied.lightSourceId,
     };
   }, [documentState, previewProfile]);
@@ -1861,7 +1858,7 @@ export default function App() {
   /** How a frame converts with its own settings, preset, lab style and light source. */
   const getDocumentLook = useCallback((document: WorkspaceDocument) => {
     const profile = resolveDocumentProfile(document, profilesById, fallbackProfile);
-    const labStyle = document.labStyleId ? LAB_STYLE_PROFILES_MAP[document.labStyleId] ?? null : null;
+    const labStyle = resolveLabStyle(document.labStyleId, profile, document.settings);
     return {
       documentId: document.id,
       settings: document.settings,

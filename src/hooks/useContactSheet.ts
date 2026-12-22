@@ -1,7 +1,7 @@
 import { partOf, startActivity } from '../utils/activityStore';
 import { decodeDesktopRawForWorker } from '../utils/desktopRaw';
 import { MutableRefObject, useCallback, useEffect, useMemo, useState } from 'react';
-import { DEFAULT_COLOR_MANAGEMENT, LAB_STYLE_PROFILES_MAP, MAX_FILE_SIZE_BYTES } from '../constants';
+import { DEFAULT_COLOR_MANAGEMENT, MAX_FILE_SIZE_BYTES, resolveLabStyle } from '../constants';
 import { ContactSheetRequest, DecodedImage, DocumentTab, FilmProfile, LightSourceProfile, NotificationSettings } from '../types';
 import { BatchJobEntry } from '../utils/batchProcessor';
 import { getBatchEffectiveSettings } from '../utils/batchSettings';
@@ -71,7 +71,7 @@ function resolveFrameLook(
   lightSourceProfilesById: ReadonlyMap<string, LightSourceProfile>,
 ) {
   const profile = resolveDocumentProfile(tab.document, profilesById, fallbackProfile);
-  const labStyle = tab.document.labStyleId ? LAB_STYLE_PROFILES_MAP[tab.document.labStyleId] ?? null : null;
+  const labStyle = resolveLabStyle(tab.document.labStyleId, profile, tab.document.settings);
   const lightSourceBias = lightSourceProfilesById.get(tab.document.lightSourceId ?? 'auto')?.spectralBias ?? [1, 1, 1];
   return {
     settings: structuredClone(tab.document.settings),

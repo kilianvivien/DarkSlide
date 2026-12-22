@@ -21,6 +21,7 @@ import {
   FILM_PROFILES,
   MAX_FILE_SIZE_BYTES,
   resolveLightSourceIdForProfile,
+  getCurrentLabStyleId,
 } from '../constants';
 import { appendDiagnostic } from '../utils/diagnostics';
 import { pushToast } from '../utils/toastStore';
@@ -620,7 +621,7 @@ export function useFileImport({
         profileId: activeSidecar?.profileId ?? resolvedProfile.id,
         labStyleId: activeSidecar && activeSidecar.labStyleId !== undefined
           ? activeSidecar.labStyleId
-          : restoredProfile.labStyleId ?? savedLabStyleId ?? null,
+          : restoredProfile.labStyleId ?? (savedLabStyleId ? getCurrentLabStyleId(savedLabStyleId) : null),
         rollId,
         exportOptions: {
           ...DEFAULT_EXPORT_OPTIONS,

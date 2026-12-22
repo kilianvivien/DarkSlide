@@ -3,7 +3,7 @@ import { ProgressBar } from './ProgressBar';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { AlertCircle, Check, CheckCircle2, ChevronDown, Download, FileImage, Files, FolderOpen, Layers, Loader2, Plus, Trash2, Upload, X } from 'lucide-react';
-import { DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS, FILM_PROFILES, LAB_STYLE_PROFILES_MAP, MAX_FILE_SIZE_BYTES, RAW_EXTENSIONS } from '../constants';
+import { DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS, FILM_PROFILES, MAX_FILE_SIZE_BYTES, RAW_EXTENSIONS, resolveLabStyle } from '../constants';
 import { ColorManagementSettings, ColorProfileId, ConversionSettings, DocumentTab, ExportOptions, FilmProfile, LabStyleProfile, LightSourceProfile, NotificationSettings } from '../types';
 import { getDesktopDownloadsDirectory, isDesktopShell, openDirectory, openImageFolder, openMultipleImageFiles } from '../utils/fileBridge';
 import { BatchJobEntry, BatchRollState, runBatch } from '../utils/batchProcessor';
@@ -304,7 +304,7 @@ export function BatchModal({
     : (settingsSource === 'builtin' ? selectedBuiltinProfile : selectedCustomProfile);
   const sharedLabStyle = settingsSource === 'current'
     ? currentLabStyle
-    : (sharedProfile?.labStyleId ? LAB_STYLE_PROFILES_MAP[sharedProfile.labStyleId] ?? null : null);
+    : (sharedProfile ? resolveLabStyle(sharedProfile.labStyleId, sharedProfile, sharedProfile.defaultSettings) : null);
   const sharedLightSourceBias = settingsSource === 'current'
     ? currentLightSourceBias
     : (sharedProfile?.lightSourceId

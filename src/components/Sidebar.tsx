@@ -35,7 +35,7 @@ const noop = () => undefined;
 const GROUP_DISABLED_CLASS = 'opacity-45 transition-opacity hover:opacity-80';
 import { DustPane } from './DustPane';
 import { getColorProfileDescription } from '../utils/colorProfiles';
-import { DEFAULT_DUST_REMOVAL, FILM_BASE_CONFIDENCE, resolveDustRemovalSettings } from '../constants';
+import { DEFAULT_DUST_REMOVAL, FILM_BASE_CONFIDENCE, LEGACY_LAB_STYLE_PROFILES, resolveDustRemovalSettings } from '../constants';
 
 // Pane switches wait for the old pane to leave, so both halves stay short and
 // use tweens: motion's default spring on x took several hundred ms to settle
@@ -567,7 +567,7 @@ export const Sidebar = memo(function Sidebar({
                   <h2 className={SECTION_TITLE}>
                     <Settings2 size={12} /> Scanning Corrections
                     <button
-                      data-tip="Correct for light source color cast, lab-specific color shifts, and lens flare from the scanner or enlarger."
+                      data-tip="The light source matters for slides. On color negatives the film base already cancels its color. A lab style adds the look of a lab scanner."
                       aria-label="Scanning corrections help"
                       className="ml-1 text-zinc-700 hover:text-zinc-500 transition-colors"
                       tabIndex={-1}
@@ -596,6 +596,9 @@ export const Sidebar = memo(function Sidebar({
                     >
                       <option value="none">None</option>
                       {labStyleProfiles.map((profile) => (
+                        <option key={profile.id} value={profile.id}>{profile.name}</option>
+                      ))}
+                      {LEGACY_LAB_STYLE_PROFILES.filter((profile) => profile.id === activeLabStyleId).map((profile) => (
                         <option key={profile.id} value={profile.id}>{profile.name}</option>
                       ))}
                     </select>
