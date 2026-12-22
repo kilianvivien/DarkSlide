@@ -53,8 +53,9 @@ import { getBlobUrlDiagnostics } from './blobUrlTracker';
 import { convertImageDataColorProfile, getInputProfileLabel, getPreferredPreviewDisplayProfile } from './colorProfiles';
 import { WebGPUPipeline } from './gpu/WebGPUPipeline';
 import { finalizeExportBlob } from './imageMetadata';
-import { WorkerMessage, WorkerRequest, WorkerResponse } from './workerProtocol';
-import { encodeExportRaster } from './exportEncoder';
+import { partOf, type ProgressReport, withActivity } from './activityStore';
+import { WorkerMessage, WorkerProgress, WorkerRequest, WorkerResponse } from './workerProtocol';
+import type { EncodedExport } from './exportEncoder';
 
 type ImageWorkerClientOptions = {
   gpuEnabled?: boolean;
@@ -67,6 +68,7 @@ type PendingResolver = {
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
   timeoutId: number | null;
+  progress: (progress: WorkerProgress['progress']) => void;
 };
 
 type CachedDecodeRequest = {
@@ -104,6 +106,7 @@ const WORKER_REQUEST_TIMEOUT_MS: Record<WorkerRequest['type'], number> = {
   'dust-detect': 10_000,
   'dust-crops': 10_000,
   export: 30_000,
+  'encode-image': 30_000,
   'contact-sheet': 30_000,
   diagnostics: 5_000,
   dispose: 5_000,
@@ -113,7 +116,7 @@ const WORKER_REQUEST_TIMEOUT_MS: Record<WorkerRequest['type'], number> = {
 // The worker is single-threaded and processes messages in order, so anything
 // posted while one of these is running is starved rather than stuck. Their own
 // timeouts stay fatal — they remain the liveness check while they run.
-const BLOCKING_REQUEST_TYPES = new Set<WorkerRequest['type']>(['export', 'contact-sheet']);
+const BLOCKING_REQUEST_TYPES = new Set<WorkerRequest['type']>(['export', 'encode-image', 'contact-sheet']);
 
 // Cancellation, memory eviction and diagnostics are advisory: callers already
 // ignore their failures. They queue behind whatever render is running, so a
@@ -399,13 +402,17 @@ export class ImageWorkerClient {
     this.workerEpoch += 1;
     const worker = new Worker(new URL('./imageWorker.ts', import.meta.url), { type: 'module' });
 
-    worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+    worker.onmessage = (event: MessageEvent<WorkerResponse | WorkerProgress>) => {
       const response = event.data;
       if (response.epoch !== undefined && response.epoch !== this.workerEpoch) {
         return;
       }
       const entry = this.pending.get(response.id);
       if (!entry) return;
+      if ('progress' in response) {
+        entry.progress(response.progress);
+        return;
+      }
       this.pending.delete(response.id);
       if (entry.timeoutId !== null) {
         window.clearTimeout(entry.timeoutId);
@@ -476,6 +483,7 @@ export class ImageWorkerClient {
     type: WorkerRequest['type'],
     payload: WorkerRequest['payload'],
     transfer: Transferable[] = [],
+    onProgress?: ProgressReport,
   ) {
     if (!this.worker) {
       return Promise.reject<T>(new FatalImageWorkerError('The image worker is unavailable.'));
@@ -543,6 +551,15 @@ export class ImageWorkerClient {
         resolve: (value) => resolve(value as T),
         reject,
         timeoutId,
+        progress: ({ step, fraction }) => {
+          // Work that still reports is slow, not stuck: its deadline restarts.
+          const entry = this.pending.get(id);
+          if (entry?.timeoutId != null) {
+            window.clearTimeout(entry.timeoutId);
+            entry.timeoutId = window.setTimeout(handleTimeout, timeoutMs);
+          }
+          onProgress?.(step, fraction);
+        },
       });
 
       try {
@@ -955,8 +972,8 @@ export class ImageWorkerClient {
     return `${documentId}:${revision}:${sourceKind}`;
   }
 
-  private async prepareTileJob(payload: PrepareTileJobRequest) {
-    return this.request<PreparedTileJobResult>('prepare-tile-job', payload);
+  private async prepareTileJob(payload: PrepareTileJobRequest, onProgress?: ProgressReport) {
+    return this.request<PreparedTileJobResult>('prepare-tile-job', payload, [], onProgress);
   }
 
   private async readTile(payload: ReadTileRequest) {
@@ -1052,6 +1069,7 @@ export class ImageWorkerClient {
     flareFloor?: RenderRequest['flareFloor'],
     lightSourceBias?: RenderRequest['lightSourceBias'],
     cubeLut?: RenderRequest['cubeLut'],
+    onProgress?: (fraction: number) => void,
   ) {
     const imageData = new ImageData(
       new Uint8ClampedArray(prepared.width * prepared.height * 4),
@@ -1062,7 +1080,8 @@ export class ImageWorkerClient {
     const tiles = buildTileRects(prepared.width, prepared.height, prepared.tileSize);
     const useGPU = comparisonMode === 'processed';
 
-    for (const tile of tiles) {
+    for (const [index, tile] of tiles.entries()) {
+      onProgress?.(index / tiles.length);
       const rawTile = await this.readTile({
         documentId: prepared.documentId,
         jobId: prepared.jobId,
@@ -1241,11 +1260,9 @@ export class ImageWorkerClient {
     };
   }
 
-  private async createBlobFromImageData(
-    imageData: ImageData,
-    options: ExportRequest['options'],
-  ) {
-    return encodeExportRaster(imageData, options);
+  // Compressing 24 million pixels here would freeze the interface.
+  private encodeImage(imageData: ImageData, options: ExportRequest['options']) {
+    return this.request<EncodedExport>('encode-image', { imageData, options }, [imageData.data.buffer]);
   }
 
   private markCpuWorkerBackend(sourceKind: TileSourceKind, fallbackReason: string | null = null, usedCpuFallback = false) {
@@ -1303,11 +1320,11 @@ export class ImageWorkerClient {
     return diagnostics;
   }
 
-  async decode(payload: DecodeRequest) {
+  async decode(payload: DecodeRequest, onProgress?: ProgressReport) {
     this.cachedPreviewSource = null;
     const cachedPayload = this.cloneDecodeRequest(payload);
     const transfer = payload.highDepthRawBuffer ? [payload.buffer, payload.highDepthRawBuffer] : [payload.buffer];
-    const decoded = await this.request<DecodedImage>('decode', payload, transfer);
+    const decoded = await this.request<DecodedImage>('decode', payload, transfer, onProgress);
     this.decodeCache.set(payload.documentId, {
       payload: cachedPayload,
       estimatedFilmBaseSample: decoded.estimatedFilmBaseSample ?? null,
@@ -1788,12 +1805,18 @@ export class ImageWorkerClient {
   }
 
   async detectDust(payload: DustDetectRequest): Promise<DustMark[]> {
+    return withActivity('dust', 'Looking for dust and hairs', 'Searching the scan', (report) => this.detectDustWith(payload, report));
+  }
+
+  private async detectDustWith(payload: DustDetectRequest, report: ProgressReport): Promise<DustMark[]> {
     await this.ensureDocumentLoaded(payload.documentId);
     const result = await this.requestWithDocumentRecovery<{ type: 'dust-detect'; detectedMarks: DustMark[] }>(
       payload.documentId,
       () => this.request<{ type: 'dust-detect'; detectedMarks: DustMark[] }>(
         'dust-detect',
         payload,
+        [],
+        report,
       ),
       true,
     );
@@ -1824,28 +1847,31 @@ export class ImageWorkerClient {
   async export(payload: ExportRequest) {
     this.noteExportStateChange(1);
     try {
-      await this.ensureDocumentLoaded(payload.documentId);
-      const result = await this.exportInternal(this.withCameraColorMatrix(payload), true);
-      return finalizeExportBlob(result, payload.options, payload.sourceExif);
+      return await withActivity('export', `Exporting ${payload.options.filenameBase}`, 'Preparing the scan', async (report) => {
+        await this.ensureDocumentLoaded(payload.documentId);
+        const result = await this.exportInternal(this.withCameraColorMatrix(payload), true, report);
+        report('Finishing the file', 0.98);
+        return finalizeExportBlob(result, payload.options, payload.sourceExif);
+      });
     } finally {
       this.noteExportStateChange(-1);
     }
   }
 
-  async contactSheet(payload: ContactSheetRequest) {
+  async contactSheet(payload: ContactSheetRequest, onProgress?: ProgressReport) {
     this.noteExportStateChange(1);
     try {
       for (const cell of payload.cells) {
         await this.ensureDocumentLoaded(cell.documentId);
       }
-      const result = await this.request<ContactSheetResult>('contact-sheet', payload);
+      const result = await this.request<ContactSheetResult>('contact-sheet', payload, [], onProgress);
       return finalizeExportBlob(result, payload.exportOptions);
     } finally {
       this.noteExportStateChange(-1);
     }
   }
 
-  private async exportInternal(payload: ExportRequest, allowRecovery: boolean): Promise<ExportResult> {
+  private async exportInternal(payload: ExportRequest, allowRecovery: boolean, report: ProgressReport): Promise<ExportResult> {
     const cachedDecode = this.decodeCache.get(payload.documentId);
     const calibration = this.documentCalibration.get(payload.documentId);
     // Prefer the confidence-carrying estimate so GPU-tiled export resolves the
@@ -1860,7 +1886,7 @@ export class ImageWorkerClient {
       this.markCpuWorkerBackend('source');
       return this.requestWithDocumentRecovery(
         payload.documentId,
-        () => this.request<ExportResult>('export', payload),
+        () => this.request<ExportResult>('export', payload, [], report),
         allowRecovery,
       );
     }
@@ -1869,7 +1895,7 @@ export class ImageWorkerClient {
       this.markCpuWorkerBackend('source');
       return this.requestWithDocumentRecovery(
         payload.documentId,
-        () => this.request<ExportResult>('export', payload),
+        () => this.request<ExportResult>('export', payload, [], report),
         allowRecovery,
       );
     }
@@ -1889,7 +1915,7 @@ export class ImageWorkerClient {
       });
       return this.requestWithDocumentRecovery(
         payload.documentId,
-        () => this.request<ExportResult>('export', payload),
+        () => this.request<ExportResult>('export', payload, [], report),
         allowRecovery,
       );
     }
@@ -1916,7 +1942,7 @@ export class ImageWorkerClient {
         sourceKind: 'source',
         settings: payload.settings,
         comparisonMode: 'processed',
-      });
+      }, partOf(report, 0, 0.2));
       const assembled = await this.assembleTileJob(
         prepared,
         payload.settings,
@@ -1941,10 +1967,12 @@ export class ImageWorkerClient {
         payload.flareFloor,
         payload.lightSourceBias,
         payload.cubeLut ?? null,
+        (fraction) => partOf(report, 0.2, 0.4)('Converting the image', fraction),
       );
       await this.cancelTileJob(payload.documentId, jobId);
 
-      const encoded = await this.createBlobFromImageData(
+      report('Writing the file', 0.4);
+      const encoded = await this.encodeImage(
         assembled.imageData,
         payload.options,
       );
@@ -2006,13 +2034,14 @@ export class ImageWorkerClient {
         blob: encoded.blob,
         filename: `${sanitizeFilenameBase(payload.options.filenameBase)}.${getExtensionFromFormat(payload.options.format)}`,
         bitDepthDowngraded: encoded.bitDepthDowngraded,
+        profileEmbedded: encoded.profileEmbedded,
       } satisfies ExportResult;
     } catch (error) {
       await this.cancelTileJob(payload.documentId, jobId);
       const message = error instanceof Error ? error.message : String(error);
       if (allowRecovery && this.isMissingDocumentError(error)) {
         await this.recoverDocument(payload.documentId);
-        return this.exportInternal(payload, false);
+        return this.exportInternal(payload, false, report);
       }
       this.handleGPUFailure(error);
       this.markCpuWorkerBackend('source', message, true);
@@ -2047,7 +2076,7 @@ export class ImageWorkerClient {
       });
       return this.requestWithDocumentRecovery(
         payload.documentId,
-        () => this.request<ExportResult>('export', payload),
+        () => this.request<ExportResult>('export', payload, [], report),
         false,
       );
     }

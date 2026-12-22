@@ -1,3 +1,5 @@
+import { useActivity } from '../hooks/useActivity';
+import { ProgressBar } from './ProgressBar';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { AlertCircle, Check, CheckCircle2, ChevronDown, Download, FileImage, Files, FolderOpen, Layers, Loader2, Plus, Trash2, Upload, X } from 'lucide-react';
@@ -894,9 +896,8 @@ export function BatchModal({
                         <span>Converting {Math.min(finishedCount + 1, runnableCount)} of {runnableCount}</span>
                         <span>{Math.round(overallProgress * 100)}%</span>
                       </div>
-                      <div className="h-1 overflow-hidden rounded-full bg-zinc-800">
-                        <div className="h-full rounded-full bg-accent-400 transition-[width] duration-300" style={{ width: `${Math.round(overallProgress * 100)}%` }} />
-                      </div>
+                      <ProgressBar label="Converting files" fraction={overallProgress} />
+                      <BatchStep />
                     </div>
                   ) : (
                     <p className="truncate text-[11px] text-zinc-600">
@@ -933,4 +934,10 @@ export function BatchModal({
       )}
     </AnimatePresence>
   );
+}
+
+/** What is happening to the current file, on its own so progress redraws only this line. */
+function BatchStep() {
+  const activity = useActivity('dust', 'export', 'save');
+  return <p role="status" className="mt-1.5 h-4 truncate text-[11px] tabular-nums text-zinc-500">{activity?.step ?? 'Preparing the scan'}</p>;
 }

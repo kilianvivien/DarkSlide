@@ -670,6 +670,8 @@ export interface ExportRequest {
 export interface ExportResult {
   blob: Blob;
   filename: string;
+  /** The encoder already wrote the output profile, so it need not be added. */
+  profileEmbedded?: boolean;
   /**
    * Set when a requested 16-bit export was degraded to 8-bit because only an
    * 8-bit source raster was available. The export path uses this to warn the

@@ -1,3 +1,4 @@
+import type { EncodedExport } from './exportEncoder';
 import type {
   AutoAnalyzeRequest,
   AutoAnalyzeResult,
@@ -81,6 +82,7 @@ export type WorkerRequest =
   | { type: 'dust-detect'; payload: DustDetectRequest }
   | { type: 'dust-crops'; payload: DustCropsRequest }
   | { type: 'export'; payload: ExportRequest }
+  | { type: 'encode-image'; payload: EncodeImageRequest }
   | { type: 'contact-sheet'; payload: ContactSheetRequest }
   | { type: 'diagnostics'; payload: Record<string, never> }
   | { type: 'dispose'; payload: DisposePayload }
@@ -97,6 +99,7 @@ export type WorkerSuccessPayload =
   | PreparedPreviewBitmapResult
   | ReadTileResult
   | ExportResult
+  | EncodedExport
   | RawExportResult
   | ContactSheetResult
   | FilmBaseSample
@@ -122,6 +125,12 @@ export type WorkerMessage<T extends WorkerRequestType = WorkerRequestType> = T e
     payload: Extract<WorkerRequest, { type: T }>['payload'];
   }
   : never;
+
+/** An image the graphics card converted, ready to compress. */
+export interface EncodeImageRequest { imageData: ImageData; options: ExportRequest['options'] }
+
+/** Sent any number of times before the reply. Also proves the request is alive. */
+export type WorkerProgress = { id: string; epoch: number; progress: { step: string; fraction: number | null } };
 
 export type WorkerResponse =
   | { id: string; epoch: number; ok: true; payload: WorkerSuccessPayload }

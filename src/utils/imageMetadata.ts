@@ -349,12 +349,41 @@ export async function injectPngTextChunk(blob: Blob, key: string, value: string)
   return new Blob([result], { type: 'image/png' });
 }
 
+// Large enough for any header a browser or DarkSlide writes.
+const HEAD_BYTES = 1024 * 1024;
+
+/**
+ * Splits a JPEG or PNG where its pixels start. Metadata and profile only
+ * concern the head, so the pixels never have to be read or copied.
+ */
+async function splitAtPixels(blob: Blob, format: ExportOptions['format']): Promise<{ head: Blob; pixels: Blob | null }> {
+  const whole = { head: blob, pixels: null };
+  if (format !== 'image/jpeg' && format !== 'image/png') return whole;
+  const bytes = new Uint8Array(await blob.slice(0, HEAD_BYTES).arrayBuffer());
+  const isPng = format === 'image/png';
+  let offset = isPng ? PNG_SIGNATURE.length : 2;
+  while (offset + 8 <= bytes.length) {
+    const atPixels = isPng
+      ? String.fromCharCode(...bytes.subarray(offset + 4, offset + 8)) === PNG_IDAT_TYPE
+      : bytes[offset] === 0xff && bytes[offset + 1] === 0xda;
+    if (atPixels) {
+      // A JPEG head keeps its start-of-scan marker: the readers look for it.
+      const end = isPng ? offset : offset + 2;
+      return { head: blob.slice(0, end, format), pixels: blob.slice(end) };
+    }
+    if (!isPng && bytes[offset] !== 0xff) return whole;
+    offset += isPng ? readUint32(bytes, offset) + 12 : (bytes[offset + 2] << 8 | bytes[offset + 3]) + 2;
+  }
+  return whole;
+}
+
 export async function finalizeExportBlob(
   result: ExportResult,
   options: ExportOptions,
   sourceExif?: ExifMetadata,
 ): Promise<ExportResult> {
-  let blob = result.blob;
+  const { head, pixels } = await splitAtPixels(result.blob, options.format);
+  let blob = head;
 
   if (options.embedMetadata) {
     try {
@@ -364,11 +393,11 @@ export async function finalizeExportBlob(
         blob = await injectPngTextChunk(blob, 'Software', DARKSLIDE_SOFTWARE_TAG);
       }
     } catch {
-      blob = result.blob;
+      blob = head;
     }
   }
 
-  if (options.embedOutputProfile) {
+  if (options.embedOutputProfile && !result.profileEmbedded) {
     // No silent fallback. If the ICC blob is malformed or the embed fails for
     // any other reason, we surface it to the export-path catch site (which
     // emits a diagnostic and a user toast) instead of writing a file without
@@ -384,7 +413,7 @@ export async function finalizeExportBlob(
 
   return {
     ...result,
-    blob,
+    blob: pixels ? new Blob([blob, pixels], { type: options.format }) : blob,
   };
 }
 

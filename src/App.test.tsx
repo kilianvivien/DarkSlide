@@ -1274,7 +1274,7 @@ describe('App import and preview pipeline', () => {
     expect(workerState.decode).toHaveBeenCalledWith(expect.objectContaining({
       fileName: 'scan.dng', mime: 'image/x-raw-ipc',
       nativeRawPath: '/Users/tester/Desktop/scan.dng', size: 12_345_678,
-    }));
+    }), expect.any(Function));
     const request = workerState.decode.mock.calls[0]?.[0] as { buffer: ArrayBuffer };
     expect(decodeRawIpcPayload(request.buffer).data).toEqual(new Uint16Array([2570, 5140, 7710, 10280, 12850, 15420]));
     expect(screen.getByText(/2 × 1 px/)).toBeInTheDocument();
@@ -2831,8 +2831,9 @@ describe('App import and preview pipeline', () => {
     });
     await flushMicrotasks();
 
-    expect(screen.getByText('RAW import underway')).toBeInTheDocument();
-    expect(screen.getByText(/Decoding the RAW file and preparing the first preview\./)).toBeInTheDocument();
+    expect(screen.getByText('Opening scan.nef')).toBeInTheDocument();
+    expect(screen.getByText('Decoding the RAW file')).toBeInTheDocument();
+    expect(screen.getByRole('progressbar', { name: 'Opening scan.nef' })).toBeInTheDocument();
   });
 
   it('ignores stale imports that resolve after a newer file wins', async () => {

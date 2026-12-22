@@ -1,3 +1,5 @@
+import { useActivity } from '../hooks/useActivity';
+import { ProgressBar } from './ProgressBar';
 import { memo, useEffect, useState } from 'react';
 import { Download, Loader2, X } from 'lucide-react';
 import { segmentTrack, segmentItem, PRIMARY_BUTTON } from './ui';
@@ -50,6 +52,7 @@ export const ExportFramesControl = memo(function ExportFramesControl({
   }, [totalCount]);
 
   const count = scope === 'current' ? 1 : scope === 'selected' ? selectedCount : totalCount;
+  const activity = useActivity('export', 'save');
   const busy = isExporting || progress !== null;
   const options: Array<{ id: ExportScope; label: string; disabled: boolean }> = [
     { id: 'current', label: 'This frame', disabled: false },
@@ -93,9 +96,8 @@ export const ExportFramesControl = memo(function ExportFramesControl({
               <X size={11} /> Cancel
             </button>
           </div>
-          <div className="mt-2 h-1 overflow-hidden rounded-full bg-zinc-800">
-            <div className="h-full rounded-full bg-accent-400 transition-all duration-300" style={{ width: `${(progress.done / Math.max(1, progress.total)) * 100}%` }} />
-          </div>
+          {activity && <p className="mt-1 truncate text-[11px] tabular-nums text-zinc-500">{activity.step}</p>}
+          <ProgressBar label="Exporting frames" fraction={(progress.done + (activity?.fraction ?? 0)) / Math.max(1, progress.total)} className="mt-2" />
         </div>
       ) : (
         <button

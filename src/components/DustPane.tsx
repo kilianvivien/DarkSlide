@@ -1,5 +1,5 @@
 import { memo, useCallback, useMemo } from 'react';
-import { Eraser, FlaskConical, Paintbrush, Sparkles } from 'lucide-react';
+import { Eraser, Paintbrush, Sparkles } from 'lucide-react';
 import { DustRemovalSettings } from '../types';
 import { DUST_LEVEL_SENSITIVITY, getDustLevel } from '../utils/dustEvidence';
 import { acceptMark, withMarks } from '../utils/dustReview';
@@ -92,13 +92,10 @@ export const DustPane = memo(function DustPane({
         )}
       </section>
 
-      {/* ── Auto Detection (Beta) ── */}
+      {/* ── Auto Detection ── */}
       <section>
         <h2 className={SECTION_TITLE}>
           <Sparkles size={12} /> Auto Detection
-          <span className="ml-auto flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-amber-400">
-            <FlaskConical size={8} /> Beta
-          </span>
         </h2>
 
         <div className="space-y-4">

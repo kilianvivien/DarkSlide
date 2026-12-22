@@ -1,3 +1,4 @@
+import { partOf, startActivity } from '../utils/activityStore';
 import { decodeDesktopRawForWorker } from '../utils/desktopRaw';
 import { MutableRefObject, useCallback, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
@@ -182,7 +183,7 @@ export function useFileImport({
   const [isImporting, setIsImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
 
-  const importFile = useCallback(async (file: File, nativePath?: string | null, nativeFileSize?: number) => {
+  const importFile = useCallback(async (file: File, nativePath?: string | null, nativeFileSize?: number, position?: { index: number; total: number }) => {
     const worker = workerClientRef.current;
     if (!worker) return null;
     const sourceFileSize = nativeFileSize ?? file.size;
@@ -345,6 +346,17 @@ export function useFileImport({
       tabsApi.openDocument(loadingDocument, { activate: true });
     });
 
+    const activity = startActivity(
+      'open',
+      position ? `Opening ${file.name} (${position.index + 1} of ${position.total})` : `Opening ${file.name}`,
+      rawImport ? 'Decoding the RAW file' : 'Reading the scan',
+    );
+    // With several scans the bar covers all of them.
+    const report = position
+      ? partOf(activity.report, position.index / position.total, (position.index + 1) / position.total)
+      : activity.report;
+    if (position) report(rawImport ? 'Decoding the RAW file' : 'Reading the scan', 0);
+
     try {
       let decoded: DecodedImage;
       let initialSettings: ConversionSettings = {
@@ -364,7 +376,8 @@ export function useFileImport({
             path: nativePath!,
             size: sourceFileSize,
           });
-          decoded = await worker.decode({ ...decodeRequest, displayScaleFactor });
+          decoded = await worker.decode({ ...decodeRequest, displayScaleFactor }, report);
+          report('Preparing the first preview', 0.95);
           const estimatedFilmBaseEstimate = decoded.rawImport?.filmBase ?? decoded.estimatedFilmBase ?? null;
           notifyRawCaptureIssues(file.name, decoded.rawImport?.flatField ?? 'off', estimatedFilmBaseEstimate);
           const estimatedFilmBase = estimatedFilmBaseEstimate?.sample
@@ -475,7 +488,8 @@ export function useFileImport({
           mime: file.type || 'application/octet-stream',
           size: sourceFileSize,
           displayScaleFactor,
-        });
+        }, report);
+        report('Preparing the first preview', 0.95);
 
         const rotationFromMetadata = rotationFromExifOrientation(decoded.metadata.exif?.orientation);
         if (rotationFromMetadata !== 0) {
@@ -689,6 +703,7 @@ export function useFileImport({
       setBlockingOverlay(null);
       return null;
     } finally {
+      activity.finish();
       setIsImporting(false);
     }
   }, [

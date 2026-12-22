@@ -62,7 +62,9 @@ import { FilmStripArt } from './FilmStripArt';
 import { ContactSheetPane } from './ContactSheetPane';
 import { ContactSheetPreview } from './ContactSheetPreview';
 import { ContactSheetController } from '../hooks/useContactSheet';
+import { ActivityCard } from './ActivityCard';
 import { FrameExportProgress } from './ExportFramesControl';
+import { ImportOverlay } from './ImportOverlay';
 import { FilmstripThumbnail } from '../utils/filmstripThumbnails';
 import { PRIMARY_BUTTON } from './ui';
 
@@ -1098,27 +1100,13 @@ export function AppShell({
                 </div>
               )}
 
-              {overlayContent && (
-                <div className="fade-in absolute inset-0 z-20 flex items-center justify-center bg-zinc-950/55 backdrop-blur-sm">
-                  <div className="w-full max-w-md rounded-3xl border border-zinc-800 bg-zinc-950/95 px-6 py-5 shadow-2xl shadow-black/60">
-                    <div className="flex items-center gap-4">
-                      <Loader2 className="shrink-0 animate-spin text-zinc-200" size={30} />
-                      <div className="min-w-0">
-                        <p className="text-sm font-semibold text-zinc-100">{overlayContent.title}</p>
-                        <p className="mt-1 text-xs text-zinc-400">{overlayContent.detail}</p>
-                      </div>
-                    </div>
-                    <div className="mt-4 h-1 overflow-hidden rounded-full bg-zinc-800">
-                      <div className="loading-bar h-full w-2/5 rounded-full bg-accent-400" />
-                    </div>
-                  </div>
-                </div>
-              )}
+              {overlayContent && <ImportOverlay content={overlayContent} />}
 
               <div
                 data-testid="notification-stack"
                 className="pointer-events-none absolute inset-x-4 top-4 z-50 flex flex-col items-center gap-2"
               >
+                <ActivityCard />
                 <AnimatePresence initial={false}>
                   {transientNotice && (
                     <motion.div

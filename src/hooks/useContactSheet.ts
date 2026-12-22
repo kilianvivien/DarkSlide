@@ -1,3 +1,4 @@
+import { partOf, startActivity } from '../utils/activityStore';
 import { decodeDesktopRawForWorker } from '../utils/desktopRaw';
 import { MutableRefObject, useCallback, useEffect, useMemo, useState } from 'react';
 import { DEFAULT_COLOR_MANAGEMENT, LAB_STYLE_PROFILES_MAP, MAX_FILE_SIZE_BYTES } from '../constants';
@@ -323,6 +324,7 @@ export function useContactSheet({
 
     setIsGenerating(true);
     setError(null);
+    const activity = startActivity('sheet', `Building a contact sheet of ${cells.length} ${cells.length === 1 ? 'frame' : 'frames'}`, 'Preparing the frames');
     const tempIds: string[] = [];
     try {
       if (notificationSettings.enabled && notificationSettings.contactSheetComplete) {
@@ -339,7 +341,8 @@ export function useContactSheet({
           looks.push(resolveFrameLook(tab, profilesById, fallbackProfile, lightSourceProfilesById));
         }
       } else if (look) {
-        for (const entry of files) {
+        for (const [index, entry] of files.entries()) {
+          activity.report(`Opening ${entry.filename}, ${index + 1} of ${files.length}`, (index / files.length) * 0.7);
           const documentId = `contact-sheet-${entry.id}`;
           const decoded = await decodeFileEntry(worker, entry, documentId);
           tempIds.push(documentId);
@@ -381,7 +384,9 @@ export function useContactSheet({
         labTemperatureBiasPerCell: looks.map((cellLook) => cellLook.labStyle?.temperatureBias ?? 0),
         flareFloorPerCell: looks.map((cellLook) => cellLook.flareFloor),
         lightSourceBiasPerCell: looks.map((cellLook) => cellLook.lightSourceBias),
-      });
+      }, partOf(activity.report, source === 'files' ? 0.7 : 0, 1));
+      // The save dialog may follow, which is not work.
+      activity.finish();
 
       let saved: 'saved' | 'cancelled';
       if (outputPath) {
@@ -399,6 +404,7 @@ export function useContactSheet({
     } catch (generateError) {
       setError(generateError instanceof Error ? generateError.message : String(generateError));
     } finally {
+      activity.finish();
       await Promise.allSettled(tempIds.map((id) => worker.disposeDocument(id)));
       setIsGenerating(false);
     }

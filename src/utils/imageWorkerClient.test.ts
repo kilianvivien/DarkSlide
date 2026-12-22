@@ -2015,4 +2015,39 @@ describe('ImageWorkerClient', () => {
       level: 'error',
     }));
   });
+
+  it('passes progress on and keeps a slow request alive while it reports', async () => {
+    vi.useFakeTimers();
+    try {
+      const { ImageWorkerClient } = await import('./imageWorkerClient');
+      const { getActivities } = await import('./activityStore');
+      const client = new ImageWorkerClient();
+      const worker = MockWorker.instances[0];
+      const pending = client.detectDust({ documentId: 'doc-1' } as Parameters<typeof client.detectDust>[0]);
+      await vi.advanceTimersByTimeAsync(0);
+      const { id } = worker.postedMessages[0];
+      const report = (step: string, fraction: number | null) => worker.onmessage?.({ data: { id, progress: { step, fraction } } } as MessageEvent);
+
+      // Well past the 10 s limit in all, but never 10 s without news.
+      for (const fraction of [0.3, 0.5, 0.4]) {
+        await vi.advanceTimersByTimeAsync(9_000);
+        report('Checking marks', fraction);
+      }
+      expect(worker.terminate).not.toHaveBeenCalled();
+      expect(getActivities()).toMatchObject([{ kind: 'dust', step: 'Checking marks', fraction: 0.5 }]);
+
+      worker.onmessage?.({ data: { id, ok: true, payload: { type: 'dust-detect', detectedMarks: [] } } } as MessageEvent);
+      await expect(pending).resolves.toEqual([]);
+      expect(getActivities()).toEqual([]);
+
+      // Silence still counts as a crash.
+      const stuck = client.detectDust({ documentId: 'doc-1' } as Parameters<typeof client.detectDust>[0]);
+      const failure = expect(stuck).rejects.toThrow('timed out');
+      await vi.advanceTimersByTimeAsync(10_001);
+      await failure;
+      expect(getActivities()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -153,3 +153,32 @@ Real scans and the desktop app on macOS have not been measured yet.
   or 270 degrees.
 - The demosaic filters whole rows at a time, which lets the compiler use vector
   instructions. The order of additions per pixel is unchanged.
+
+## Third pass
+
+Measured on an M4 Pro. Repair times are from Node, the rest from Chrome, on a
+real 24 MP scan unless noted. The desktop app has not been measured yet.
+For whole 16-bit exports, "before" already includes the faster conversion, so
+the full gain is about 1.6 s larger.
+
+| Work, 6048 × 4032 | Before | After | Pixels |
+| --- | ---: | ---: | --- |
+| Conversion, 16-bit | 1.97 s | 0.37 s | identical |
+| Conversion with noise reduction and sharpening | 3.2 s | 0.6 s | identical |
+| Repair, 12 long diagonal scratches (synthetic) | 24.8 s | 2.8 s | identical |
+| Repair, 150 mixed marks (synthetic) | 885 ms | 417 ms | identical |
+| Whole 16-bit TIFF export | about 1.8 s | 1.0 s | |
+| Whole 16-bit PNG export | about 4.6 s | 3.4 s | |
+| Whole JPEG export with a GPU | about 2.8 s | 0.4 s | |
+
+- Full-size conversion is cut into bands and spread over up to six helper
+  workers (`conversionPool.ts`). They run the same code as before, so LUT and
+  ICC exports gain too. A band carries the extra rows that sharpening and noise
+  reduction read. Without helpers, the image worker converts alone.
+- Hair repair visits only pixels near the hair, not its whole bounding box.
+- Metadata and color profile are added to the head of a JPEG or PNG without
+  copying the pixels, and a profile the encoder wrote is not embedded again.
+- An image converted on the GPU is compressed in the worker, not on the
+  interface thread.
+- The worker reports its steps while it works. The app shows them with a real
+  progress bar, and a request that still reports no longer times out.

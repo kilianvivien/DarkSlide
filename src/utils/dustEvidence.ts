@@ -355,10 +355,13 @@ export function proposeDust(source: DustSource, table: Float32Array, options: Du
   });
 }
 
-export function findDust(source: DustSource, options: DustScanOptions): DustMark[] {
+export function findDust(source: DustSource, options: DustScanOptions, onChecked?: (done: number, total: number) => void): DustMark[] {
   const table = densityTable(source.data);
   const level = getDustLevel(options.sensitivity);
-  return proposeDust(source, table, options).flatMap((mark) => {
+  const proposed = proposeDust(source, table, options);
+  const step = Math.max(1, Math.ceil(proposed.length / 20));
+  return proposed.flatMap((mark, index) => {
+    if (index % step === 0) onChecked?.(index, proposed.length);
     const verdict = mark.kind === 'path'
       ? judgeLine(measureLine(source, table, mark), level)
       : judgeSpot(measureSpot(source, table, mark), level);

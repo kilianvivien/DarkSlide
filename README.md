@@ -29,7 +29,7 @@ Edits are non-destructive, and image processing stays on your machine. **No subs
 
 - **Non-destructive crop and straighten** — common film ratios, edge and corner handles, ratio lock, and reference-line leveling.
 - **Automatic frame detection** — find the image gate inside film rebates and sprocket holes, then stabilize crop sizes across a roll.
-- **Dust, hair, and scratch repair** — paint over defects manually or review automatic detection marks before applying repairs. Automatic detection is **in beta**.
+- **Dust, hair, and scratch repair** — clear dust and hairs are found and repaired automatically, doubtful ones are shown one by one for you to decide, and you can paint over anything else.
 - **Finishing tools** — sharpening and noise reduction, cursor-anchored zoom and pan, and before/after comparison.
 - **Live histogram** — inspect channels, luminance percentiles, clipping warnings, and a logarithmic view while editing.
 

@@ -750,8 +750,8 @@ export function useWorkspaceCommands({
 
     const batch = entries.slice(0, MAX_OPEN_TABS);
     let firstId: string | null = null;
-    for (const entry of batch) {
-      const documentId = await importFile(entry.file, entry.path ?? null, entry.size);
+    for (const [index, entry] of batch.entries()) {
+      const documentId = await importFile(entry.file, entry.path ?? null, entry.size, { index, total: batch.length });
       firstId ??= documentId;
     }
     if (firstId) setActiveTabId(firstId);

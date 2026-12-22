@@ -1,3 +1,4 @@
+import { withActivity } from './activityStore';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { RAW_EXTENSIONS, SUPPORTED_EXTENSIONS } from '../constants';
 import type { ExportFormat } from '../types';
@@ -330,8 +331,7 @@ export async function saveExportBlobDetailed(blob: Blob, filename: string, forma
       return { status: 'cancelled', path: null };
     }
 
-    const bytes = new Uint8Array(await blob.arrayBuffer());
-    await writeFile(selected, bytes);
+    await withActivity('save', `Saving ${filename}`, 'Writing to disk', async () => writeFile(selected, new Uint8Array(await blob.arrayBuffer())));
     return { status: 'saved', path: selected };
   }
 
@@ -380,13 +380,14 @@ export async function getDesktopDownloadsDirectory(): Promise<string | null> {
 
 export async function saveToDirectory(blob: Blob, filename: string, dirPath: string): Promise<string> {
   if (isDesktopShell()) {
-    const bytes = new Uint8Array(await blob.arrayBuffer());
-    const result = await invoke<SaveBlobToDirectoryResult>('save_blob_to_directory_binary', bytes, {
-      headers: {
-        'x-darkslide-filename': encodeURIComponent(filename),
-        'x-darkslide-directory': encodeURIComponent(dirPath),
-      },
-    });
+    const result = await withActivity('save', `Saving ${filename}`, 'Writing to disk', async () => (
+      invoke<SaveBlobToDirectoryResult>('save_blob_to_directory_binary', new Uint8Array(await blob.arrayBuffer()), {
+        headers: {
+          'x-darkslide-filename': encodeURIComponent(filename),
+          'x-darkslide-directory': encodeURIComponent(dirPath),
+        },
+      })
+    ));
     return result.savedPath;
   }
 

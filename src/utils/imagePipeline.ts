@@ -1488,6 +1488,14 @@ function buildGaussianKernel(kernelRadius: number) {
   return { kernel, size };
 }
 
+const NOISE_REDUCTION_RADIUS = 1.5;
+
+/** How many rows away a converted pixel can depend on. */
+export function getSpatialReach({ noiseReduction, sharpen }: ConversionSettings) {
+  return (noiseReduction.enabled && noiseReduction.luminanceStrength > 0 ? buildGaussianKernel(NOISE_REDUCTION_RADIUS).size : 0)
+    + (sharpen.enabled && sharpen.amount > 0 ? buildGaussianKernel(sharpen.radius).size : 0);
+}
+
 function gaussianBlur1D(
   src: Uint8ClampedArray,
   dst: Float32Array,
@@ -1610,7 +1618,7 @@ function applyNoiseReductionFloat(raster: FloatRgbRaster, strength: number): voi
   const { data, width, height } = raster;
   const channels = raster.channels ?? 3;
   const factor = strength / 100;
-  const blurred = separableGaussianBlurFloat(data, width, height, channels, 1.5);
+  const blurred = separableGaussianBlurFloat(data, width, height, channels, NOISE_REDUCTION_RADIUS);
   // Same threshold as the 8-bit path's `lumOrig > 0.001`, expressed in 0-1.
   const epsilon = 0.001 / 255;
 
@@ -1645,7 +1653,7 @@ function applyNoiseReduction(imageData: ImageData, strength: number): void {
   if (strength <= 0) return;
   const { data, width, height } = imageData;
   const factor = strength / 100;
-  const blurred = separableGaussianBlur(data, width, height, 1.5);
+  const blurred = separableGaussianBlur(data, width, height, NOISE_REDUCTION_RADIUS);
 
   for (let i = 0; i < data.length; i += 4) {
     const lumOrig = LUMA_R * data[i] + LUMA_G * data[i + 1] + LUMA_B * data[i + 2];

@@ -1,3 +1,5 @@
+import { partOf, type ProgressReport } from './activityStore';
+import { convertInParallel } from './conversionPool';
 import { getImageKernels, loadImageKernels, recycleImageKernels } from './imageKernels';
 /// <reference lib="webworker" />
 
@@ -71,7 +73,6 @@ import {
   normalizeCrop,
   normalizeFilmBaseEstimate,
   processImageData,
-  processFloatRaster,
   releaseScratchBuffers,
   resolveDensityInversionParams,
   resolveEffectiveSettings,
@@ -103,6 +104,7 @@ import {
   WorkerError,
   LegacyAnalysisPayload,
   WorkerMessage,
+  WorkerProgress,
   WorkerResponse,
   WorkerSuccessPayload,
 } from './workerProtocol';
@@ -191,6 +193,12 @@ function reply(
     ok: true,
     payload,
   } satisfies WorkerResponse, transfer);
+}
+
+function reportTo(request: WorkerMessage): ProgressReport {
+  return (step, fraction = null) => {
+    self.postMessage({ id: request.id, epoch: request.epoch, progress: { step, fraction } } satisfies WorkerProgress);
+  };
 }
 
 function replyError(request: WorkerMessage, error: WorkerError) {
@@ -1141,11 +1149,12 @@ function handlePreparePreviewBitmap(payload: PreparePreviewBitmapRequest) {
 function applyDustRemovalIfNeeded(
   imageData: ImageData,
   settings: ConversionSettings,
+  onProgress?: (done: number, total: number) => void,
 ) {
   if (getRepairMarks(settings.dustRemoval).length === 0) {
     return;
   }
-  applyDustRemoval(imageData, resolveDustRemovalSettings(settings.dustRemoval));
+  applyDustRemoval(imageData, resolveDustRemovalSettings(settings.dustRemoval), onProgress);
 }
 
 function cloneCanvas(sourceCanvas: OffscreenCanvas) {
@@ -1158,7 +1167,11 @@ function cloneCanvas(sourceCanvas: OffscreenCanvas) {
   return canvas;
 }
 
-function createDustRemovedCanvas(sourceCanvas: OffscreenCanvas, settings: ConversionSettings) {
+function reportRepairs(report: ProgressReport) {
+  return (done: number, total: number) => report(`Repairing dust and hairs, ${done + 1} of ${total}`, done / total);
+}
+
+function createDustRemovedCanvas(sourceCanvas: OffscreenCanvas, settings: ConversionSettings, report?: ProgressReport) {
   if (getRepairMarks(settings.dustRemoval).length === 0) {
     return sourceCanvas;
   }
@@ -1170,7 +1183,7 @@ function createDustRemovedCanvas(sourceCanvas: OffscreenCanvas, settings: Conver
   }
 
   const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
-  applyDustRemovalIfNeeded(imageData, settings);
+  applyDustRemovalIfNeeded(imageData, settings, report && reportRepairs(report));
   context.putImageData(imageData, 0, 0);
   return canvas;
 }
@@ -1269,7 +1282,8 @@ function applyAnalysisInversionStage(
 
 // Dust is looked for on the scan itself, at full depth where there is one, so
 // the answer does not depend on the conversion.
-function handleDustDetect(payload: DustDetectRequest) {
+function handleDustDetect(payload: DustDetectRequest, report: ProgressReport) {
+  report('Searching the scan');
   const document = getStoredDocument(payload.documentId);
   const { width, height } = document.sourceCanvas;
   let source: DustSource;
@@ -1289,7 +1303,7 @@ function handleDustDetect(payload: DustDetectRequest) {
     filmBase: document.estimatedFilmBaseSample ?? null,
     isSlide: payload.filmType === 'slide',
     bounds: getSourceBounds(payload.settings, width, height),
-  });
+  }, (done, total) => report(`Checking mark ${done + 1} of ${total}`, 0.5 + (done / total) * 0.5));
   // The bounds of a rotated crop reach past its corners.
   const visible = new Set(projectDustMarksToTransformedSpace(found, payload.settings, width, height).map((mark) => mark.id));
 
@@ -1396,7 +1410,8 @@ function handleDustCrops(payload: DustCropsRequest): DustCropsResult {
   return { type: 'dust-crops', wide: view(3, longSide / 6), close: view(1.5, longSide / 45) };
 }
 
-async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
+async function handleDecode(payload: DecodeRequest, report: ProgressReport): Promise<DecodedImage> {
+  report('Reading the scan', 0.1);
   // Previews convert with the kernels as well when there is no GPU.
   await loadImageKernels();
   if (payload.mime === 'image/x-raw-ipc') {
@@ -1406,7 +1421,7 @@ async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
     const flatFieldMs = performance.now() - startedAt;
     const prepared = createWorkerDecodeRequestFromRaw(payload.documentId, payload.fileName, payload.size, raw, true);
     const preparedAt = performance.now();
-    const decoded = await handleDecode({ ...prepared, displayScaleFactor: payload.displayScaleFactor });
+    const decoded = await handleDecode({ ...prepared, displayScaleFactor: payload.displayScaleFactor }, report);
     return { ...decoded, rawImport: { flatField, filmBase: prepared.precomputedFilmBase ?? null,
       timings: { nativeMs: payload.rawNativeMs ?? 0, flatFieldMs, preparationMs: preparedAt - startedAt - flatFieldMs, workerDecodeMs: performance.now() - preparedAt } } } satisfies DecodedImage;
   }
@@ -1443,7 +1458,9 @@ async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
 
     assertSupportedDimensions(canvas.width, canvas.height);
 
+    report('Building previews', 0.45);
     const previewStore = buildPreviewLevels(canvas, payload.displayScaleFactor);
+    report('Reading the negative', 0.7);
     const rawEstimate = payload.precomputedFilmBase
       ?? normalizeFilmBaseEstimate(payload.precomputedFilmBaseSample ?? estimateCanvasFilmBase(canvas));
     const decoderColorProfileId = payload.declaredColorProfileId ?? getColorProfileIdFromName(payload.declaredColorProfileName);
@@ -1559,9 +1576,11 @@ async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
 
   assertSupportedDimensions(decodedCanvas.width, decodedCanvas.height);
 
+  report('Building previews', 0.45);
   const previewStore = buildPreviewLevels(decodedCanvas, payload.displayScaleFactor);
   const decoderColorProfileId = payload.declaredColorProfileId ?? getColorProfileIdFromName(payload.declaredColorProfileName);
   const sourceProfile = decoderColorProfileId ?? embeddedColorProfileId ?? embeddedParsedProfile ?? 'srgb';
+  report('Reading the negative', 0.7);
   const rasterEstimate = normalizeFilmBaseEstimate(estimateCanvasFilmBase(decodedCanvas));
   const rasterPriorDensityBalance = estimateCanvasDensityBalance(decodedCanvas, rasterEstimate?.sample ?? null, sourceProfile);
   const rasterGuarded = guardFilmBaseAgainstCrush(rasterEstimate, previewStore, rasterPriorDensityBalance, sourceProfile);
@@ -1619,7 +1638,7 @@ async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
   } satisfies DecodedImage;
 }
 
-function handlePrepareTileJob(payload: PrepareTileJobRequest) {
+function handlePrepareTileJob(payload: PrepareTileJobRequest, report: ProgressReport) {
   const document = getStoredDocument(payload.documentId);
   clearTileJob(payload.jobId);
   const source = getTileSource(document, payload);
@@ -1637,7 +1656,7 @@ function handlePrepareTileJob(payload: PrepareTileJobRequest) {
     previewLevelId: geometrySourceId,
     settings: payload.settings,
     createRotation: () => {
-      const cleaned = hasDustRemoval ? createDustRemovedCanvas(source.canvas, payload.settings) : source.canvas;
+      const cleaned = hasDustRemoval ? createDustRemovedCanvas(source.canvas, payload.settings, payload.sourceKind === 'source' ? report : undefined) : source.canvas;
       const rotated = renderRotatedCanvasForJob(cleaned, payload.settings);
       if (cleaned !== source.canvas) releaseCanvas(cleaned);
       return rotated;
@@ -2084,7 +2103,21 @@ function canUseHighDepthExport(document: StoredDocument, payload: ExportRequest)
   );
 }
 
-async function handleExport(payload: ExportRequest) {
+const FORMAT_NAMES: Record<ExportRequest['options']['format'], string> = {
+  'image/jpeg': 'JPEG',
+  'image/png': 'PNG',
+  'image/tiff': 'TIFF',
+  'image/webp': 'WebP',
+};
+
+async function handleExport(payload: ExportRequest, report: ProgressReport) {
+  // Where conversion and writing start on the bar. A 16-bit PNG spends most of
+  // its time compressing.
+  const [convertAt, writeAt] = payload.options.format === 'image/png' ? [0.12, 0.3] : [0.25, 0.65];
+  const prepare = partOf(report, 0, convertAt);
+  const converting = (fraction: number) => partOf(report, convertAt, writeAt)('Converting the image', fraction);
+  const writing = (fraction: number) => partOf(report, writeAt, 0.98)(`Writing the ${FORMAT_NAMES[payload.options.format]} file`, fraction);
+  prepare('Preparing the scan', 0);
   await loadImageKernels();
   const document = getStoredDocument(payload.documentId);
   const filename = `${sanitizeFilenameBase(payload.options.filenameBase)}.${getExtensionFromFormat(payload.options.format)}`;
@@ -2092,7 +2125,7 @@ async function handleExport(payload: ExportRequest) {
   if (canUseHighDepthExport(document, payload) && document.highDepthSource) {
     const source = document.highDepthSource;
     const transformed = transformHighDepthSource(
-      { ...source, data: applyDustRemoval16(source.data, source.width, source.height, payload.settings.dustRemoval) },
+      { ...source, data: applyDustRemoval16(source.data, source.width, source.height, payload.settings.dustRemoval, reportRepairs(prepare)) },
       payload.settings,
     );
     const residualBaseOffset = getPinnedResidualBaseOffset(
@@ -2109,8 +2142,10 @@ async function handleExport(payload: ExportRequest) {
     const pinnedHighlightDensity = getPinnedHighlightDensity(document, payload, residualBaseOffset);
 
     if (!payload.skipProcessing) {
-      processFloatRaster(
+      converting(0);
+      await convertInParallel(
         transformed,
+        converting,
         payload.settings,
         payload.isColor,
         'processed',
@@ -2136,16 +2171,18 @@ async function handleExport(payload: ExportRequest) {
       );
     }
 
-    const encoded = await encodeExportRaster(transformed, payload.options);
+    writing(0);
+    const encoded = await encodeExportRaster(transformed, payload.options, writing);
 
     return {
       blob: encoded.blob,
       filename,
       bitDepthDowngraded: encoded.bitDepthDowngraded,
+      profileEmbedded: encoded.profileEmbedded,
     } satisfies ExportResult;
   }
 
-  const exportSource = createDustRemovedCanvas(document.sourceCanvas, payload.settings);
+  const exportSource = createDustRemovedCanvas(document.sourceCanvas, payload.settings, prepare);
   const transformed = renderTransformedCanvas(exportSource, payload.settings);
   if (exportSource !== document.sourceCanvas) {
     releaseCanvas(exportSource);
@@ -2178,8 +2215,10 @@ async function handleExport(payload: ExportRequest) {
     } satisfies RawExportResult;
   }
 
-  processImageData(
+  converting(0);
+  await convertInParallel(
     imageData,
+    converting,
     payload.settings,
     payload.isColor,
     'processed',
@@ -2203,18 +2242,19 @@ async function handleExport(payload: ExportRequest) {
     document.estimatedDensityBalance,
     payload.cubeLut ?? null,
   );
-  ctx.putImageData(imageData, 0, 0);
 
-  const encoded = await encodeExportRaster(imageData, payload.options);
+  writing(0);
+  const encoded = await encodeExportRaster(imageData, payload.options, writing);
 
   return {
     blob: encoded.blob,
     filename,
     bitDepthDowngraded: encoded.bitDepthDowngraded,
+    profileEmbedded: encoded.profileEmbedded,
   } satisfies ExportResult;
 }
 
-async function handleContactSheet(payload: ContactSheetRequest) {
+async function handleContactSheet(payload: ContactSheetRequest, report: ProgressReport) {
   const columns = clamp(Math.round(payload.columns), 1, 8);
   const rows = Math.max(1, Math.ceil(payload.cells.length / columns));
   const captionHeight = payload.showCaptions ? payload.captionFontSize + 8 : 0;
@@ -2234,6 +2274,7 @@ async function handleContactSheet(payload: ContactSheetRequest) {
   context.fillStyle = payload.backgroundColor[0] + payload.backgroundColor[1] + payload.backgroundColor[2] > 382 ? '#111111' : '#f4f4f5';
 
   for (let index = 0; index < payload.cells.length; index += 1) {
+    report(`Placing frame ${index + 1} of ${payload.cells.length}`, (index / payload.cells.length) * 0.9);
     const cell = payload.cells[index];
     const settings = payload.settingsPerCell[index];
     const profile = payload.profilePerCell[index];
@@ -2341,6 +2382,7 @@ async function handleContactSheet(payload: ContactSheetRequest) {
     }
   }
 
+  report(`Writing the ${FORMAT_NAMES[payload.exportOptions.format]} file`, 0.9);
   const blob = await canvas.convertToBlob({
     type: payload.exportOptions.format,
     quality: payload.exportOptions.format === 'image/png' ? undefined : payload.exportOptions.quality,
@@ -2364,7 +2406,7 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
         reply(request, handleDispose(request.payload.documentId));
         return;
       case 'decode':
-        reply(request, await handleDecode(request.payload));
+        reply(request, await handleDecode(request.payload, reportTo(request)));
         return;
       case 'render': {
         const result = handleRender(request.payload);
@@ -2375,7 +2417,7 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
         reply(request, handleAutoAnalyze(request.payload));
         return;
       case 'prepare-tile-job':
-        reply(request, handlePrepareTileJob(request.payload));
+        reply(request, handlePrepareTileJob(request.payload, reportTo(request)));
         return;
       case 'prepare-preview-bitmap': {
         const result = handlePreparePreviewBitmap(request.payload);
@@ -2412,19 +2454,22 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
         reply(request, handleLegacyAnalysis(request.payload));
         return;
       case 'dust-detect':
-        reply(request, handleDustDetect(request.payload));
+        reply(request, handleDustDetect(request.payload, reportTo(request)));
         return;
       case 'dust-crops': {
         const result = handleDustCrops(request.payload);
         reply(request, result, [result.wide, result.close].flatMap((view) => [view.before.data.buffer, view.after.data.buffer]));
         return;
       }
+      case 'encode-image':
+        reply(request, await encodeExportRaster(request.payload.imageData, request.payload.options));
+        return;
       case 'export':
-        try { reply(request, await handleExport(request.payload)); }
+        try { reply(request, await handleExport(request.payload, reportTo(request))); }
         finally { recycleImageKernels(); }
         return;
       case 'contact-sheet':
-        reply(request, await handleContactSheet(request.payload));
+        reply(request, await handleContactSheet(request.payload, reportTo(request)));
         return;
       case 'diagnostics':
         reply(request, handleDiagnostics());

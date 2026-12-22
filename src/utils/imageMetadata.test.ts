@@ -1,6 +1,8 @@
 import piexif from 'piexifjs';
 import { describe, expect, it } from 'vitest';
-import { extractExifMetadata, finalizeExportBlob, injectPngTextChunk } from './imageMetadata';
+import { getColorProfileDescription, getColorProfileIcc } from './colorProfiles';
+import { embedIccInBlob } from './iccEmbed';
+import { extractExifMetadata, finalizeExportBlob, injectExifIntoJpeg, injectPngTextChunk } from './imageMetadata';
 
 const JPEG_BASE64 = '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCABkAGQDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAVAQEBAAAAAAAAAAAAAAAAAAABAv/aAAwDAQACEAMQAAAB6A//xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAEFAqf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEDAQE/AYf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAECAQE/AYf/2Q==';
 const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+qXcAAAAASUVORK5CYII=';
@@ -107,5 +109,24 @@ describe('image metadata helpers', () => {
     expect(text).toContain('tEXt');
     expect(text).toContain('Software');
     expect(text).toContain('DarkSlide');
+  });
+
+  it.each([
+    ['image/jpeg', JPEG_BASE64, (blob: Blob) => injectExifIntoJpeg(blob)],
+    ['image/png', PNG_BASE64, (blob: Blob) => injectPngTextChunk(blob, 'Software', 'DarkSlide')],
+  ] as const)('writes the same %s from its head alone as from the whole file', async (format, base64, inject) => {
+    const blob = new Blob([base64ToUint8Array(base64)], { type: format });
+    const expected = await embedIccInBlob(await inject(blob), getColorProfileIcc('adobe-rgb'), format, getColorProfileDescription('adobe-rgb'));
+    const options = {
+      format, bitDepth: 8, quality: 0.92, filenameBase: 'scan', embedMetadata: true, outputProfileId: 'adobe-rgb',
+      embedOutputProfile: true, saveSidecar: false, targetMaxDimension: null,
+    } as const;
+    const { blob: actual } = await finalizeExportBlob({ blob, filename: 'scan' }, options);
+    expect(await blobToBinaryString(actual)).toBe(await blobToBinaryString(expected));
+    expect(actual.type).toBe(format);
+
+    // A profile the encoder wrote is not written twice.
+    const { blob: once } = await finalizeExportBlob({ blob, filename: 'scan', profileEmbedded: true }, options);
+    expect(await blobToBinaryString(once)).toBe(await blobToBinaryString(await inject(blob)));
   });
 });
