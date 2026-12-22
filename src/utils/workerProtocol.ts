@@ -42,6 +42,8 @@ import type {
 
 export interface DisposePayload {
   documentId: string;
+  /** Only the pixels go: the frame stays open and is read again when needed. */
+  asleep?: boolean;
 }
 
 export interface EvictPreviewsPayload {

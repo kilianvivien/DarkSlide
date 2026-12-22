@@ -140,6 +140,33 @@ describe('worker conversion analysis consistency', () => {
     }
   });
 
+  it('remembers dust on the scanner from frames that sleep, but not from closed ones', async () => {
+    const width = 300;
+    const height = 240;
+    // Too soft and faint to be found on one frame of this size.
+    const open = async (id: string, seed: number) => {
+      let state = seed;
+      const values = Array.from({ length: width * height * 3 }, (_, index) => {
+        const pixel = Math.floor(index / 3);
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        const spot = 1 / (1 + Math.exp((Math.hypot((pixel % width) - 200, Math.floor(pixel / width) - 100) - 4) / 0.9));
+        return Math.round(30000 + (state / 2 ** 32) * 1200 - spot * 1600);
+      });
+      const buffer = tiffFile({ width, height, bits: 16, samples: 3, values });
+      await request<DecodedImage>({ type: 'decode', payload: { documentId: id, buffer, fileName: `${id}.tif`, mime: 'image/tiff', size: buffer.byteLength } });
+    };
+    const find = async () => (await request<{ detectedMarks: DustMark[] }>({ type: 'dust-detect', payload: {
+      documentId: 'one', settings: createDefaultSettings({ crop: { x: 0, y: 0, width: 1, height: 1, aspectRatio: null } }), sensitivity: 20, maxRadius: 20, mode: 'both',
+    } })).detectedMarks;
+    const others = ['two', 'three', 'four', 'five'];
+    for (const [index, id] of ['one', ...others].entries()) await open(id, index * 977 + 3);
+    for (const id of others) await request({ type: 'dispose', payload: { documentId: id, asleep: true } });
+    expect(await find()).toEqual([expect.objectContaining({ kind: 'spot', cx: expect.closeTo(200 / width, 1), cy: expect.closeTo(100 / height, 1) })]);
+    // Closing a frame that sleeps takes what it showed along.
+    for (const id of others) await request({ type: 'dispose', payload: { documentId: id } });
+    expect(await find()).toEqual([]);
+  });
+
   it('reuses dust repair across tone changes and invalidates it when marks change', async () => {
     await decode('dust', [120, 130, 140]);
     const settings = createDefaultSettings({ dustRemoval: { ...DEFAULT_DUST_REMOVAL, marks: [{ id: 'spot', kind: 'spot', source: 'manual', cx: 0.5, cy: 0.5, radius: 0.05 }] } });

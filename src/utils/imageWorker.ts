@@ -83,7 +83,8 @@ import { MAX_FILE_SIZE_BYTES, PREVIEW_LEVELS, RAW_EXTENSIONS, resolveDustRemoval
 import { decodeTiffRaster, TiffDecodeError } from './tiff';
 import { convertImageDataColorProfile, convertRgbBetweenProfiles, getColorProfileIdFromName, parseInputIccProfile } from './colorProfiles';
 import { extractExifMetadata, extractRasterColorProfile } from './imageMetadata';
-import { DustSource, findDust } from './dustEvidence';
+import { DustSource, dustDensityTable, findDust } from './dustEvidence';
+import { findScannerDust, ScanTrace, traceScan } from './scannerDust';
 import { detectFrame } from './frameDetection';
 import { estimateFlare } from './flareEstimation';
 import { estimateLegacyFilmBase, estimateLegacyFlare } from './legacyAnalysis';
@@ -143,6 +144,25 @@ interface StoredDocument {
   residualBaseCache: Map<string, [number, number, number] | null>;
   highlightDensityCache: Map<string, number>;
   lastAccessedAt: number;
+}
+
+// What each open scan shows of dust on the scanner. Small, so it stays while the
+// frame's pixels are freed.
+const scanTraces = new Map<string, ScanTrace>();
+
+function getDustSource(document: StoredDocument): DustSource {
+  if (document.highDepthSource) return { ...document.highDepthSource, channels: 3 };
+  const { width, height } = document.sourceCanvas;
+  const context = document.sourceCanvas.getContext('2d', { willReadFrequently: true });
+  if (!context) {
+    throw new Error('Could not read the image for dust detection.');
+  }
+  return { data: context.getImageData(0, 0, width, height).data, width, height, channels: 4 };
+}
+
+function keepScanTrace(documentId: string) {
+  const source = getDustSource(getStoredDocument(documentId));
+  scanTraces.set(documentId, traceScan(source, dustDensityTable(source.data)));
 }
 
 // Canvas identity survives job cancellation but changes on source/geometry
@@ -965,7 +985,8 @@ function releaseEvictedCropJobs(jobs: StoredTileJob[]) {
   jobs.forEach((job) => releaseCanvasIfUnreferenced(job.transformedCanvas));
 }
 
-function handleDispose(documentId: string) {
+function handleDispose(documentId: string, asleep = false) {
+  if (!asleep) scanTraces.delete(documentId);
   const document = documents.get(documentId);
   if (!document) {
     return { disposed: true } as const;
@@ -1257,16 +1278,13 @@ function handleDustDetect(payload: DustDetectRequest, report: ProgressReport) {
   report('Searching the scan');
   const document = getStoredDocument(payload.documentId);
   const { width, height } = document.sourceCanvas;
-  let source: DustSource;
-  if (document.highDepthSource) {
-    source = { ...document.highDepthSource, channels: 3 };
-  } else {
-    const context = document.sourceCanvas.getContext('2d', { willReadFrequently: true });
-    if (!context) {
-      throw new Error('Could not read the image for dust detection.');
-    }
-    source = { data: context.getImageData(0, 0, width, height).data, width, height, channels: 4 };
-  }
+  const source = getDustSource(document);
+  // The slider is in pixels of a 2048 px picture.
+  const maxRadius = payload.maxRadius * Math.max(1, Math.max(width, height) / 2048);
+  const trace = scanTraces.get(payload.documentId);
+  const scannerDust = trace && payload.mode !== 'scratches'
+    ? findScannerDust(trace, Array.from(scanTraces.values()), maxRadius)
+    : [];
   const found = findDust(source, {
     sensitivity: payload.sensitivity,
     maxRadius: payload.maxRadius,
@@ -1274,7 +1292,7 @@ function handleDustDetect(payload: DustDetectRequest, report: ProgressReport) {
     filmBase: document.estimatedFilmBaseSample ?? null,
     isSlide: payload.filmType === 'slide',
     bounds: getSourceBounds(payload.settings, width, height),
-  }, (done, total) => report(`Checking mark ${done + 1} of ${total}`, 0.5 + (done / total) * 0.5));
+  }, (done, total) => report(`Checking mark ${done + 1} of ${total}`, 0.5 + (done / total) * 0.5), scannerDust);
   // The bounds of a rotated crop reach past its corners.
   const visible = new Set(projectDustMarksToTransformedSpace(found, payload.settings, width, height).map((mark) => mark.id));
 
@@ -1476,6 +1494,7 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
       lastAccessedAt: Date.now(),
     });
 
+    keepScanTrace(payload.documentId);
     const estimatedFlare = handleComputeFlare(payload.documentId);
 
     return {
@@ -1598,6 +1617,7 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
     lastAccessedAt: Date.now(),
   });
 
+  keepScanTrace(payload.documentId);
   const estimatedFlare = handleComputeFlare(payload.documentId);
   const tonePreview = readAnalysisPreview(payload.documentId);
 
@@ -2381,7 +2401,7 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
   try {
     switch (request.type) {
       case 'dispose':
-        reply(request, handleDispose(request.payload.documentId));
+        reply(request, handleDispose(request.payload.documentId, request.payload.asleep));
         return;
       case 'decode':
         reply(request, await handleDecode(request.payload, reportTo(request)));

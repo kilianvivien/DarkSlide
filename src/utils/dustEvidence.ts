@@ -8,7 +8,8 @@ import { detectDustMarks } from './dustDetection';
 // proposal is then measured on the full-size scan. Dust lies on top of the
 // film: it blocks every colour alike, it is sharper than the lens-softened
 // picture, and nothing around it looks the same. Dust that is out of focus is
-// looked for separately, on even ground only (`findSoftSpots`). A small spot that passes all
+// looked for separately, on even ground only (`findSoftSpots`), and dust on the
+// scanner by comparing frames (`scannerDust.ts`). A small spot that passes all
 // three is repaired, and so is a hair on an even background. Anything plausible
 // but less certain is only suggested (`review`). Marks without evidence are
 // dropped.
@@ -509,7 +510,14 @@ export function findSoftSpots(source: DustSource, table: Float32Array, options: 
   return found;
 }
 
-export function findDust(source: DustSource, options: DustScanOptions, onChecked?: (done: number, total: number) => void): DustMark[] {
+function isAt(source: DustSource, spot: SpotDustMark, mark: DustMark) {
+  const points = mark.kind === 'spot' ? [{ x: mark.cx, y: mark.cy }] : mark.points;
+  const reach = (spot.radius + mark.radius) * Math.hypot(source.width, source.height);
+  return points.some((point) => Math.hypot((point.x - spot.cx) * source.width, (point.y - spot.cy) * source.height) < reach);
+}
+
+/** `scannerDust`: marks already known from the other frames, see `findScannerDust`. */
+export function findDust(source: DustSource, options: DustScanOptions, onChecked?: (done: number, total: number) => void, scannerDust: SpotDustMark[] = []): DustMark[] {
   const table = densityTable(source.data);
   const level = getDustLevel(options.sensitivity);
   const proposed = proposeDust(source, table, options);
@@ -522,17 +530,14 @@ export function findDust(source: DustSource, options: DustScanOptions, onChecked
     if (verdict === 'drop') return [];
     return [verdict === 'review' ? { ...mark, review: true as const } : mark];
   });
-  if (level === 'low' || options.mode === 'scratches') return marks;
-  const soft = findSoftSpots(source, table, options);
-  // A crisp mark in the same place already covers it, unless it was a doubt.
-  const isAt = (spot: SpotDustMark, mark: DustMark) => {
-    const points = mark.kind === 'spot' ? [{ x: mark.cx, y: mark.cy }] : mark.points;
-    const reach = (spot.radius + mark.radius) * Math.hypot(source.width, source.height);
-    return points.some((point) => Math.hypot((point.x - spot.cx) * source.width, (point.y - spot.cy) * source.height) < reach);
-  };
+  if (options.mode === 'scratches') return marks;
+  // Where both find a speck, the one measured on this frame knows its size.
+  const soft = level === 'low' ? [] : findSoftSpots(source, table, options);
+  const spots = [...soft, ...scannerDust.filter((spot) => !soft.some((other) => isAt(source, spot, other)))];
   return [
-    ...marks.filter((mark) => mark.kind === 'path' || !soft.some((spot) => isAt(spot, mark))),
-    ...soft.filter((spot) => !marks.some((mark) => mark.kind === 'path' && isAt(spot, mark))),
+    // A crisp mark in the same place already covers it, unless it was a doubt.
+    ...marks.filter((mark) => mark.kind === 'path' || !spots.some((spot) => isAt(source, spot, mark))),
+    ...spots.filter((spot) => !marks.some((mark) => mark.kind === 'path' && !mark.review && isAt(source, spot, mark))),
   ];
 }
 

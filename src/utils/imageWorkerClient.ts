@@ -817,7 +817,7 @@ export class ImageWorkerClient {
       .forEach((documentId) => {
         this.decodeCache.get(documentId)!.asleep = true;
         this.activePreviewJobIds.delete(documentId);
-        void this.request('dispose', { documentId }).catch(() => undefined);
+        void this.request('dispose', { documentId, asleep: true }).catch(() => undefined);
       });
   }
 
