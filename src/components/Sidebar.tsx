@@ -159,6 +159,7 @@ interface SidebarProps {
   isPickingFilmBase: boolean;
   isReanalyzingFilmBase?: boolean;
   estimatedFilmBase?: FilmBaseEstimate | null;
+  isRollMatched?: boolean;
   filmBaseSampleSource?: 'manual' | 'roll' | null;
   onTogglePicker: () => void;
   onReanalyzeFilmBase?: () => void;
@@ -226,6 +227,7 @@ export const Sidebar = memo(function Sidebar({
   isPickingFilmBase,
   isReanalyzingFilmBase = false,
   estimatedFilmBase = null,
+  isRollMatched = false,
   filmBaseSampleSource = null,
   onTogglePicker,
   onReanalyzeFilmBase,
@@ -266,6 +268,8 @@ export const Sidebar = memo(function Sidebar({
   onContentScrollTopChange,
 }: SidebarProps) {
   const isColor = activeProfile?.type === 'color';
+  // On a negative the film base already cancels the color of the light.
+  const showLightSource = activeProfile?.filmType === 'slide';
   const contentRef = useRef<HTMLDivElement>(null);
   void sourceMetadata;
   void estimatedFlare;
@@ -280,7 +284,9 @@ export const Sidebar = memo(function Sidebar({
     : filmBaseSampleSource === 'roll'
       ? 'Sampled for the roll'
       : estimatedFilmBase
-        ? estimatedFilmBase.source === 'frame-rebate'
+        ? isRollMatched
+          ? estimatedFilmBase.source === 'roll' ? 'Taken from the roll' : 'Matched to the roll'
+          : estimatedFilmBase.source === 'frame-rebate'
           ? 'Found in the frame edge'
           : estimatedFilmBase.source === 'in-frame'
             ? 'In-frame estimate'
@@ -567,7 +573,7 @@ export const Sidebar = memo(function Sidebar({
                   <h2 className={SECTION_TITLE}>
                     <Settings2 size={12} /> Scanning Corrections
                     <button
-                      data-tip="The light source matters for slides. On color negatives the film base already cancels its color. A lab style adds the look of a lab scanner."
+                      data-tip="A lab style adds the look of a lab scanner. Flare correction removes the haze a lens or light adds. Slides also have a light source setting."
                       aria-label="Scanning corrections help"
                       className="ml-1 text-zinc-700 hover:text-zinc-500 transition-colors"
                       tabIndex={-1}
@@ -576,17 +582,21 @@ export const Sidebar = memo(function Sidebar({
                     </button>
                   </h2>
                   <div className="mb-4 grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-2.5 px-1">
-                    <label htmlFor="develop-light-source" className={FIELD_LABEL}>Light Source</label>
-                    <select
-                      id="develop-light-source"
-                      value={lightSourceId ?? 'auto'}
-                      onChange={(event) => handleLightSourceSelect(event.target.value)}
-                      className={SELECT_INPUT}
-                    >
-                      {lightSourceProfiles.map((profile) => (
-                        <option key={profile.id} value={profile.id}>{profile.name}</option>
-                      ))}
-                    </select>
+                    {showLightSource && (
+                      <>
+                        <label htmlFor="develop-light-source" className={FIELD_LABEL}>Light Source</label>
+                        <select
+                          id="develop-light-source"
+                          value={lightSourceId ?? 'auto'}
+                          onChange={(event) => handleLightSourceSelect(event.target.value)}
+                          className={SELECT_INPUT}
+                        >
+                          {lightSourceProfiles.map((profile) => (
+                            <option key={profile.id} value={profile.id}>{profile.name}</option>
+                          ))}
+                        </select>
+                      </>
+                    )}
                     <label htmlFor="develop-lab-style" className={FIELD_LABEL}>Lab Style</label>
                     <select
                       id="develop-lab-style"

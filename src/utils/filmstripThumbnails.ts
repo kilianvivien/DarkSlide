@@ -11,13 +11,15 @@ export const FILMSTRIP_THUMBNAIL_SIZE = 192;
 export const FRAME_PICTURE_SIZE = 1280;
 
 /** Everything that changes how a frame renders. */
-export function getThumbnailKey(document: Pick<WorkspaceDocument, 'settings' | 'profileId' | 'labStyleId' | 'lightSourceId' | 'colorManagement'>) {
+export function getThumbnailKey(document: Pick<WorkspaceDocument, 'settings' | 'profileId' | 'labStyleId' | 'lightSourceId' | 'colorManagement' | 'estimatedFilmBaseSample' | 'estimatedDensityBalance'>) {
   return JSON.stringify([
     document.settings,
     document.profileId,
     document.labStyleId ?? null,
     document.lightSourceId ?? null,
     document.colorManagement?.outputProfileId ?? null,
+    document.estimatedFilmBaseSample ?? null,
+    document.estimatedDensityBalance ?? null,
   ]);
 }
 

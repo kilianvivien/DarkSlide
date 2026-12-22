@@ -2219,7 +2219,7 @@ describe('App import and preview pipeline', () => {
     expect(latestRenderCall.settings.filmBaseSample).toBeNull();
   });
 
-  it('auto-maps CS-LITE to cool, white, and warm modes as film profiles change', async () => {
+  it('uses the default light source on slides only', async () => {
     localStorage.setItem('darkslide_default_light_source', 'cs-lite');
     workerState.decode.mockResolvedValue(createDecodedImage(300, 200));
     workerState.render.mockImplementation(async (payload: { documentId: string; revision: number }) => (
@@ -2238,7 +2238,7 @@ describe('App import and preview pipeline', () => {
     let latestRenderCall = workerState.render.mock.calls.at(-1)?.[0] as {
       lightSourceBias: [number, number, number];
     };
-    expect(latestRenderCall.lightSourceBias).toEqual([0.82, 0.87, 1]);
+    expect(latestRenderCall.lightSourceBias).toEqual([1, 1, 1]);
 
     fireEvent.click(within(openProfiles()).getByRole('button', { name: 'Generic B&W' }));
     await flushMicrotasks();
@@ -2250,7 +2250,7 @@ describe('App import and preview pipeline', () => {
     latestRenderCall = workerState.render.mock.calls.at(-1)?.[0] as {
       lightSourceBias: [number, number, number];
     };
-    expect(latestRenderCall.lightSourceBias).toEqual([1, 0.94, 0.88]);
+    expect(latestRenderCall.lightSourceBias).toEqual([1, 1, 1]);
 
     fireEvent.click(within(openProfiles()).getByRole('button', { name: 'Fuji Provia 100F' }));
     await flushMicrotasks();
@@ -2281,7 +2281,9 @@ describe('App import and preview pipeline', () => {
     });
     await flushMicrotasks();
 
-    expect(within(openDevelop()).getByText('Current Light Source: cs-lite-cool')).toBeInTheDocument();
+    fireEvent.click(within(openProfiles()).getByRole('button', { name: 'Fuji Provia 100F' }));
+    await flushMicrotasks();
+    expect(within(openDevelop()).getByText('Current Light Source: cs-lite-warm')).toBeInTheDocument();
 
     fireEvent.click(within(openDevelop()).getByRole('button', { name: 'Select Auto Light Source' }));
     await flushMicrotasks();
@@ -2523,7 +2525,7 @@ describe('App import and preview pipeline', () => {
     expect(screen.queryByText('Preview')).not.toBeInTheDocument();
   });
 
-  it('switches CS-LITE to the white mode when black-and-white conversion is enabled', async () => {
+  it('keeps a negative on Auto when black-and-white conversion is enabled', async () => {
     localStorage.setItem('darkslide_default_light_source', 'cs-lite');
     workerState.decode.mockResolvedValue(createDecodedImage(300, 200));
     workerState.render.mockImplementation(async (payload: { documentId: string; revision: number }) => (
@@ -2549,7 +2551,7 @@ describe('App import and preview pipeline', () => {
     const latestRenderCall = workerState.render.mock.calls.at(-1)?.[0] as {
       lightSourceBias: [number, number, number];
     };
-    expect(latestRenderCall.lightSourceBias).toEqual([1, 0.94, 0.88]);
+    expect(latestRenderCall.lightSourceBias).toEqual([1, 1, 1]);
   });
 
   it('keeps color-channel processing active when a color profile is converted to black and white', async () => {
@@ -4394,6 +4396,8 @@ describe('App import and preview pipeline', () => {
     expect(fileBridgeState.openImageFileByPath).toHaveBeenNthCalledWith(2, '/Users/tester/dock-two.jpg');
     expect(workerState.decode).toHaveBeenCalledTimes(2);
     expect(screen.getByLabelText('Filename')).toHaveValue('dock-two');
+    // Both come from one folder, so they are one roll.
+    expect(JSON.parse(window.localStorage.getItem('darkslide_rolls_v2')!).rolls).toHaveLength(1);
   });
 
   it('returns to ready when a native export is cancelled', async () => {

@@ -14,11 +14,13 @@ const MIN_EDGE = 0.65;           // share of the film's length one straight edge
 const MIN_EDGE_BESIDE_LIGHT = 0.7; // stricter when bare light is involved
 const MAX_TILT = 0.035;          // sideways drift per unit of length (2 degrees)
 const BARE_LIGHT_STEP = 0.12;    // film base absorbs at least this much
-const BARE_LIGHT_MAX_STEP = 0.9;
+const BARE_LIGHT_MAX_STEP = 1.1;  // the blue of an orange film base reaches 0.95
 const MAX_LIGHTER_SHARE = 0.01;  // of the film area, lighter than clear film
 const OPAQUE_ABOVE_LIGHTEST = 2.6;
 const PICTURE_MAX_STEP = 1.8;    // the picture is at most this much denser than clear film
 const MAX_STRIP_WIDTH = 0.2;     // of the scan, for a strip that is not the lightest tone
+
+const CLIPPED = 0.004;           // density of a channel at its clipping point
 
 type Triple = [number, number, number];
 
@@ -227,14 +229,15 @@ function findClearFilm(grid: Grid): ClearFilm | null {
   for (const [passedOver, strip] of strips.entries()) {
     const level = meanOf(strip.tone);
     // Fully clipped in every channel: bare light by definition.
-    if (strip.tone.every((value) => value < 0.004)) continue;
-    // Bare light: a second strip one film base darker, with nearly nothing
-    // on the film between the two.
-    const below = strips.find((other) => other.tone.every((value, c) => {
+    if (strip.tone.every((value) => value < CLIPPED)) continue;
+    const isFilmBaseDarker = (other: { tone: Triple }) => other.tone.every((value, c) => {
       const step = value - strip.tone[c];
       return step >= BARE_LIGHT_STEP && step <= BARE_LIGHT_MAX_STEP;
-      // The holder's lip has the same shape, but borders the opaque holder.
-    }) && straightEdge(grid, other.tone, true).edge >= MIN_EDGE_BESIDE_LIGHT);
+    });
+    // Bare light: a second strip one film base darker, with nearly nothing
+    // on the film between the two.
+    // The holder's lip has the same shape, but borders the opaque holder.
+    const below = strips.find((other) => isFilmBaseDarker(other) && straightEdge(grid, other.tone, true).edge >= MIN_EDGE_BESIDE_LIGHT);
     let film = 0;
     let lighter = 0;
     let between = 0;
@@ -270,7 +273,6 @@ function findClearFilm(grid: Grid): ClearFilm | null {
 // to it, and always a little denser. Taken per channel, because the lightest
 // areas of the three layers need not coincide.
 const LIGHTEST_SHARE = 0.002;
-const CLIPPED = 0.004;
 const UNKNOWN_CONFIDENCE = 0.5;
 
 function lightestTone(grid: Grid): { tone: Triple; trusted: boolean } | null {

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { ColorProfileId, DocumentTab, FilmBaseSample, Roll } from '../types';
 import { refitTone } from '../utils/presetRecipe';
 
@@ -76,13 +76,19 @@ export function useRolls({
 }: UseRollsOptions = {}) {
   const [rolls, setRolls] = useState<Map<string, Roll>>(() => loadStoredRolls());
 
+  // Opening a folder runs over many renders with the callbacks of the first
+  // one, so these read the rolls from here and not from their own render.
+  const rollsRef = useRef(rolls);
+
   const writeRolls = useCallback((updater: (current: Map<string, Roll>) => Map<string, Roll>) => {
-    setRolls((current) => {
-      const next = updater(current);
-      persistRolls(next);
-      return next;
-    });
+    const next = updater(rollsRef.current);
+    if (next === rollsRef.current) return;
+    rollsRef.current = next;
+    persistRolls(next);
+    setRolls(next);
   }, []);
+
+  const getRollById = useCallback((id: string | null) => (id ? rollsRef.current.get(id) ?? null : null), []);
 
   const createRoll = useCallback((name: string, directory?: string) => {
     const roll: Roll = {
@@ -228,18 +234,8 @@ export function useRolls({
     });
   }, [tabs, updateTabById, writeRolls]);
 
-  const rollsByDirectory = useMemo(() => {
-    const map = new Map<string, Roll>();
-    rolls.forEach((roll) => {
-      if (roll.directory) {
-        map.set(roll.directory, roll);
-      }
-    });
-    return map;
-  }, [rolls]);
-
   const ensureRollForDirectory = useCallback((directoryPath: string) => {
-    const existing = rollsByDirectory.get(directoryPath);
+    const existing = Array.from(rollsRef.current.values()).reverse().find((roll) => roll.directory === directoryPath);
     if (existing) {
       return existing;
     }
@@ -247,10 +243,11 @@ export function useRolls({
     const normalized = directoryPath.replace(/\\/g, '/');
     const name = normalized.split('/').filter(Boolean).pop() ?? 'Untitled Roll';
     return createRoll(name, directoryPath);
-  }, [createRoll, rollsByDirectory]);
+  }, [createRoll]);
 
   return {
     rolls,
+    getRollById,
     createRoll,
     updateRoll,
     deleteRoll,

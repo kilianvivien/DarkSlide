@@ -244,6 +244,7 @@ describe('ImageWorkerClient', () => {
 
     /** A worker that knows which documents it holds and answers at once. */
     async function openRoll(limit: number | null, names: string[], readAgain?: () => Promise<ArrayBuffer>) {
+      const applied: unknown[] = [];
       const { ImageWorkerClient } = await import('./imageWorkerClient');
       const client = new ImageWorkerClient();
       const worker = MockWorker.instances[0];
@@ -254,6 +255,7 @@ describe('ImageWorkerClient', () => {
         const { id, type, payload } = message as unknown as { id: string; type: string; payload: { documentId: string } };
         const { documentId } = payload;
         log.push(`${type}:${documentId}`);
+        if (type === 'apply-film-base-estimate') applied.push(payload);
         let reply: unknown = {};
         if (type === 'decode') {
           held.add(documentId);
@@ -274,8 +276,22 @@ describe('ImageWorkerClient', () => {
         }, undefined, readAgain);
       }
       await flushAsyncWork(10);
-      return { client, held, log, rescanAt: (next: number) => { size = next; } };
+      return { client, held, log, applied, rescanAt: (next: number) => { size = next; } };
     }
+
+    it('changes the film base of a sleeping frame without reading its file', async () => {
+      nativeState.invoke.mockResolvedValue(new ArrayBuffer(8));
+      const { client, log, applied } = await openRoll(1, ['a', 'b']);
+      log.length = 0;
+      const next = { sample: { r: 9, g: 9, b: 9 }, source: 'roll' as const, confidence: 0.8, rejectedCandidates: 0, clamped: false };
+      await client.applyFilmBaseEstimate({ documentId: 'a', estimatedFilmBase: next, estimatedDensityBalance: null });
+      expect(log).toEqual([]);
+      expect(client.isAsleep('a')).toBe(true);
+      await client.detectFrame('a');
+      expect(log.slice(0, 2)).toEqual(['decode:a', 'apply-film-base-estimate:a']);
+      expect(applied.at(-1)).toMatchObject({ documentId: 'a', estimatedFilmBase: next });
+      client.terminate();
+    });
 
     it('keeps only the frames used last, and wakes one with the film base that was in use', async () => {
       nativeState.invoke.mockResolvedValue(new ArrayBuffer(8));

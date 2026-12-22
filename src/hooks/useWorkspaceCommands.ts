@@ -205,7 +205,9 @@ type UseWorkspaceCommandsOptions = {
   getErrorCode: (error: unknown) => string | null;
   resolveRollId: (nativePath: string | null | undefined, fileName: string) => string | null;
   getRollById: (rollId: string | null) => Roll | null;
-  pictureFrame: (document: WorkspaceDocument) => Promise<void>;
+  pictureFrame: (document: WorkspaceDocument, isSavedEdit?: boolean) => Promise<void>;
+  /** Called with the frames that opened after several scans were picked. */
+  onFramesOpened: (documentIds: string[]) => Promise<void>;
 };
 
 export function useWorkspaceCommands({
@@ -301,6 +303,7 @@ export function useWorkspaceCommands({
   resolveRollId,
   getRollById,
   pictureFrame,
+  onFramesOpened,
   isPickingFilmBase,
   activePointPicker,
 }: UseWorkspaceCommandsOptions) {
@@ -752,12 +755,13 @@ export function useWorkspaceCommands({
     }
 
     const batch = entries.slice(0, MAX_OPEN_TABS);
-    let firstId: string | null = null;
+    const openedIds: string[] = [];
     for (const [index, entry] of batch.entries()) {
       const documentId = await importFile(entry.file, entry.path ?? null, entry.size, { index, total: batch.length });
-      firstId ??= documentId;
+      if (documentId) openedIds.push(documentId);
     }
-    if (firstId) setActiveTabId(firstId);
+    if (openedIds.length > 0) setActiveTabId(openedIds[0]);
+    void onFramesOpened(openedIds);
     if (entries.length > batch.length) {
       // A toast, so frame notices raised by the imports do not replace it.
       pushToast({
@@ -766,7 +770,7 @@ export function useWorkspaceCommands({
         message: `DarkSlide keeps ${MAX_OPEN_TABS} frames open at a time. Convert Files and the Contact sheet can take the whole folder.`,
       });
     }
-  }, [importFile, setActiveTabId, setBlockingOverlay]);
+  }, [importFile, onFramesOpened, setActiveTabId, setBlockingOverlay]);
 
   const handleFileChange = useCallback(async (event: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.target.files ?? []);
@@ -840,7 +844,10 @@ export function useWorkspaceCommands({
   }, [activeTabId, refreshRenderBackendDiagnostics, setMaxResidentDocs, workerClientRef]);
 
   const handleProfileChange = useCallback((profile: FilmProfile) => {
-    const { settings: nextSettings, lightSourceId, labStyleId } = resolveProfileApplication(profile, documentState);
+    const { settings: nextSettings, lightSourceId, labStyleId } = resolveProfileApplication(profile, documentState, {
+      profile: activeProfile,
+      defaultLightSourceId: window.localStorage.getItem('darkslide_default_light_source'),
+    });
     appendDiagnostic({
       level: 'info',
       code: 'PRESET_APPLIED',
@@ -866,7 +873,7 @@ export function useWorkspaceCommands({
     }));
     resetHistory(createHistoryEntry(nextSettings, labStyleId));
     savePreferences({ ...prefsSnapshotRef.current, lastProfileId: profile.id });
-  }, [documentState, prefsSnapshotRef, resetHistory, updateDocument]);
+  }, [activeProfile, documentState, prefsSnapshotRef, resetHistory, updateDocument]);
 
   const handleSavePreset = useCallback((name: string, metadata?: {
     filmStock?: string;

@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { createDefaultSettings, DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS } from '../constants';
-import type { DocumentTab, WorkspaceDocument } from '../types';
+import type { DocumentTab, Roll, WorkspaceDocument } from '../types';
 import { getThumbnailKey } from '../utils/filmstripThumbnails';
 import { Filmstrip } from './Filmstrip';
 
@@ -46,6 +46,9 @@ function renderStrip(props: Partial<React.ComponentProps<typeof Filmstrip>> = {}
     onClearSelection: vi.fn(),
     onSyncRollSettings: vi.fn(),
     onApplyRollFilmBase: vi.fn(),
+    onMatchRoll: vi.fn(),
+    onSetRollReference: vi.fn(),
+    onUndoRollMatch: vi.fn(),
     onRemoveFromRoll: vi.fn(),
     onOpenRollInfo: vi.fn(),
   };
@@ -104,6 +107,18 @@ describe('Filmstrip', () => {
     renderStrip({ selectedIds: ['a', 'b'], isBusy: true });
     const bar = screen.getByRole('toolbar', { name: 'Selected frames' });
     expect(within(bar).getByRole('button', { name: /Export 2/ })).toBeDisabled();
+  });
+
+  it('lets a frame become the colour reference of its roll, and marks it', () => {
+    const roll = { id: 'r', name: 'Ani', referenceFrame: 'b.tiff' } as Roll;
+    const tabs = ['a', 'b'].map((id) => ({ ...makeTab(id), rollId: 'r' }));
+    const { onSetRollReference } = renderStrip({ tabs, getRollById: () => roll });
+    expect(screen.getAllByLabelText('Roll reference')).toHaveLength(1);
+    fireEvent.contextMenu(screen.getByRole('button', { name: /Frame 1/ }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Use as Color Reference' }));
+    fireEvent.contextMenu(screen.getByRole('button', { name: /Frame 2/ }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Stop Using as Color Reference' }));
+    expect(onSetRollReference.mock.calls).toEqual([['r', 'a'], ['r', null]]);
   });
 
   it('flags thumbnails whose frame changed since they were captured', () => {

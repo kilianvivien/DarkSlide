@@ -17,6 +17,7 @@ import { useRenderQueue } from './hooks/useRenderQueue';
 import { useWorkspaceCommands } from './hooks/useWorkspaceCommands';
 import { useCustomLightSources } from './hooks/useCustomLightSources';
 import { useViewportZoom, WheelZoomOptions } from './hooks/useViewportZoom';
+import { useRollMatching } from './hooks/useRollMatching';
 import { useRolls } from './hooks/useRolls';
 import { useSessionRecovery } from './hooks/useSessionRecovery';
 import { MissingScansModal } from './components/MissingScansModal';
@@ -450,6 +451,7 @@ export default function App() {
   }, [allLightSourceProfiles]);
   const {
     rolls,
+    getRollById,
     updateRoll,
     deleteRoll,
     assignToRoll,
@@ -531,10 +533,9 @@ export default function App() {
     });
   }, [defaultImportPresetId, persistedProfiles]);
 
-  const getRollById = useCallback((rollId: string | null) => (
-    rollId ? rolls.get(rollId) ?? null : null
-  ), [rolls]);
-  const activeRoll = useMemo(() => getRollById(documentState?.rollId ?? null), [documentState?.rollId, getRollById]);
+  const activeRoll = rolls.get(documentState?.rollId ?? '') ?? null;
+  // Changes with the rolls, so that the filmstrip draws again.
+  const getShownRoll = useCallback((rollId: string | null) => rolls.get(rollId ?? '') ?? null, [rolls]);
 
   const resolveRollId = useCallback((nativePath: string | null | undefined) => {
     if (!nativePath) {
@@ -562,7 +563,7 @@ export default function App() {
   // does not jump while browsing.
   const profilePreviewState = useMemo(() => {
     if (!documentState || !previewProfile) return null;
-    const applied = resolveProfileApplication(previewProfile, documentState);
+    const applied = resolveProfileApplication(previewProfile, documentState, { profile: activeProfile, defaultLightSourceId });
     const settings: ConversionSettings = {
       ...applied.settings,
       crop: structuredClone(documentState.settings.crop),
@@ -578,7 +579,7 @@ export default function App() {
       labStyle: resolveLabStyle(applied.labStyleId, previewProfile, settings),
       lightSourceId: applied.lightSourceId,
     };
-  }, [documentState, previewProfile]);
+  }, [activeProfile, defaultLightSourceId, documentState, previewProfile]);
   const renderProfile = profilePreviewState?.profile ?? activeProfile;
   const savePresetTags = useMemo(() => (
     documentState
@@ -1904,6 +1905,11 @@ export default function App() {
     }
   }, [getDocumentLook, keepFramePicture]);
 
+  const invalidatePreview = useCallback(() => { lastCompletedSettledRenderKeyRef.current = null; }, []);
+  const { matchOpenedFrames, matchRoll, setRollReference, undoRollMatch, pictureOpenedFrame } = useRollMatching({
+    tabsRef, workerClientRef, profilesById, fallbackProfile, updateTabById, getRollById, updateRoll, pictureFrame, invalidatePreview,
+  });
+
   const {
     importFile,
     handleSettingsChange,
@@ -2047,7 +2053,8 @@ export default function App() {
     getErrorCode,
     resolveRollId,
     getRollById,
-    pictureFrame,
+    pictureFrame: pictureOpenedFrame,
+    onFramesOpened: matchOpenedFrames,
   });
 
   const sessionRecovery = useSessionRecovery({ tabs, activeTabId, setActiveTabId, importFile, formatError: formatFullError });
@@ -2083,11 +2090,13 @@ export default function App() {
 
         setIsDragActive(false);
         void (async () => {
+          const openedIds: string[] = [];
           for (const [index, path] of payload.paths.entries()) {
             try {
               const result = await openImageFileByPath(path);
               if (result) {
-                await importFile(result.file, result.path, result.size, payload.paths.length > 1 ? { index, total: payload.paths.length } : undefined);
+                const id = await importFile(result.file, result.path, result.size, payload.paths.length > 1 ? { index, total: payload.paths.length } : undefined);
+                if (id) openedIds.push(id);
               }
             } catch (dropError) {
               const message = formatError(dropError, { preservePrefix: true });
@@ -2100,6 +2109,7 @@ export default function App() {
               setError(`Could not import dropped file. ${message}`);
             }
           }
+          if (payload.paths.length > 1) await matchOpenedFrames(openedIds);
         })();
       }))
       .then((stopListening) => {
@@ -2121,7 +2131,7 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [importFile, usesNativeFileDialogs]);
+  }, [importFile, usesNativeFileDialogs, matchOpenedFrames]);
 
   useEffect(() => {
     convertToBlackAndWhiteActionRef.current = (documentId: string) => {
@@ -2437,6 +2447,7 @@ export default function App() {
           ...previous,
           estimatedFilmBaseSample: applied.estimatedFilmBaseSample,
           estimatedFilmBase: applied.estimatedFilmBase,
+          rollMatch: null,
           estimatedDensityBalance: applied.estimatedDensityBalance,
         }
         : previous);
@@ -3000,6 +3011,15 @@ export default function App() {
     showTransientNotice(`Applied ${roll.name} film base to the full roll.`, 'success');
   }, [applyFilmBaseToRoll, getRollById, showTransientNotice, tabsRef]);
 
+  const handleMatchRoll = useCallback(async (rollId: string, matching = matchRoll(rollId)) => {
+    if (!(await matching)) {
+      showTransientNotice('Matching needs at least three open frames of the same film with clear film in view.');
+    }
+  }, [matchRoll, showTransientNotice]);
+  const handleSetRollReference = useCallback((rollId: string, tabId: string | null) => (
+    handleMatchRoll(rollId, setRollReference(rollId, tabId))
+  ), [handleMatchRoll, setRollReference]);
+
   const handleRemoveFromRoll = useCallback((tabId: string) => {
     assignToRoll([tabId], null);
     showTransientNotice('Removed frame from its roll.', 'success');
@@ -3180,11 +3200,13 @@ export default function App() {
   }, [flushSession, restartForUpdate, showTransientNotice, tabsRef]);
 
   const handleOpenFilesByPath = useCallback(async (paths: string[]) => {
+    const openedIds: string[] = [];
     for (const [index, path] of paths.entries()) {
       try {
         const result = await openImageFileByPath(path);
         if (result) {
-          await importFile(result.file, result.path, result.size, paths.length > 1 ? { index, total: paths.length } : undefined);
+          const id = await importFile(result.file, result.path, result.size, paths.length > 1 ? { index, total: paths.length } : undefined);
+          if (id) openedIds.push(id);
         }
       } catch (openError) {
         const message = formatError(openError);
@@ -3197,7 +3219,8 @@ export default function App() {
         setError(`Could not open file. ${message}`);
       }
     }
-  }, [importFile]);
+    if (paths.length > 1) await matchOpenedFrames(openedIds);
+  }, [importFile, matchOpenedFrames]);
 
   useAppShortcuts({
     tabs,
@@ -3327,7 +3350,7 @@ export default function App() {
       updateLastCheckedAt={updateState.lastCheckedAt}
       isCheckingForUpdates={updateState.phase === 'checking'}
       activeRoll={activeRoll}
-      getRollById={getRollById}
+      getRollById={getShownRoll}
       profilesById={profilesById}
       lightSourceProfilesById={lightSourceProfilesById}
       zoom={zoom}
@@ -3377,6 +3400,9 @@ export default function App() {
       onReorderTabs={handleReorderTabs}
       onSyncRollSettings={handleSyncRollSettings}
       onApplyRollFilmBase={handleApplyRollFilmBase}
+      onMatchRoll={handleMatchRoll}
+      onSetRollReference={handleSetRollReference}
+      onUndoRollMatch={undoRollMatch}
       onRemoveFromRoll={handleRemoveFromRoll}
       onOpenRollInfo={handleOpenRollInfo}
       onSettingsChange={handleSettingsChange}

@@ -22,7 +22,7 @@ Edits are non-destructive, and image processing stays on your machine. **No subs
 - **Color and tonal controls** — exposure in real stops, contrast, black and white points, highlight protection, saturation, temperature, and tint. Auto white balance offers a quick starting point.
 - **Precise curves** — shape individual channels or the overall tone with draggable points, fine adjustments, and exact input/output values.
 - **Black & white conversion** — use dedicated film profiles or per-channel luminance mixing to control tonal separation.
-- **Scanning corrections** — film-base compensation, light-source settings, and lab styles help tailor the conversion to your scan.
+- **Scanning corrections** — film-base compensation, light-source settings for slides, and lab styles help tailor the conversion to your scan.
 - **Reusable looks** — save custom presets, organize them in folders, and share them as `.darkslide` files. Import `.cube` LUTs for conversion or export a preset as a LUT for other editing tools.
 
 ### Frame, inspect, and repair
@@ -36,6 +36,7 @@ Edits are non-destructive, and image processing stays on your machine. **No subs
 ### Work through a roll and export
 
 - **Filmstrip workflow** — import several files or a folder, browse numbered frame thumbnails, and select multiple frames. Folder groups keep related scans together.
+- **Colors matched across the roll** — frames opened from one folder share what they reveal about the film, so frames that are hard to measure alone come out right too. Choose a reference frame, or undo it in one click.
 - **Sync selected frames** — share a look or film base across a roll while preserving each frame's crop and repairs. Add film stock metadata from Roll Info.
 - **Flexible exports** — export the current frame, a selection, or all open frames with their individual edits. Save JPEG, WebP, PNG, or TIFF, including 16-bit PNG and TIFF output.
 - **Batch conversion** — apply one shared recipe to files you haven't opened using **File → Convert Files**. If some files fail, the rest still finish and you can retry only those.

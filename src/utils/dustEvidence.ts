@@ -7,7 +7,8 @@ import { detectDustMarks } from './dustDetection';
 // answer does not move with the look, the film base or the exposure. Each
 // proposal is then measured on the full-size scan. Dust lies on top of the
 // film: it blocks every colour alike, it is sharper than the lens-softened
-// picture, and nothing around it looks the same. A small spot that passes all
+// picture, and nothing around it looks the same. Dust that is out of focus is
+// looked for separately, on even ground only (`findSoftSpots`). A small spot that passes all
 // three is repaired, and so is a hair on an even background. Anything plausible
 // but less certain is only suggested (`review`). Marks without evidence are
 // dropped.
@@ -355,12 +356,165 @@ export function proposeDust(source: DustSource, table: Float32Array, options: Du
   });
 }
 
+// Dust away from the plane of focus, often on the sensor or the light, is larger
+// and soft. Its edge says nothing then, so it counts only as a lone, neutral
+// spot on even ground such as a sky, where nothing else looks like it. Sizes
+// are in blocks of about 1/1500 of the scan, which average the grain away.
+const SOFT_GRID = 1500;
+const SOFT_MAX_DIAMETER = 8;
+const SOFT_MIN_SIGNAL = 0.035;
+// Denser than this it would be a light, the moon or a detail of the picture.
+const SOFT_MAX_SIGNAL = 0.2;
+// Times the spread of the averaged grain.
+const SOFT_MIN_CONTRAST = 5;
+const SOFT_MAX_GRAIN = 0.013;
+// Density from the middle to the rim. A sky changes slowly; more is an edge.
+const SOFT_MAX_SLOPE = 0.03;
+const SOFT_REACH = 25;
+const SOFT_CLEARANCE = 9;
+// Lamps shine in dark places, which are nearly clear on a negative.
+const SOFT_MIN_GROUND = 0.15;
+
+export function findSoftSpots(source: DustSource, table: Float32Array, options: DustScanOptions): SpotDustMark[] {
+  const { data, channels } = source;
+  const bounds = options.bounds ?? { x: 0, y: 0, width: source.width, height: source.height };
+  const sourceMax = Math.max(source.width, source.height);
+  const block = Math.max(1, Math.round(sourceMax / SOFT_GRID));
+  const width = Math.floor(bounds.width / block);
+  const height = Math.floor(bounds.height / block);
+  if (width <= SOFT_REACH * 2 || height <= SOFT_REACH * 2) return [];
+  const base = middle(baseDensity(source, table, options.filmBase));
+
+  const layers = [0, 1, 2].map(() => new Float32Array(width * height));
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const sum = [0, 0, 0];
+      for (let row = 0; row < block; row += 1) {
+        let offset = ((bounds.y + y * block + row) * source.width + bounds.x + x * block) * channels;
+        for (let column = 0; column < block; column += 1, offset += channels) {
+          for (let channel = 0; channel < 3; channel += 1) sum[channel] += table[data[offset + channel]];
+        }
+      }
+      for (let channel = 0; channel < 3; channel += 1) layers[channel][y * width + x] = sum[channel] / block ** 2;
+    }
+  }
+  const smooth = (x: number, y: number, channel: number) => {
+    let sum = 0;
+    for (let row = -1; row <= 1; row += 1) {
+      for (let column = -1; column <= 1; column += 1) sum += layers[channel][(y + row) * width + x + column];
+    }
+    return sum / 9;
+  };
+  const grey = new Float32Array(width * height);
+  for (let y = 1; y < height - 1; y += 1) {
+    for (let x = 1; x < width - 1; x += 1) grey[y * width + x] = (smooth(x, y, 0) + smooth(x, y, 1) + smooth(x, y, 2)) / 3;
+  }
+
+  const found: SpotDustMark[] = [];
+  const maxDiameter = Math.min(SOFT_MAX_DIAMETER, (2 * options.maxRadius * sourceMax) / Math.min(RADIUS_REFERENCE_DIMENSION, sourceMax) / block);
+  const edge = SOFT_REACH + 1;
+  for (let y = edge; y < height - edge; y += 1) {
+    for (let x = edge; x < width - edge; x += 1) {
+      const top = grey[y * width + x];
+      const least = top - SOFT_MIN_SIGNAL * 0.6;
+      // Cheap first look: lighter on all four sides, and the densest nearby.
+      if (grey[y * width + x - 12] > least || grey[y * width + x + 12] > least
+        || grey[(y - 12) * width + x] > least || grey[(y + 12) * width + x] > least) continue;
+      let isTop = true;
+      for (let row = -4; row <= 4 && isTop; row += 1) {
+        for (let column = -4; column <= 4 && isTop; column += 1) isTop = grey[(y + row) * width + x + column] <= top;
+      }
+      if (!isTop) continue;
+
+      // A sky gets lighter towards the horizon. Take that slope out first, or
+      // it passes for uneven ground.
+      let slopeX = 0;
+      let slopeY = 0;
+      let weight = 0;
+      const around: Array<[row: number, column: number, value: number]> = [];
+      for (let row = -SOFT_REACH; row <= SOFT_REACH; row += 1) {
+        for (let column = -SOFT_REACH; column <= SOFT_REACH; column += 1) {
+          const distance = Math.hypot(row, column);
+          if (distance > SOFT_REACH) continue;
+          const value = grey[(y + row) * width + x + column];
+          around.push([row, column, value]);
+          if (distance <= SOFT_CLEARANCE) continue;
+          slopeX += value * column;
+          slopeY += value * row;
+          weight += column * column;
+        }
+      }
+      if ((Math.hypot(slopeX, slopeY) / weight) * SOFT_REACH > SOFT_MAX_SLOPE) continue;
+      const ground: number[] = [];
+      let lightest = Infinity;
+      for (const [row, column, value] of around) {
+        const flat = value - (slopeX * column + slopeY * row) / weight;
+        if (Math.hypot(row, column) > SOFT_CLEARANCE) ground.push(flat);
+        else lightest = Math.min(lightest, flat);
+      }
+      const level = quantile(ground, 0.5);
+      const signal = top - level;
+      if (signal < SOFT_MIN_SIGNAL || signal > SOFT_MAX_SIGNAL) continue;
+      if (!options.isSlide && level - base < SOFT_MIN_GROUND) continue;
+      const grain = (quantile(ground, 0.84) - quantile(ground, 0.16)) / 2;
+      // Even ground is grain and nothing else: little of it, and no more
+      // outliers than chance gives. A few blocks may be other dust.
+      if (grain > SOFT_MAX_GRAIN || signal < grain * SOFT_MIN_CONTRAST
+        || quantile(ground, 0.98) - level > grain * 2.9 || level - quantile(ground, 0.01) > grain * 2.8
+        || level - quantile(ground, 0.003) > grain * 3.5) continue;
+
+      // Dust only adds density. Something lighter right beside it is a crack or
+      // an edge in the picture.
+      if (level - lightest > grain * 3.8) continue;
+
+      // The spot itself: everything joined to its centre above a height.
+      const shapeAbove = (limit: number) => {
+        const joined = new Set([y * width + x]);
+        let farthest = 0;
+        for (const cell of joined) {
+          const cellX = cell % width;
+          const cellY = (cell - cellX) / width;
+          farthest = Math.max(farthest, Math.hypot(cellX - x, cellY - y));
+          if (farthest > SOFT_CLEARANCE) break;
+          for (const next of [cell - 1, cell + 1, cell - width, cell + width]) if (grey[next] - level > limit) joined.add(next);
+        }
+        return { diameter: 2 * Math.sqrt(joined.size / Math.PI), farthest };
+      };
+      const { diameter, farthest } = shapeAbove(signal / 2);
+      // Long shapes are hairs or details, which `measureLine` looks at. A hair
+      // can be brighter in one place, so its fainter rest counts too.
+      const whole = shapeAbove(Math.max(signal * 0.3, grain * 2.5));
+      if (diameter > maxDiameter || farthest > diameter * 0.85 || whole.farthest > whole.diameter * 0.95) continue;
+
+      const added = [0, 1, 2].map((channel) => {
+        const around = Array.from({ length: 16 }, (_, index) => {
+          const angle = (index * Math.PI) / 8;
+          return smooth(Math.round(x + Math.cos(angle) * SOFT_CLEARANCE), Math.round(y + Math.sin(angle) * SOFT_CLEARANCE), channel);
+        });
+        return smooth(x, y, channel) - quantile(around, 0.5);
+      }) as Triple;
+      if (Math.max(...added) - Math.min(...added) > middle(added) * 0.5 + grain * 2) continue;
+
+      found.push({
+        id: `dust-auto-${crypto.randomUUID()}`,
+        kind: 'spot',
+        source: 'auto',
+        cx: (bounds.x + (x + 0.5) * block) / source.width,
+        cy: (bounds.y + (y + 0.5) * block) / source.height,
+        // Out to where the soft edge has faded into the grain.
+        radius: ((Math.max(farthest, diameter / 2) * 1.6 + 1) * block) / Math.hypot(source.width, source.height),
+      });
+    }
+  }
+  return found;
+}
+
 export function findDust(source: DustSource, options: DustScanOptions, onChecked?: (done: number, total: number) => void): DustMark[] {
   const table = densityTable(source.data);
   const level = getDustLevel(options.sensitivity);
   const proposed = proposeDust(source, table, options);
   const step = Math.max(1, Math.ceil(proposed.length / 20));
-  return proposed.flatMap((mark, index) => {
+  const marks = proposed.flatMap((mark, index): DustMark[] => {
     if (index % step === 0) onChecked?.(index, proposed.length);
     const verdict = mark.kind === 'path'
       ? judgeLine(measureLine(source, table, mark), level)
@@ -368,6 +522,18 @@ export function findDust(source: DustSource, options: DustScanOptions, onChecked
     if (verdict === 'drop') return [];
     return [verdict === 'review' ? { ...mark, review: true as const } : mark];
   });
+  if (level === 'low' || options.mode === 'scratches') return marks;
+  const soft = findSoftSpots(source, table, options);
+  // A crisp mark in the same place already covers it, unless it was a doubt.
+  const isAt = (spot: SpotDustMark, mark: DustMark) => {
+    const points = mark.kind === 'spot' ? [{ x: mark.cx, y: mark.cy }] : mark.points;
+    const reach = (spot.radius + mark.radius) * Math.hypot(source.width, source.height);
+    return points.some((point) => Math.hypot((point.x - spot.cx) * source.width, (point.y - spot.cy) * source.height) < reach);
+  };
+  return [
+    ...marks.filter((mark) => mark.kind === 'path' || !soft.some((spot) => isAt(spot, mark))),
+    ...soft.filter((spot) => !marks.some((mark) => mark.kind === 'path' && isAt(spot, mark))),
+  ];
 }
 
 export const dustDensityTable = densityTable;

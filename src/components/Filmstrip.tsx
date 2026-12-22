@@ -1,8 +1,8 @@
 import React, { memo, useMemo, useState } from 'react';
-import { ChevronDown, ChevronUp, Crop, Download, Info, Pipette, Plus, RefreshCw, ScanLine, Unlink2, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Crop, Download, Info, Pipette, Plus, RefreshCw, ScanLine, Unlink2, X, Blend, Star, Undo2 } from 'lucide-react';
 import { DocumentTab, Roll } from '../types';
 import { FilmstripThumbnail, getThumbnailKey } from '../utils/filmstripThumbnails';
-import { getRollAccent } from '../utils/rolls';
+import { getFrameKey, getRollAccent } from '../utils/rolls';
 
 interface FilmstripProps {
   tabs: DocumentTab[];
@@ -21,6 +21,9 @@ interface FilmstripProps {
   onClearSelection: () => void;
   onSyncRollSettings: (tabId: string, rollId: string) => void;
   onApplyRollFilmBase: (rollId: string) => void;
+  onMatchRoll: (rollId: string) => void;
+  onSetRollReference: (rollId: string, tabId: string | null) => void;
+  onUndoRollMatch: (rollId: string) => void;
   onRemoveFromRoll: (tabId: string) => void;
   onOpenRollInfo: (rollId: string) => void;
   /** Hides the thumbnails and keeps the header row, to give the image more height. */
@@ -75,6 +78,9 @@ export const Filmstrip = memo(function Filmstrip({
   onClearSelection,
   onSyncRollSettings,
   onApplyRollFilmBase,
+  onMatchRoll,
+  onSetRollReference,
+  onUndoRollMatch,
   onRemoveFromRoll,
   onOpenRollInfo,
   collapsed = false,
@@ -87,6 +93,8 @@ export const Filmstrip = memo(function Filmstrip({
   const multiSelect = selectedIds.length > 1;
   const activeTab = activeTabId ? tabsById.get(activeTabId) ?? null : null;
   const activeRoll = getRollById(activeTab?.rollId ?? null);
+  const isRollReference = (tab: DocumentTab) => getRollById(tab.rollId)?.referenceFrame === getFrameKey(tab.document);
+  const contextTab = contextMenu ? tabsById.get(contextMenu.tabId) : undefined;
   const otherSelectedIds = selectedIds.filter((id) => id !== activeTabId);
 
   return (
@@ -176,6 +184,7 @@ export const Filmstrip = memo(function Filmstrip({
             const thumbnail = thumbnails[tab.id];
             const isStale = Boolean(thumbnail) && thumbnail.key !== getThumbnailKey(tab.document);
             const name = tab.document.source.name;
+            const isReference = isRollReference(tab);
 
             return (
               <li
@@ -237,6 +246,7 @@ export const Filmstrip = memo(function Filmstrip({
                 <div className="mt-1 flex items-center gap-1 font-mono text-[10px] text-zinc-500">
                   <span className={isActive ? 'text-zinc-200' : ''}>{String(index + 1).padStart(2, '0')}</span>
                   <span className="min-w-0 flex-1 truncate" title={name}>{name}</span>
+                  {isReference && <span title="The roll follows the colors of this frame" className="text-accent-400"><Star size={10} fill="currentColor" aria-label="Roll reference" /></span>}
                 </div>
                 <button
                   type="button"
@@ -258,7 +268,7 @@ export const Filmstrip = memo(function Filmstrip({
           <div
             role="menu"
             className="fixed z-50 min-w-[220px] overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl shadow-black/50"
-            style={{ left: contextMenu.x, top: Math.max(8, contextMenu.y - 190) }}
+            style={{ left: contextMenu.x, top: Math.max(8, contextMenu.y - 262) }}
           >
             <div className="border-b border-zinc-800 px-3 py-2">
               <p className="text-xs font-semibold uppercase tracking-[0.18em] text-zinc-500">
@@ -266,6 +276,12 @@ export const Filmstrip = memo(function Filmstrip({
               </p>
             </div>
             {([
+              ...(tabs.some((tab) => tab.rollId === contextMenu.rollId && tab.document.rollMatch)
+                ? [['Undo Color Matching', <Undo2 key="unmatch" size={14} />, () => onUndoRollMatch(contextMenu.rollId)]]
+                : [['Match Colors Across Roll', <Blend key="match" size={14} />, () => onMatchRoll(contextMenu.rollId)]]),
+              contextTab && isRollReference(contextTab)
+                ? ['Stop Using as Color Reference', <Star key="reference" size={14} />, () => onSetRollReference(contextMenu.rollId, null)]
+                : ['Use as Color Reference', <Star key="reference" size={14} />, () => onSetRollReference(contextMenu.rollId, contextMenu.tabId)],
               ['Sync Settings to Roll', <RefreshCw key="sync" size={14} />, () => onSyncRollSettings(contextMenu.tabId, contextMenu.rollId)],
               ['Apply Film Base to Roll', <Pipette key="base" size={14} />, () => onApplyRollFilmBase(contextMenu.rollId)],
               ['Remove From Roll', <Unlink2 key="remove" size={14} />, () => onRemoveFromRoll(contextMenu.tabId)],

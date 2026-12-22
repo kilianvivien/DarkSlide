@@ -59,6 +59,39 @@ describe('findDust', () => {
     }
   });
 
+  describe('dust that is out of focus', () => {
+    // As on a real scan: soft, faint and about 1/290 of the picture wide.
+    const soft = (signal: number, at = { x: 200, y: 150 }) => (x: number, y: number) => signal * disc(x, y, at.x, at.y, 2.6, 0.9);
+    // The sky of these scans is 0.3 denser than this film base.
+    const SKY_BASE = { r: 152, g: 152, b: 152 };
+    const only = (source: DustSource, change = {}) => findDust(source, { ...DEFAULTS, maxRadius: 20, filmBase: SKY_BASE, ...change }).filter((mark) => !mark.review);
+
+    it('repairs a lone soft speck in a sky, all the way out', () => {
+      const spot = soft(0.1);
+      const marks = only(scan((x, y) => grey(spot(x, y) + x * 0.0003), 0.03));
+      expect(marks).toHaveLength(1);
+      const [mark] = marks;
+      if (mark.kind !== 'spot') throw new Error('expected a spot');
+      expect(Math.hypot(mark.cx * SIZE - 200, mark.cy * SIZE - 150)).toBeLessThan(2);
+      expect(mark.radius * SIZE * Math.SQRT2).toBeGreaterThan(4);
+    });
+
+    it('leaves it alone when it is coloured, on rough ground, beside a crack or at the low level', () => {
+      const spot = soft(0.1);
+      const random = noise(5);
+      const patches = Array.from({ length: 60 * 60 }, () => random() * 0.12);
+      const rough = scan((x, y) => grey(spot(x, y) + patches[Math.floor(y / 7) * 60 + Math.floor(x / 7)]), 0.03);
+      const coloured = scan((x, y) => [spot(x, y) * 1.6, spot(x, y), 0], 0.03);
+      const crack = scan((x, y) => grey(spot(x, y) - 0.15 / (1 + Math.exp((Math.abs(y - 157) - 1) / 0.4))), 0.03);
+      for (const source of [rough, coloured, crack]) expect(only(source)).toEqual([]);
+      const plain = scan((x, y) => grey(spot(x, y)), 0.03);
+      expect(only(plain)).toHaveLength(1);
+      expect(only(plain, { sensitivity: 20 })).toEqual([]);
+      // Nearly clear film is a dark place, where it may be a lamp.
+      expect(only(plain, { filmBase: { r: 111, g: 111, b: 111 } })).toEqual([]);
+    });
+  });
+
   const arc = (sign: number) => scan((x, y) => {
     const distance = Math.abs(Math.hypot(x - 200, y - 260) - 90);
     return grey(y < 215 ? (sign * 0.4) / (1 + Math.exp((distance - 1.6) / 0.4)) : 0);

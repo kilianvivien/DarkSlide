@@ -1050,7 +1050,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <div>
                             <p className="text-[13px] font-semibold text-zinc-100">Default Light Source</p>
                             <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">
-                              New imports start with this light source selected. It matters for slides: on color negatives the film base already cancels the color of the light. You can still override it per image in Develop.
+                              Slides start with this light source selected. Negatives do not need one: their film base already cancels the color of the light. You can still override it per slide in Develop.
                             </p>
                           </div>
 

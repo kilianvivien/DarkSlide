@@ -88,7 +88,7 @@ type UseFileImportOptions = {
   resolveRollId?: (nativePath: string | null | undefined, fileName: string) => string | null;
   getRollById?: (rollId: string | null) => Roll | null;
   /** Makes the filmstrip picture of a frame that another one is about to replace on screen. */
-  pictureFrame?: (document: WorkspaceDocument) => Promise<void>;
+  pictureFrame?: (document: WorkspaceDocument, isSavedEdit?: boolean) => Promise<void>;
 };
 
 const RAW_GENERIC_PROFILE_ID = 'generic-color';
@@ -609,11 +609,12 @@ export function useFileImport({
           ? { saved: savedAnalysis, current: currentAnalysis, active: 'saved' }
           : null,
         startupTone: decoded.startupTone ?? null,
+        toneRange: activeSidecar ? null : decoded.toneRange ?? null,
         lightSourceId: resolveLightSourceIdForProfile(
           restoredProfile,
           activeSidecar && activeSidecar.lightSourceProfileId !== undefined
             ? activeSidecar.lightSourceProfileId
-            : restoredProfile.lightSourceId ?? savedLightSourceId,
+            : restoredProfile.lightSourceId ?? (restoredProfile.filmType === 'slide' ? savedLightSourceId : null),
           { blackAndWhiteEnabled: restoredSettings.blackAndWhite.enabled },
         ),
         cropSource: null,
@@ -656,7 +657,7 @@ export function useFileImport({
       }
       const openedDocument = saved ? applySavedEdit(nextDocument, saved.edit) : nextDocument;
       tabsApi.replaceDocument(documentId, openedDocument);
-      if (position) await pictureFrame?.(openedDocument);
+      if (position) await pictureFrame?.(openedDocument, Boolean(saved || activeSidecar));
 
       if (decoded.metadata.unsupportedColorProfileName) {
         setTransientNotice({

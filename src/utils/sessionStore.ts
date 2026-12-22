@@ -5,7 +5,7 @@ import { normalizeExportOptions } from './exportOptions';
 /** Everything the user or the analysis decided for a frame; pixels are read again from the scan. */
 const EDIT_KEYS = [
   'settings', 'colorManagement', 'estimatedFlare', 'estimatedFilmBaseSample', 'estimatedFilmBase',
-  'estimatedDensityBalance', 'startupTone', 'conversionUpdate', 'lightSourceId', 'cropSource',
+  'estimatedDensityBalance', 'startupTone', 'toneRange', 'rollMatch', 'conversionUpdate', 'lightSourceId', 'cropSource',
   'rawImportProfile', 'profileId', 'labStyleId', 'rollId', 'exportOptions', 'dirty',
 ] as const satisfies ReadonlyArray<keyof WorkspaceDocument>;
 

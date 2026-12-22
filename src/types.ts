@@ -341,6 +341,10 @@ export interface Roll {
   notes: string;
   filmBaseSample: FilmBaseSample | null;
   filmBaseSampleProfileId?: ColorProfileId;
+  // The user undid the matching of this roll.
+  keepFramesSeparate?: boolean;
+  // Path (or name) of the frame whose colours the roll follows. Unset: automatic.
+  referenceFrame?: string | null;
   createdAt: number;
   directory: string | null;
 }
@@ -492,6 +496,13 @@ export interface StartupTone {
   saturation?: number;
 }
 
+// Green densities above the film base between which the picture lies. Lets the
+// starting tone be fitted again when a frame gets the film base of its roll.
+export interface ToneRange {
+  low: number;
+  high: number;
+}
+
 export interface DecodedImage {
   metadata: SourceMetadata;
   previewLevels: PreviewLevel[];
@@ -501,6 +512,7 @@ export interface DecodedImage {
   estimatedDensityBalance?: DensityBalance | null;
   // Starting values fitted to this negative, added to the preset's own.
   startupTone?: StartupTone;
+  toneRange?: ToneRange | null;
   rawImport?: {
     flatField: 'off' | 'applied' | 'camera-mismatch';
     filmBase: FilmBaseEstimate | null;
@@ -532,6 +544,11 @@ export interface WorkspaceDocument {
   estimatedFilmBase?: FilmBaseEstimate | null;
   estimatedDensityBalance?: DensityBalance | null;
   startupTone?: StartupTone | null;
+  // Missing on a reopened edit, which roll matching therefore leaves alone.
+  toneRange?: ToneRange | null;
+  // Set while the frame uses what was measured across its roll: its own
+  // measurements, to go back to.
+  rollMatch?: { analysis: ConversionAnalysis; startupTone: StartupTone | null; toneRange: ToneRange | null } | null;
   // Set when a 1.3 edit was reopened: its own analysis and today's, so the
   // user can switch between the two.
   conversionUpdate?: { saved: ConversionAnalysis; current: ConversionAnalysis; active: 'saved' | 'current' } | null;

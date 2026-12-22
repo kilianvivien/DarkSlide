@@ -75,7 +75,7 @@ const HEADER_SIZE = 'inline-flex h-9 min-w-[8.5rem] items-center justify-center 
 
 // Notices about the open frame drop in at the top of the canvas, clear of the
 // floating toolbar, as one compact glass card per notice.
-const NOTICE_CARD = 'pointer-events-auto flex w-full max-w-[32rem] items-center gap-3 rounded-xl border border-zinc-700/60 bg-zinc-900/85 py-2 pl-3.5 pr-2 text-[13px] text-zinc-200 shadow-xl shadow-black/40 backdrop-blur-xl';
+const NOTICE_CARD = 'pointer-events-auto flex w-full items-center gap-3 rounded-xl border border-zinc-700/60 bg-zinc-900/85 py-2 pl-3.5 pr-2 text-[13px] text-zinc-200 shadow-xl shadow-black/40 backdrop-blur-xl';
 const NOTICE_DISMISS = 'grid h-6 w-6 shrink-0 place-items-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-200';
 const NOTICE_MOTION = {
   initial: { opacity: 0, y: -10, scale: 0.98 },
@@ -212,6 +212,9 @@ type AppShellProps = {
   onReorderTabs: (sourceId: string, targetId: string) => void;
   onSyncRollSettings: (tabId: string, rollId: string) => void;
   onApplyRollFilmBase: (rollId: string) => void;
+  onMatchRoll: (rollId: string) => void;
+  onSetRollReference: (rollId: string, tabId: string | null) => void;
+  onUndoRollMatch: (rollId: string) => void;
   onRemoveFromRoll: (tabId: string) => void;
   onOpenRollInfo: (rollId: string) => void;
   defaultExportOptions: WorkspaceDocument['exportOptions'];
@@ -440,6 +443,9 @@ export function AppShell({
   onReorderTabs,
   onSyncRollSettings,
   onApplyRollFilmBase,
+  onMatchRoll,
+  onSetRollReference,
+  onUndoRollMatch,
   onRemoveFromRoll,
   onOpenRollInfo,
   defaultExportOptions,
@@ -692,6 +698,7 @@ export function AppShell({
                     isPickingFilmBase={isPickingFilmBase}
                     isReanalyzingFilmBase={isReanalyzingFilmBase}
                     estimatedFilmBase={documentState?.estimatedFilmBase ?? null}
+                    isRollMatched={Boolean(documentState?.rollMatch)}
                     filmBaseSampleSource={documentState?.settings.filmBaseSampleSource ?? null}
                     onTogglePicker={onToggleFilmBasePicker}
                     onReanalyzeFilmBase={onReanalyzeFilmBase}
@@ -1119,7 +1126,7 @@ export function AppShell({
 
               <div
                 data-testid="notification-stack"
-                className="pointer-events-none absolute inset-x-4 top-4 z-50 flex flex-col items-center gap-2"
+                className="pointer-events-none absolute right-6 top-6 z-[60] flex w-[22rem] max-w-[calc(100%-3rem)] flex-col gap-2"
               >
                 <ActivityCard />
                 <AnimatePresence initial={false}>
@@ -1189,6 +1196,7 @@ export function AppShell({
                     </motion.div>
                   )}
                 </AnimatePresence>
+                <ToastHost />
               </div>
             </div>
           </ErrorBoundary>
@@ -1212,6 +1220,9 @@ export function AppShell({
                 onClearSelection={onClearFilmstripSelection}
                 onSyncRollSettings={onSyncRollSettings}
                 onApplyRollFilmBase={onApplyRollFilmBase}
+                onMatchRoll={onMatchRoll}
+                onSetRollReference={onSetRollReference}
+                onUndoRollMatch={onUndoRollMatch}
                 onRemoveFromRoll={onRemoveFromRoll}
                 onOpenRollInfo={onOpenRollInfo}
                 collapsed={filmstripCollapsed}
@@ -1310,7 +1321,6 @@ export function AppShell({
         />}
         </Suspense>
       </ErrorBoundary>
-      <ToastHost />
     </div>
   );
 }

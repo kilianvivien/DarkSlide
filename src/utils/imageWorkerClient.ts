@@ -1878,7 +1878,19 @@ export class ImageWorkerClient {
     ));
   }
 
-  async applyFilmBaseEstimate(payload: ApplyFilmBaseEstimateRequest) {
+  async applyFilmBaseEstimate(payload: ApplyFilmBaseEstimateRequest): Promise<ReestimateFilmBaseResult> {
+    // A sleeping frame takes the new values when it wakes, so its file need
+    // not be read for this.
+    if (this.isAsleep(payload.documentId) && !this.documentRecovery.has(payload.documentId)) {
+      const calibration = {
+        estimatedFilmBaseSample: payload.estimatedFilmBase.sample,
+        estimatedFilmBase: payload.estimatedFilmBase,
+        estimatedDensityBalance: payload.estimatedDensityBalance,
+      };
+      this.documentCalibration.set(payload.documentId, calibration);
+      this.lastConversionAnalysis.delete(payload.documentId);
+      return { type: 'reestimate-film-base', ...calibration };
+    }
     return this.withDocument(payload.documentId, async () => {
       const result = await this.requestWithDocumentRecovery(
         payload.documentId,

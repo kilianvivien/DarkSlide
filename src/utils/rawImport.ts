@@ -1,5 +1,5 @@
 import { createDefaultSettings, DENSITY_TO_POSITIVE_GAMMA, FILM_BASE_CONFIDENCE, MAX_HIGH_DEPTH_RAW_PIXELS, RAW_EXTENSIONS } from '../constants';
-import { ColorMatrix, ConversionSettings, DecodeRequest, FilmBaseEstimate, FilmBaseSample, FilmProfile, InputProfileSpec, RawDecodeResult, StartupTone } from '../types';
+import { ColorMatrix, ConversionSettings, DecodeRequest, FilmBaseEstimate, FilmBaseSample, FilmProfile, InputProfileSpec, RawDecodeResult, StartupTone, ToneRange } from '../types';
 import { IS_LITTLE_ENDIAN } from './binaryEncoding';
 import { decodeProfileChannel, encodeProfileChannel, getColorProfileIdFromName } from './colorProfiles';
 import { applyFlatField, type FlatFieldProfile } from './flatField';
@@ -403,7 +403,7 @@ const THIN_EXPOSURE = [40, 55] as const;
 // further on the very thinnest film.
 const THIN_EXTRA_EXPOSURE = 12;
 const THIN_EXTRA_EXPOSURE_MAX = 22;
-const THIN_CONTRAST = -24;
+export const THIN_CONTRAST = -24;
 const THIN_SATURATION = -20;
 const CLEAR_FILM_STEP = 0.03;
 
@@ -420,11 +420,26 @@ export function estimateStartupTone(
   estimatedFilmBase: FilmBaseEstimate | null,
   profileId: InputProfileSpec = 'srgb',
 ): StartupTone {
-  if (!estimatedFilmBase || width <= 0 || height <= 0
-    || estimatedFilmBase.source === 'low-confidence' || estimatedFilmBase.confidence < FILM_BASE_CONFIDENCE.reject) {
-    return NEUTRAL_STARTUP_TONE;
-  }
-  const { densities, columns, left, right, top, bottom } = measurePictureArea(pixels, width, height, stride, channelMax, estimatedFilmBase.sample.g, profileId);
+  if (!isTrustedForTone(estimatedFilmBase)) return NEUTRAL_STARTUP_TONE;
+  return fitStartupTone(measureToneRange(pixels, width, height, stride, channelMax, estimatedFilmBase.sample.g, profileId));
+}
+
+function isTrustedForTone(estimate: FilmBaseEstimate | null): estimate is FilmBaseEstimate {
+  return estimate !== null && estimate.source !== 'low-confidence' && estimate.confidence >= FILM_BASE_CONFIDENCE.reject;
+}
+
+/** Green densities above the film base between which the picture lies. */
+export function measureToneRange(
+  pixels: ArrayLike<number>,
+  width: number,
+  height: number,
+  stride: 3 | 4,
+  channelMax: number,
+  filmBaseGreen: number,
+  profileId: InputProfileSpec = 'srgb',
+): ToneRange | null {
+  if (width <= 0 || height <= 0) return null;
+  const { densities, columns, left, right, top, bottom } = measurePictureArea(pixels, width, height, stride, channelMax, filmBaseGreen, profileId);
   const picture: number[] = [];
   for (let row = top; row <= bottom; row += 1) {
     for (let column = left; column <= right; column += 1) {
@@ -432,13 +447,17 @@ export function estimateStartupTone(
       if (density > CLEAR_FILM_STEP && density < HOLDER_STEP) picture.push(density);
     }
   }
-  if (picture.length < 100) return NEUTRAL_STARTUP_TONE;
+  if (picture.length < 100) return null;
   picture.sort((first, second) => first - second);
-  const positiveAt = (share: number) => (
-    1 - 10 ** (-picture[Math.floor((picture.length - 1) * share)] / DENSITY_TO_POSITIVE_GAMMA)
-  );
-  const shadow = decodeProfileChannel('srgb', positiveAt(0.01));
-  const highlight = decodeProfileChannel('srgb', positiveAt(0.99));
+  const at = (share: number) => picture[Math.floor((picture.length - 1) * share)];
+  return { low: at(0.01), high: at(0.99) };
+}
+
+export function fitStartupTone(range: ToneRange | null): StartupTone {
+  if (!range) return NEUTRAL_STARTUP_TONE;
+  const positiveAt = (density: number) => 1 - 10 ** (-density / DENSITY_TO_POSITIVE_GAMMA);
+  const shadow = decodeProfileChannel('srgb', positiveAt(range.low));
+  const highlight = decodeProfileChannel('srgb', positiveAt(range.high));
   if (highlight <= 0) return NEUTRAL_STARTUP_TONE;
 
   const { blackPoint: defaultBlack, whitePoint: defaultWhite } = createDefaultSettings();

@@ -96,7 +96,7 @@ import {
 } from './workerGeometryCache';
 import { sampleCubeLut } from './cubeLut';
 import { clamp } from './math';
-import { applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, estimateStartupTone, computeBrightPercentileSample, estimateFilmBase, mirrorFromExifOrientation } from './rawImport';
+import { applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, estimateStartupTone, measureToneRange, computeBrightPercentileSample, estimateFilmBase, mirrorFromExifOrientation } from './rawImport';
 import { usesColorChannelPipeline } from './pipelineIntent';
 import { encodeExportRaster } from './exportEncoder';
 import {
@@ -1480,6 +1480,9 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
 
     return {
       metadata,
+      toneRange: !estimatedFilmBase ? null : highDepthSource
+        ? measureToneRange(highDepthSource.data, width, height, 3, 65535, estimatedFilmBase.sample.g, sourceProfile)
+        : measureToneRange(imageData.data, width, height, 4, 255, estimatedFilmBase.sample.g, sourceProfile),
       startupTone: highDepthSource
         ? estimateStartupTone(highDepthSource.data, width, height, 3, 65535, estimatedFilmBase, sourceProfile)
         : estimateStartupTone(imageData.data, width, height, 4, 255, estimatedFilmBase, sourceProfile),
@@ -1600,6 +1603,9 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
 
   return {
     metadata,
+    toneRange: estimatedFilmBase
+      ? measureToneRange(tonePreview.data, tonePreview.width, tonePreview.height, 4, 255, estimatedFilmBase.sample.g, sourceProfile)
+      : null,
     startupTone: estimateStartupTone(tonePreview.data, tonePreview.width, tonePreview.height, 4, 255, estimatedFilmBase, sourceProfile),
     previewLevels: previewStore.map((preview) => preview.level),
     estimatedFlare,

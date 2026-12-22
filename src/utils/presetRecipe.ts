@@ -92,13 +92,24 @@ export function buildProfileSettingsForDocument(profile: FilmProfile, document: 
 // Everything applying a profile changes on a document. A profile that names a
 // light source or lab style sets it (null clears it); one that leaves the key
 // out keeps the document's, adapting a CS-Lite light source to the film type.
-export function resolveProfileApplication(profile: FilmProfile, document: WorkspaceDocument | null) {
+// Only slides use the default light source, so `previous` tells when a scan
+// becomes a slide or stops being one.
+export function resolveProfileApplication(
+  profile: FilmProfile,
+  document: WorkspaceDocument | null,
+  previous?: { profile: FilmProfile; defaultLightSourceId: string | null },
+) {
+  const isSlide = profile.filmType === 'slide';
+  let lightSourceId = document?.lightSourceId;
+  if (previous && isSlide !== (previous.profile.filmType === 'slide')) {
+    lightSourceId = isSlide ? lightSourceId ?? previous.defaultLightSourceId : null;
+  }
   const hasOwn = (key: 'lightSourceId' | 'labStyleId') => Object.prototype.hasOwnProperty.call(profile, key);
   return {
     settings: buildProfileSettingsForDocument(profile, document),
     lightSourceId: hasOwn('lightSourceId')
       ? (profile.lightSourceId ?? null)
-      : resolveLightSourceIdForProfile(profile, document?.lightSourceId),
+      : resolveLightSourceIdForProfile(profile, lightSourceId),
     labStyleId: hasOwn('labStyleId')
       ? (profile.labStyleId ?? null)
       : (document?.labStyleId ?? null),
