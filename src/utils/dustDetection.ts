@@ -39,6 +39,8 @@ export interface DustDetectOptions {
   // Polarity of dust specks in the analysed positive: 'bright' for negatives,
   // 'dark' for slides.
   polarity?: DustPolarity;
+  // Leaves the surroundings of a spot to a later check on the full-size scan.
+  generous?: boolean;
 }
 
 type Point = { x: number; y: number };
@@ -686,6 +688,7 @@ type DetectionContext = {
   sensitivity: number;
   canEmitSpots: boolean;
   canEmitPaths: boolean;
+  slack: number;
 };
 
 function classifyComponent(
@@ -743,7 +746,7 @@ function classifyComponent(
     if (snr < minSnr) {
       return null;
     }
-    if (coreCount >= 7 && topCount / coreCount < lerp(0.45, 0.3, sensitivity)) {
+    if (coreCount >= 7 && topCount / coreCount < lerp(0.45, 0.3, sensitivity) / context.slack) {
       return null;
     }
     const defectRadius = Math.max(0.5, Math.sqrt(extentCount / Math.PI), shape.length * 0.375);
@@ -754,10 +757,10 @@ function classifyComponent(
       height,
       ringPoints(cx, cy, [defectRadius + 2, defectRadius + 3.5, defectRadius * 2 + 5]),
     );
-    if (surroundings.busyRatio > lerp(0.12, 0.3, sensitivity)) {
+    if (surroundings.busyRatio > lerp(0.12, 0.3, sensitivity) * context.slack) {
       return null;
     }
-    if (surroundings.spread > peak * lerp(0.3, 0.45, sensitivity)) {
+    if (surroundings.spread > peak * lerp(0.3, 0.45, sensitivity) * context.slack) {
       return null;
     }
     if (addsChroma(core, surroundings.background, lerp(0.05, 0.12, sensitivity))) {
@@ -961,6 +964,7 @@ function detectDustMarksAtScale(
   scale: number,
   mode: DustAutoDetectMode,
   polarity: DustPolarity,
+  generous: boolean,
 ) {
   const { width, height, data } = imageData;
   const context: DetectionContext = {
@@ -972,6 +976,7 @@ function detectDustMarksAtScale(
     sensitivity: clamp(sensitivity, 0, 100) / 100,
     canEmitSpots: mode === 'spots' || mode === 'both',
     canEmitPaths: mode === 'scratches' || mode === 'both',
+    slack: generous ? 2 : 1,
   };
   const luminance = computeLuminance(data, width, height);
   const stages = [
@@ -1014,8 +1019,8 @@ export function detectDustMarks(
   const megapixels = (imageData.width * imageData.height) / 1_000_000;
   if (megapixels > 10 && imageData.width >= 2 && imageData.height >= 2) {
     const downsampled = downsampleImageData(imageData);
-    return detectDustMarksAtScale(downsampled, sensitivity, Math.max(1, maxRadius / 2), 2, mode, polarity);
+    return detectDustMarksAtScale(downsampled, sensitivity, Math.max(1, maxRadius / 2), 2, mode, polarity, options.generous ?? false);
   }
 
-  return detectDustMarksAtScale(imageData, sensitivity, maxRadius, 1, mode, polarity);
+  return detectDustMarksAtScale(imageData, sensitivity, maxRadius, 1, mode, polarity, options.generous ?? false);
 }

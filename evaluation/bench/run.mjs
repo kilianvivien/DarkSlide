@@ -65,7 +65,7 @@ const checkPresets = (key) => ['color', 'bw'].flatMap((film) => {
 });
 const summarise = (set) => {
   const over = (variant, test) => { const all = set.map((r) => r.variants[variant]); return percent(all.filter(test).length, all.length); };
-  const recall = (level, kind) => { const all = set.map((r) => r.dust.recall[level][kind]); return percent(all.reduce((s, v) => s + v[0], 0), all.reduce((s, v) => s + v[1], 0)); };
+  const recall = (level, kind, column = 0) => { const all = set.map((r) => r.dust.recall[level][kind]); return percent(all.reduce((s, v) => s + v[column], 0), all.reduce((s, v) => s + v[column - (column % 3) + 2], 0)); };
   const total = (key) => set.reduce((s, r) => s + r.dust[key], 0);
   return {
     scans: set.length,
@@ -73,10 +73,17 @@ const summarise = (set) => {
     'base within 0.05 D, 3% trimmed': over('trim-3%', (v) => v.worst <= 0.05),
     'confident (>= 0.6) but off by > 0.15 D, as scanned': over('as-is', (v) => v.confidence >= 0.6 && v.worst > 0.15),
     'confident (>= 0.6) but off by > 0.15 D, picture only': over('picture-only', (v) => v.confidence >= 0.6 && v.worst > 0.15),
+    'SMOOTH GROUND at 50, found: specks / hairs / scratches': ['speck', 'hair', 'scratch'].map((kind) => recall(50, kind, 6)).join(' / '),
+    'SMOOTH GROUND at 50, repaired without asking: specks / hairs': ['speck', 'hair'].map((kind) => recall(50, kind, 7)).join(' / '),
+    'NOTICEABLE at 50, found: specks / hairs / scratches': ['speck', 'hair', 'scratch'].map((kind) => recall(50, kind, 3)).join(' / '),
+    'NOTICEABLE specks repaired without asking at 50': recall(50, 'speck', 4),
+    'SMOOTH GROUND specks repaired at low / normal / high': [20, 50, 80].map((level) => recall(level, 'speck', 7)).join(' / '),
+    'repaired + to check on the untouched scans at low / normal / high': [20, 50, 80].map((level) => [0, 1].map((i) => set.reduce((sum, r) => sum + r.dust.levels[level][i], 0)).join(' + ')).join(' / '),
     'speck recall at 50 / 80': `${recall(50, 'speck')} / ${recall(80, 'speck')}`,
+    'specks repaired without asking at 50 / 80': `${recall(50, 'speck', 1)} / ${recall(80, 'speck', 1)}`,
     'hair recall at 50 / 80': `${recall(50, 'hair')} / ${recall(80, 'hair')}`,
     'scratch recall at 50 / 80': `${recall(50, 'scratch')} / ${recall(80, 'scratch')}`,
-    'marks on the untouched scans at 50 / 80': `${total('marksOnScan')} / ${total('marksAt80')}`,
+    'automatic repairs / marks to check on the untouched scans': `${total('repairsOnScan')} / ${total('reviewOnScan')}`,
   };
 };
 const presetProblems = checkPresets('presets');

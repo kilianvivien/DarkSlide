@@ -231,6 +231,7 @@ type AppShellProps = {
   onCropDone: () => void;
   onResetCrop: () => void;
   onDetectDust: () => void;
+  onReviewDust: () => void;
   onDustBrushActiveChange: (active: boolean) => void;
   onSelectedDustMarkIdChange: (markId: string | null) => void;
   onDustBrushInteractionStart: () => void;
@@ -453,6 +454,7 @@ export function AppShell({
   onCropDone,
   onResetCrop,
   onDetectDust,
+  onReviewDust,
   onDustBrushActiveChange,
   onSelectedDustMarkIdChange,
   onDustBrushInteractionStart,
@@ -702,6 +704,7 @@ export function AppShell({
                     onResetCrop={onResetCrop}
                     onDustRemovalChange={onDustRemovalChange}
                     onDetectDust={onDetectDust}
+                    onReviewDust={onReviewDust}
                     isDetectingDust={isDetectingDust}
                     dustBrushActive={dustBrushActive}
                     onDustBrushActiveChange={onDustBrushActiveChange}

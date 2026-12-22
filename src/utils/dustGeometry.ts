@@ -62,6 +62,40 @@ function rotatedPointToSourcePoint(
   };
 }
 
+// The same mark on a square cut out of the image, in pixels at (x, y).
+export function moveMarkToSquare(mark: DustMark, square: { x: number; y: number; size: number }, imageWidth: number, imageHeight: number): DustMark {
+  const point = (from: { x: number; y: number }) => ({
+    x: (from.x * imageWidth - square.x) / square.size,
+    y: (from.y * imageHeight - square.y) / square.size,
+  });
+  const scale = Math.hypot(imageWidth, imageHeight) / Math.hypot(square.size, square.size);
+  if (mark.kind === 'path') {
+    return {
+      ...mark,
+      points: mark.points.map(point),
+      radius: mark.radius * scale,
+      ...(mark.widthAlongPath ? { widthAlongPath: mark.widthAlongPath.map((width) => width * scale) } : {}),
+    };
+  }
+  const centre = point({ x: mark.cx, y: mark.cy });
+  return { ...mark, cx: centre.x, cy: centre.y, radius: mark.radius * scale };
+}
+
+// A square around a mark, kept inside the image.
+export function squareAround(mark: DustMark, context: number, minimum: number, imageWidth: number, imageHeight: number) {
+  const points = mark.kind === 'path' ? mark.points : [{ x: mark.cx, y: mark.cy }];
+  const xs = points.map((point) => point.x * imageWidth);
+  const ys = points.map((point) => point.y * imageHeight);
+  const [left, right, top, bottom] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  const span = Math.max(right - left, bottom - top) + 2 * mark.radius * Math.hypot(imageWidth, imageHeight);
+  const size = Math.round(Math.min(Math.max(minimum, span * context), imageWidth, imageHeight));
+  return {
+    x: Math.round(clamp((left + right) / 2 - size / 2, 0, imageWidth - size)),
+    y: Math.round(clamp((top + bottom) / 2 - size / 2, 0, imageHeight - size)),
+    size,
+  };
+}
+
 export function projectDustMarksToTransformedSpace(
   marks: DustMark[],
   settings: ConversionSettings,
@@ -178,5 +212,29 @@ export function projectDustMarkFromTransformedSpace(
     cx: clamp(sourcePoint.x, 0, 1),
     cy: clamp(sourcePoint.y, 0, 1),
     radius: sourceRadius,
+  };
+}
+
+// The smallest upright box of source pixels that holds the whole crop.
+export function getSourceBounds(settings: ConversionSettings, imageWidth: number, imageHeight: number) {
+  const { cropBounds, rotatedWidth, rotatedHeight, radians } = getDustGeometry(settings, imageWidth, imageHeight);
+  const corners = [0, 1].flatMap((right) => [0, 1].map((bottom) => rotatedPointToSourcePoint(
+    cropBounds.x + right * cropBounds.width,
+    cropBounds.y + bottom * cropBounds.height,
+    imageWidth,
+    imageHeight,
+    rotatedWidth,
+    rotatedHeight,
+    radians,
+  )));
+  const xs = corners.map((corner) => clamp(corner.x * imageWidth, 0, imageWidth));
+  const ys = corners.map((corner) => clamp(corner.y * imageHeight, 0, imageHeight));
+  const x = Math.min(imageWidth - 1, Math.floor(Math.min(...xs) + 1e-6));
+  const y = Math.min(imageHeight - 1, Math.floor(Math.min(...ys) + 1e-6));
+  return {
+    x,
+    y,
+    width: Math.max(1, Math.ceil(Math.max(...xs) - 1e-6) - x),
+    height: Math.max(1, Math.ceil(Math.max(...ys) - 1e-6) - y),
   };
 }

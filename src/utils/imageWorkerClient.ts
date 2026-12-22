@@ -12,17 +12,18 @@ import {
   ConversionAnalysisResult,
   ConversionParametersDebug,
   ConversionSettings,
-  CubeLut,
   DecodeRequest,
   DensityBalance,
   DecodedImage,
   DetectedFrame,
+  DustCropsRequest,
+  DustCropsResult,
+  DustDetectRequest,
   DustMark,
   ExportRequest,
   ExportResult,
   FilmBaseSample,
   FilmBaseEstimate,
-  FilmProfileType,
   HistogramData,
   HistogramMode,
   InputProfileSpec,
@@ -101,6 +102,7 @@ const WORKER_REQUEST_TIMEOUT_MS: Record<WorkerRequest['type'], number> = {
   'compute-flare': 10_000,
   'legacy-analysis': 10_000,
   'dust-detect': 10_000,
+  'dust-crops': 10_000,
   export: 30_000,
   'contact-sheet': 30_000,
   diagnostics: 5_000,
@@ -1785,19 +1787,7 @@ export class ImageWorkerClient {
     );
   }
 
-  async detectDust(payload: {
-    documentId: string;
-    settings: ConversionSettings;
-    isColor: boolean;
-    profileId?: string | null;
-    filmType?: FilmProfileType;
-    cubeLut?: CubeLut | null;
-    flareFloor?: [number, number, number] | null;
-    lightSourceBias?: [number, number, number];
-    sensitivity: number;
-    maxRadius: number;
-    mode: 'spots' | 'scratches' | 'both';
-  }): Promise<DustMark[]> {
+  async detectDust(payload: DustDetectRequest): Promise<DustMark[]> {
     await this.ensureDocumentLoaded(payload.documentId);
     const result = await this.requestWithDocumentRecovery<{ type: 'dust-detect'; detectedMarks: DustMark[] }>(
       payload.documentId,
@@ -1808,6 +1798,15 @@ export class ImageWorkerClient {
       true,
     );
     return result.detectedMarks;
+  }
+
+  async dustCrops(payload: DustCropsRequest): Promise<DustCropsResult> {
+    await this.ensureDocumentLoaded(payload.documentId);
+    return this.requestWithDocumentRecovery<DustCropsResult>(
+      payload.documentId,
+      () => this.request<DustCropsResult>('dust-crops', this.withCameraColorMatrix(payload)),
+      true,
+    );
   }
 
   // Exports own the worker (and the GPU) for as long as they run. The app uses

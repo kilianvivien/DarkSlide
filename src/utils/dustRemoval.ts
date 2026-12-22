@@ -1,5 +1,5 @@
-import { DEFAULT_DUST_REMOVAL, resolveDustRemovalSettings } from '../constants';
 import { DustMark, DustRemovalSettings, PathDustMark, SpotDustMark } from '../types';
+import { getRepairMarks } from './dustReview';
 import { clamp } from './math';
 
 const TAU = Math.PI * 2;
@@ -41,10 +41,6 @@ type MeanColor = {
 type PatchStats = MeanColor & {
   gradient: number;
 };
-
-function getEffectiveDustRemoval(settings?: DustRemovalSettings | null) {
-  return resolveDustRemovalSettings(settings ?? DEFAULT_DUST_REMOVAL);
-}
 
 function getMarkRadius(mark: DustMark) {
   return mark.radius;
@@ -343,6 +339,11 @@ function repairSpotMark(
   const bottom = clamp(Math.ceil(cy + padding), top, Math.max(height - 1, 0));
   const sigma = Math.max(radiusPx * markFeather, 0.5);
   const sigmaSquared = sigma * sigma;
+  // Detected marks are centred and measured, so the whole defect is replaced and
+  // only the rim fades. A plain Gaussian leaves a faint ring of dust.
+  const detected = mark.source === 'auto' || mark.suggested === true;
+  const core = radiusPx * 0.62;
+  const rim = Math.max(radiusPx * 0.22, 0.5);
 
   for (let y = top; y <= bottom; y += 1) {
     for (let x = left; x <= right; x += 1) {
@@ -353,7 +354,9 @@ function repairSpotMark(
         continue;
       }
 
-      const mask = Math.exp(-(distance * distance) / (2 * sigmaSquared));
+      const mask = detected
+        ? Math.exp(-(Math.max(0, distance - core) ** 2) / (2 * rim * rim))
+        : Math.exp(-(distance * distance) / (2 * sigmaSquared));
       const pixelIndex = (y * width + x) * strideOf(data);
       const interpolated = interpolateBoundary(boundarySamples, x, y);
       if (!interpolated) {
@@ -727,26 +730,21 @@ function repairPathMark(
       const leftSamples: MeanColor[] = [];
       const rightSamples: MeanColor[] = [];
 
+      // Several samples along the hair, so that single grains do not turn into
+      // streaks where the sides of a bend converge.
       for (const offset of sideOffsets) {
-        const sampleLeft = sampleColor(
-          originalData,
-          width,
-          height,
-          segment.projX - normalX * offset,
-          segment.projY - normalY * offset,
-        );
-        const sampleRight = sampleColor(
-          originalData,
-          width,
-          height,
-          segment.projX + normalX * offset,
-          segment.projY + normalY * offset,
-        );
-        if (sampleLeft) {
-          leftSamples.push(sampleLeft);
-        }
-        if (sampleRight) {
-          rightSamples.push(sampleRight);
+        for (const shift of [-0.7, 0, 0.7]) {
+          for (const side of [-1, 1]) {
+            const sampleX = segment.projX + normalX * offset * side + segment.tangentX * localHalfWidth * shift;
+            const sampleY = segment.projY + normalY * offset * side + segment.tangentY * localHalfWidth * shift;
+            if ((getNearestSegmentInfo(pixelPath, sampleX, sampleY)?.distance ?? Infinity) < localHalfWidth * 1.2) {
+              continue;
+            }
+            const sample = sampleColor(originalData, width, height, sampleX, sampleY);
+            if (sample) {
+              (side < 0 ? leftSamples : rightSamples).push(sample);
+            }
+          }
         }
       }
 
@@ -770,7 +768,10 @@ function repairPathMark(
       if (donor && donor.found) {
         const srcX = Math.round(x + donor.dx);
         const srcY = Math.round(y + donor.dy);
-        if (srcX >= 0 && srcY >= 0 && srcX < width && srcY < height) {
+        // On a curved hair the donor pixel can fall on the hair itself, which
+        // would paste a faint copy of it beside the repair.
+        const donorDistance = getNearestSegmentInfo(pixelPath, srcX, srcY)?.distance ?? Infinity;
+        if (donorDistance > localHalfWidth * 1.3 && srcX >= 0 && srcY >= 0 && srcX < width && srcY < height) {
           const srcIndex = (srcY * width + srcX) * strideOf(originalData);
           reconstructed = {
             r: smooth.r + (readSample(originalData, srcIndex) - donor.meanR),
@@ -814,7 +815,7 @@ export function applyDustRemoval(
   imageData: ImageData,
   dustRemoval?: DustRemovalSettings | null,
 ) {
-  const { marks } = getEffectiveDustRemoval(dustRemoval);
+  const marks = getRepairMarks(dustRemoval);
   if (marks.length > 0) {
     const { data, width, height } = imageData;
     repairMarks(data, new Uint8ClampedArray(data), width, height, marks);
@@ -830,7 +831,7 @@ export function applyDustRemoval16(
   height: number,
   dustRemoval?: DustRemovalSettings | null,
 ) {
-  const { marks } = getEffectiveDustRemoval(dustRemoval);
+  const marks = getRepairMarks(dustRemoval);
   if (marks.length === 0) {
     return source;
   }

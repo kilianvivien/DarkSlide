@@ -4107,7 +4107,6 @@ describe('App import and preview pipeline', () => {
     expect(workerState.detectDust).toHaveBeenCalledTimes(1);
     expect(workerState.detectDust.mock.calls[0]?.[0]).toMatchObject({
       documentId: expect.any(String),
-      isColor: true,
       mode: 'both',
     });
   });

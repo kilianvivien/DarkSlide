@@ -11,6 +11,8 @@ import type {
   DecodeRequest,
   DecodedImage,
   DetectedFrame,
+  DustCropsRequest,
+  DustCropsResult,
   DustDetectRequest,
   DustDetectResult,
   ExportRequest,
@@ -77,6 +79,7 @@ export type WorkerRequest =
   | { type: 'compute-flare'; payload: ComputeFlarePayload }
   | { type: 'legacy-analysis'; payload: LegacyAnalysisPayload }
   | { type: 'dust-detect'; payload: DustDetectRequest }
+  | { type: 'dust-crops'; payload: DustCropsRequest }
   | { type: 'export'; payload: ExportRequest }
   | { type: 'contact-sheet'; payload: ContactSheetRequest }
   | { type: 'diagnostics'; payload: Record<string, never> }
@@ -89,6 +92,7 @@ export type WorkerSuccessPayload =
   | AutoAnalyzeResult
   | ConversionAnalysisResult
   | DustDetectResult
+  | DustCropsResult
   | PreparedTileJobResult
   | PreparedPreviewBitmapResult
   | ReadTileResult

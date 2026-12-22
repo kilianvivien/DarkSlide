@@ -191,6 +191,7 @@ interface SidebarProps {
   onAutoWhiteBalance?: () => void;
   onDustRemovalChange?: (dustRemoval: ConversionSettings['dustRemoval']) => void;
   onDetectDust?: () => void;
+  onReviewDust?: () => void;
   isDetectingDust?: boolean;
   dustBrushActive?: boolean;
   onDustBrushActiveChange?: (active: boolean) => void;
@@ -247,6 +248,7 @@ export const Sidebar = memo(function Sidebar({
   onAutoWhiteBalance,
   onDustRemovalChange,
   onDetectDust,
+  onReviewDust,
   isDetectingDust = false,
   dustBrushActive = false,
   onDustBrushActiveChange,
@@ -832,6 +834,7 @@ export const Sidebar = memo(function Sidebar({
                   dustRemoval={dustRemoval}
                   onSettingsChange={(nextDustRemoval) => onDustRemovalChange?.(nextDustRemoval)}
                   onDetectNow={() => onDetectDust?.()}
+                  onReview={() => onReviewDust?.()}
                   isDetecting={isDetectingDust}
                   onInteractionStart={onInteractionStart}
                   onInteractionEnd={onInteractionEnd}

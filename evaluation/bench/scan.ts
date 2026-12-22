@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 import { DEFAULT_DUST_REMOVAL, FILM_PROFILES } from '../../src/constants';
 import type { ColorMatrix, DensityBalance, DustMark, FilmBaseEstimate, FilmProfile } from '../../src/types';
-import { detectDustMarks } from '../../src/utils/dustDetection';
+import { findDust } from '../../src/utils/dustEvidence';
 import { estimateFlare } from '../../src/utils/flareEstimation';
 import {
   applyCrushGuard, applyInversionStage, asCameraMeasuredBalance, composeCameraColorMatrix, computeHighlightDensity,
@@ -190,7 +190,7 @@ function reduceFloat(r: Raster, k: number) {
   return { width, height, data };
 }
 
-// Mirrors handleDustDetect: an 8-bit positive at about 3072 px, no camera matrix.
+// The picture the dust sheets are drawn from.
 function dustPositive(r: Raster, scan: Scan, a: Analysis, k: number) {
   const { profile, settings, isColor } = profileFor(scan);
   const residual = computeResidualBaseOffset(a.preview, settings, isColor, 'negative', 'srgb', 'srgb', [1, 1, 1], a.flare, profile.id, a.base, a.balance);
@@ -291,6 +291,34 @@ function visibleDefects(clean: Raster, dirty: Raster, defects: Defect[], base: T
   });
 }
 
+// The stricter test: noticeable with the whole frame about 2000 px wide, at
+// 8% of the tone range and well above the detail around it.
+function noticeableDefects(clean: Raster, dirty: Raster, defects: Defect[], base: Triple) {
+  const box = Math.max(1, Math.round(Math.max(clean.w, clean.h) / 2000));
+  const tone = (r: Raster, cx: number, cy: number) => {
+    let sum = 0;
+    for (let j = 0; j < box; j += 1) for (let i = 0; i < box; i += 1) {
+      const x = Math.max(0, Math.min(r.w - 1, Math.round(cx) + i - (box >> 1)));
+      const y = Math.max(0, Math.min(r.h - 1, Math.round(cy) + j - (box >> 1)));
+      sum += 1 - Math.min(1, decode(r.d[(y * r.w + x) * 3 + 1] / 65535) * 10 ** base[1]) ** (1 / 2.2);
+    }
+    return sum / box ** 2;
+  };
+  return defects.flatMap((defect) => {
+    const step = Math.max(1, Math.floor(defect.points.length / 24));
+    const points = defect.points.filter((_, i) => i % step === 0);
+    const signal = points.reduce((sum, p) => sum + Math.abs(tone(dirty, p.x, p.y) - tone(clean, p.x, p.y)), 0) / points.length;
+    const ring = points.flatMap((p) => Array.from({ length: 16 }, (_, a) => {
+      const reach = defect.radius + (a % 2 ? 4 : 2) * box;
+      return tone(clean, p.x + Math.cos(a * 0.3927) * reach, p.y + Math.sin(a * 0.3927) * reach);
+    }));
+    const mean = ring.reduce((sum, v) => sum + v, 0) / ring.length;
+    const deviation = Math.sqrt(ring.reduce((sum, v) => sum + (v - mean) ** 2, 0) / ring.length);
+    // Smooth ground, such as a sky: where dust is most annoying.
+    return signal > Math.max(0.08, deviation * 3) ? [{ defect, smooth: deviation < 0.015 }] : [];
+  });
+}
+
 function covers(mark: DustMark, x: number, y: number, w: number, h: number, slack: number) {
   const diagonal = Math.hypot(w, h);
   const reach = mark.radius * diagonal + slack;
@@ -383,25 +411,37 @@ const presets = presetLooks(asIs, raw.cameraColorMatrix ?? null, false);
 // balance is not marked as measured by a camera.
 const presetsAsRaster = presetLooks({ ...asIs, balance: asIs.balance && { ...asIs.balance, source: 'auto-histogram' } }, null, true);
 
-const k = 2;
-const maxRadius = DEFAULT_DUST_REMOVAL.autoMaxRadius * (3072 / 2048);
-const positive = dustPositive(picture, scan, asIs, k);
+const detect = (r: Raster, sensitivity: number) => findDust({ data: r.d, width: r.w, height: r.h, channels: 3 },
+  { sensitivity, maxRadius: DEFAULT_DUST_REMOVAL.autoMaxRadius, mode: 'both', filmBase: asIs.base?.sample ?? null });
+const positive = dustPositive(picture, scan, asIs, 2);
 const start = performance.now();
-const real = detectDustMarks(positive, 50, maxRadius, 'both');
+const real = detect(picture, 50);
 const detectMs = Math.round(performance.now() - start);
-markSheet(`${outDir}/${scan.id}-marks.png`, positive, real);
+const repairs = real.filter((mark) => !mark.review);
+const review = real.filter((mark) => mark.review);
+markSheet(`${outDir}/${scan.id}-marks.png`, positive, repairs);
+markSheet(`${outDir}/${scan.id}-review.png`, positive, review);
 const defects = makeDefects(picture, scan.id);
 const dirty = inject(picture, defects);
 const visible = visibleDefects(picture, dirty, defects, reference.density);
-const dirtyPositive = dustPositive(dirty, scan, asIs, k);
+// Per kind: found at all, repaired without asking, number of visible defects;
+// then the same three for the noticeable ones, and for those on smooth ground.
+const noticeable = new Map(noticeableDefects(picture, dirty, visible, reference.density).map((n) => [n.defect, n.smooth]));
 const recall: Record<string, unknown> = {};
-for (const sensitivity of [50, 80]) {
-  const marks = detectDustMarks(dirtyPositive, sensitivity, maxRadius, 'both');
+const levels: Record<string, number[]> = {};
+for (const sensitivity of [20, 50, 80]) {
+  const clean = sensitivity === 50 ? real : detect(picture, sensitivity);
+  levels[sensitivity] = [clean.filter((mark) => !mark.review).length, clean.filter((mark) => mark.review).length];
+  const marks = detect(dirty, sensitivity);
+  const repaired = marks.filter((mark) => !mark.review);
+  const count = (pool: Defect[], list: DustMark[]) => pool.filter((d) => isFound(d, list, picture.w, picture.h)).length;
   recall[sensitivity] = Object.fromEntries((['speck', 'hair', 'scratch'] as const).map((kind) => {
     const pool = visible.filter((d) => d.kind === kind);
-    return [kind, [pool.filter((d) => isFound(d, marks, picture.w, picture.h)).length, pool.length]];
+    const clear = pool.filter((d) => noticeable.has(d));
+    const smooth = clear.filter((d) => noticeable.get(d));
+    return [kind, [count(pool, marks), count(pool, repaired), pool.length, count(clear, marks), count(clear, repaired), clear.length, count(smooth, marks), count(smooth, repaired), smooth.length]];
   }));
 }
 writeFileSync(`${outDir}/${scan.id}.json`, JSON.stringify({ id: scan.id, film: scan.film, format: scan.format, split: scan.split, note: scan.note,
   reference, variants, presets, presetsAsRaster, tone: { auto: auto.tone, reference: picked.tone, cropped: croppedTone },
-  dust: { injected: defects.length, visible: visible.length, recall, marksOnScan: real.length, strokesOnScan: real.filter((m) => m.kind !== 'spot').length, marksAt80: detectDustMarks(positive, 80, maxRadius, 'both').length, detectMs } }, null, 1));
+  dust: { injected: defects.length, visible: visible.length, recall, levels, repairsOnScan: repairs.length, reviewOnScan: review.length, detectMs } }, null, 1));

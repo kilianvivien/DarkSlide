@@ -68,6 +68,10 @@ export interface SpotDustMark {
   cy: number;
   radius: number;
   source: DustMarkSource;
+  // Found but not certain: shown for the user to decide, never repaired.
+  review?: true;
+  // Was a suggestion that the user confirmed.
+  suggested?: true;
 }
 
 export interface PathDustMark {
@@ -76,6 +80,9 @@ export interface PathDustMark {
   points: DustPathPoint[];
   radius: number;
   source: DustMarkSource;
+  review?: true;
+  // Was a suggestion that the user confirmed.
+  suggested?: true;
   // Optional per-point full width of the defect, normalized by the image diagonal
   // (same convention as `radius`). When present, the inpainter uses it to size
   // its coverage at each path point instead of the constant `radius`.
@@ -91,6 +98,8 @@ export interface DustRemovalSettings {
   autoMaxRadius: number;
   manualBrushRadius: number;
   marks: DustMark[];
+  // Where the user removed an automatic mark, so detection leaves it out.
+  dismissed?: DustPathPoint[];
 }
 
 export interface DetectedFrame {
@@ -907,16 +916,30 @@ export interface ConversionAnalysisResult {
 
 export interface DustDetectRequest {
   documentId: string;
+  // Only the framing is used: dust is found on the scan, whatever the look.
   settings: ConversionSettings;
-  isColor: boolean;
-  profileId?: string | null;
   filmType?: FilmProfileType;
-  cubeLut?: CubeLut | null;
-  flareFloor?: [number, number, number] | null;
-  lightSourceBias?: [number, number, number];
   sensitivity: number;
   maxRadius: number;
   mode: DustAutoDetectMode;
+}
+
+export interface DustCropsRequest extends Omit<RenderRequest, 'revision' | 'targetMaxDimension' | 'comparisonMode'> {
+  markId: string;
+}
+
+export interface DustCropView {
+  before: ImageData;
+  after: ImageData;
+  // The mark's centre and reach as a share of the view.
+  mark: { x: number; y: number; radius: number };
+}
+
+// One mark seen from afar and close up, converted, without and with its repair.
+export interface DustCropsResult {
+  type: 'dust-crops';
+  wide: DustCropView;
+  close: DustCropView;
 }
 
 export interface DustDetectResult {

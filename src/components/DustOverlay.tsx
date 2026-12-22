@@ -1,5 +1,6 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ConversionSettings, DustMark, PathDustMark } from '../types';
+import { acceptMark } from '../utils/dustReview';
 import { getDustGeometry, projectDustMarkFromTransformedSpace, projectDustMarksToTransformedSpace } from '../utils/dustGeometry';
 
 interface DustOverlayProps {
@@ -152,7 +153,8 @@ export const DustOverlay = memo(function DustOverlay({
       const distance = mark.kind === 'path'
         ? distancePointToPath(point, mark)
         : Math.hypot(point.x - mark.cx, point.y - mark.cy);
-      const effectiveRadius = mark.radius * (mark.kind === 'path' ? 1.2 : 1);
+      // Suggestions are small and meant to be clicked.
+      const effectiveRadius = Math.max(mark.radius * (mark.kind === 'path' ? 1.2 : 1), mark.review ? 0.006 : 0);
       const score = distance / Math.max(effectiveRadius, 0.001);
       if (score > 1) {
         continue;
@@ -270,6 +272,15 @@ export const DustOverlay = memo(function DustOverlay({
         return;
       }
 
+      if (hitMark.review && event.button === 0) {
+        event.preventDefault();
+        event.stopPropagation();
+        onInteractionStart?.();
+        onChange(getLatestMarks().map((mark) => (mark.id === hitMark.id ? acceptMark(mark) : mark)));
+        onInteractionEnd?.();
+        return;
+      }
+
       if (brushActive && event.button === 0 && hitMark.source === 'manual' && hitMark.kind === 'spot') {
         event.preventDefault();
         event.stopPropagation();
@@ -351,6 +362,30 @@ export const DustOverlay = memo(function DustOverlay({
           </filter>
         </defs>
         {transformedMarks.map((mark) => {
+          if (mark.review) {
+            // Widths are screen pixels here. The halo leaves the mark visible.
+            const halo = {
+              fill: 'none',
+              stroke: mark.id === hoveredMarkId ? 'rgba(251,191,36,1)' : 'rgba(251,191,36,0.8)',
+              vectorEffect: 'non-scaling-stroke' as const,
+              'data-testid': 'dust-review-mark',
+            };
+            if (mark.kind === 'path') {
+              return <polyline key={mark.id} {...halo} points={buildPath(mark)} strokeWidth={10} strokeOpacity={0.45} strokeLinecap="round" strokeLinejoin="round" />;
+            }
+            const radius = Math.max(mark.radius * 1.6, 0.006) * geometry.transformedDiagonal;
+            return (
+              <ellipse
+                key={mark.id}
+                {...halo}
+                cx={mark.cx}
+                cy={mark.cy}
+                rx={radius / geometry.cropBounds.width}
+                ry={radius / geometry.cropBounds.height}
+                strokeWidth={1.5}
+              />
+            );
+          }
           const isAuto = mark.source === 'auto';
           const isSelected = mark.id === selectedMarkId;
           const isHovered = mark.id === hoveredMarkId;

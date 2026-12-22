@@ -28,6 +28,8 @@ export const DEFAULT_DUST_REMOVAL: DustRemovalSettings = {
 function normalizeDustMark(mark: DustMark | (Partial<DustMark> & Record<string, unknown>)): DustMark | null {
   const source = mark.source === 'auto' ? 'auto' : 'manual';
   const kind = mark.kind === 'path' ? 'path' : 'spot';
+  const review = source === 'auto' && mark.review === true ? { review: true as const }
+    : mark.suggested === true ? { suggested: true as const } : {};
 
   if (kind === 'path') {
     const rawPoints = 'points' in mark && Array.isArray(mark.points) ? mark.points : [];
@@ -62,6 +64,7 @@ function normalizeDustMark(mark: DustMark | (Partial<DustMark> & Record<string, 
       points,
       radius: clamp(Number(mark.radius ?? 0), 0, 1),
       source,
+      ...review,
       ...(widthAlongPath ? { widthAlongPath } : {}),
     };
   }
@@ -73,6 +76,7 @@ function normalizeDustMark(mark: DustMark | (Partial<DustMark> & Record<string, 
     cy: clamp(Number(('cy' in mark ? mark.cy : 0) ?? 0), 0, 1),
     radius: clamp(Number(mark.radius ?? 0), 0, 1),
     source,
+    ...review,
   };
 }
 
@@ -86,6 +90,9 @@ export function resolveDustRemovalSettings(dustRemoval?: Partial<DustRemovalSett
     marks: (dustRemoval?.marks ?? DEFAULT_DUST_REMOVAL.marks)
       .map((mark) => normalizeDustMark(mark))
       .filter((mark): mark is DustMark => mark !== null),
+    ...(dustRemoval?.dismissed?.length ? {
+      dismissed: dustRemoval.dismissed.map((point) => ({ x: clamp(Number(point?.x ?? 0), 0, 1), y: clamp(Number(point?.y ?? 0), 0, 1) })),
+    } : {}),
   };
 }
 

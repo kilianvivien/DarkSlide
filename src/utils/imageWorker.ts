@@ -22,7 +22,11 @@ import {
   DecodeRequest,
   DensityBalance,
   DecodedImage,
+  DustCropsRequest,
+  DustCropsResult,
+  DustCropView,
   DustDetectRequest,
+  DustMark,
   ExportRequest,
   ExportResult,
   FilmBaseSample,
@@ -79,13 +83,14 @@ import { MAX_FILE_SIZE_BYTES, PREVIEW_LEVELS, RAW_EXTENSIONS, resolveDustRemoval
 import { decodeTiffRaster, TiffDecodeError } from './tiff';
 import { convertImageDataColorProfile, convertRgbBetweenProfiles, getColorProfileIdFromName, parseInputIccProfile } from './colorProfiles';
 import { extractExifMetadata, extractRasterColorProfile } from './imageMetadata';
-import { detectDustMarks } from './dustDetection';
+import { DustSource, findDust } from './dustEvidence';
 import { detectFrame } from './frameDetection';
 import { estimateFlare } from './flareEstimation';
 import { estimateLegacyFilmBase, estimateLegacyFlare } from './legacyAnalysis';
 import { applyDustRemoval, applyDustRemoval16 } from './dustRemoval';
 import { copyQuarterTurn } from './highDepthGeometry';
-import { projectDustMarkFromTransformedSpace } from './dustGeometry';
+import { getSourceBounds, moveMarkToSquare, projectDustMarksToTransformedSpace, squareAround } from './dustGeometry';
+import { getRepairMarks } from './dustReview';
 import {
   prepareGeometryCacheEntry,
 } from './workerGeometryCache';
@@ -1137,11 +1142,10 @@ function applyDustRemovalIfNeeded(
   imageData: ImageData,
   settings: ConversionSettings,
 ) {
-  const dustRemoval = resolveDustRemovalSettings(settings.dustRemoval);
-  if (dustRemoval.marks.length === 0) {
+  if (getRepairMarks(settings.dustRemoval).length === 0) {
     return;
   }
-  applyDustRemoval(imageData, dustRemoval);
+  applyDustRemoval(imageData, resolveDustRemovalSettings(settings.dustRemoval));
 }
 
 function cloneCanvas(sourceCanvas: OffscreenCanvas) {
@@ -1155,8 +1159,7 @@ function cloneCanvas(sourceCanvas: OffscreenCanvas) {
 }
 
 function createDustRemovedCanvas(sourceCanvas: OffscreenCanvas, settings: ConversionSettings) {
-  const dustRemoval = resolveDustRemovalSettings(settings.dustRemoval);
-  if (dustRemoval.marks.length === 0) {
+  if (getRepairMarks(settings.dustRemoval).length === 0) {
     return sourceCanvas;
   }
 
@@ -1264,72 +1267,133 @@ function applyAnalysisInversionStage(
   return output;
 }
 
-// Dust is found on a 3072 px rendering: fine enough to resolve specks a few
-// source pixels wide on a 24 MP camera scan, small enough to stay quick.
-const DUST_DETECTION_MAX_DIMENSION = 3072;
-// The "Maximum Defect Width" slider is in pixels of the 2048 px preview that
-// detection used to run on; it is rescaled so it keeps covering the same area.
-const DUST_RADIUS_REFERENCE_DIMENSION = 2048;
-
+// Dust is looked for on the scan itself, at full depth where there is one, so
+// the answer does not depend on the conversion.
 function handleDustDetect(payload: DustDetectRequest) {
   const document = getStoredDocument(payload.documentId);
-  const sourceMax = Math.max(document.sourceCanvas.width, document.sourceCanvas.height);
-  const level = selectPreviewLevel(document.previews.map((preview) => preview.level), DUST_DETECTION_MAX_DIMENSION);
-  const preview = document.previews.find((candidate) => candidate.level.id === level.id) ?? document.previews[document.previews.length - 1];
-  const needsResize = preview.level.maxDimension > DUST_DETECTION_MAX_DIMENSION;
-  const detectionCanvas = needsResize
-    ? buildPreviewCanvas(preview.canvas, DUST_DETECTION_MAX_DIMENSION)
-    : preview.canvas;
-  const detectionMax = Math.max(detectionCanvas.width, detectionCanvas.height);
-  const transformed = renderTransformedCanvas(detectionCanvas, payload.settings);
-  const context = transformed.canvas.getContext('2d', { willReadFrequently: true });
-  if (!context) {
-    throw new Error('Could not read transformed image for dust detection.');
+  const { width, height } = document.sourceCanvas;
+  let source: DustSource;
+  if (document.highDepthSource) {
+    source = { ...document.highDepthSource, channels: 3 };
+  } else {
+    const context = document.sourceCanvas.getContext('2d', { willReadFrequently: true });
+    if (!context) {
+      throw new Error('Could not read the image for dust detection.');
+    }
+    source = { data: context.getImageData(0, 0, width, height).data, width, height, channels: 4 };
   }
+  const found = findDust(source, {
+    sensitivity: payload.sensitivity,
+    maxRadius: payload.maxRadius,
+    mode: payload.mode,
+    filmBase: document.estimatedFilmBaseSample ?? null,
+    isSlide: payload.filmType === 'slide',
+    bounds: getSourceBounds(payload.settings, width, height),
+  });
+  // The bounds of a rotated crop reach past its corners.
+  const visible = new Set(projectDustMarksToTransformedSpace(found, payload.settings, width, height).map((mark) => mark.id));
 
-  const imageData = context.getImageData(0, 0, transformed.width, transformed.height);
-  if (needsResize) {
-    releaseCanvas(detectionCanvas);
+  return {
+    type: 'dust-detect',
+    detectedMarks: found.filter((mark) => visible.has(mark.id)),
+  } as const;
+}
+
+const DUST_CROP_SIZE = 560;
+
+function handleDustCrops(payload: DustCropsRequest): DustCropsResult {
+  const document = getStoredDocument(payload.documentId);
+  const source = document.sourceCanvas;
+  const mark = payload.settings.dustRemoval?.marks.find((candidate) => candidate.id === payload.markId);
+  if (!mark) {
+    throw new Error('This mark is no longer there.');
   }
+  const { review: _review, ...chosen } = { ...mark, source: 'auto' as const };
+  const others = getRepairMarks(payload.settings.dustRemoval).filter((candidate) => candidate.id !== mark.id);
   const residualBaseOffset = getPinnedResidualBaseOffset(
     document,
     payload.settings,
     payload.isColor,
     payload.filmType ?? 'negative',
-    'srgb',
-    'srgb',
+    payload.inputProfileId ?? 'srgb',
+    payload.outputProfileId ?? 'srgb',
     payload.lightSourceBias ?? [1, 1, 1],
     payload.flareFloor ?? null,
     payload.profileId ?? null,
   );
-  applyAnalysisInversionStage(
-    imageData,
-    payload,
-    'srgb',
-    'srgb',
-    document,
-    residualBaseOffset,
-  );
-  const radiusScale = detectionMax / Math.min(DUST_RADIUS_REFERENCE_DIMENSION, sourceMax);
-  const detectedMarks = detectDustMarks(
-    imageData,
-    payload.sensitivity,
-    payload.maxRadius * radiusScale,
-    payload.mode,
-    // Dust blocks light: bright in a converted negative, dark on a slide.
-    { polarity: payload.filmType === 'slide' ? 'dark' : 'bright' },
-  )
-    .map((mark) => projectDustMarkFromTransformedSpace(
-      mark,
-      payload.settings,
-      document.sourceCanvas.width,
-      document.sourceCanvas.height,
-    ));
+  const highlightDensity = getPinnedHighlightDensity(document, payload, residualBaseOffset);
+  // Upright like the picture, but without the small levelling angle, which
+  // would leave empty corners.
+  const settings: ConversionSettings = { ...payload.settings, levelAngle: 0, crop: { ...payload.settings.crop, x: 0, y: 0, width: 1, height: 1 } };
 
-  return {
-    type: 'dust-detect',
-    detectedMarks,
-  } as const;
+  const view = (context: number, minimum: number): DustCropView => {
+    const square = squareAround(mark, context, minimum, source.width, source.height);
+    const canvas = new OffscreenCanvas(square.size, square.size);
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Could not read the image around a mark.');
+    ctx.drawImage(source, square.x, square.y, square.size, square.size, 0, 0, square.size, square.size);
+    const scan = ctx.getImageData(0, 0, square.size, square.size);
+
+    const convert = (marks: DustMark[]) => {
+      const repaired = new ImageData(new Uint8ClampedArray(scan.data), scan.width, scan.height);
+      applyDustRemoval(repaired, resolveDustRemovalSettings({ marks: marks.map((item) => moveMarkToSquare(item, square, source.width, source.height)) }));
+      ctx.putImageData(repaired, 0, 0);
+      const upright = renderTransformedCanvas(canvas, settings).canvas;
+      const size = Math.min(DUST_CROP_SIZE, upright.width);
+      const small = new OffscreenCanvas(size, size);
+      const smallCtx = small.getContext('2d', { willReadFrequently: true });
+      if (!smallCtx) throw new Error('Could not draw the image around a mark.');
+      smallCtx.imageSmoothingQuality = 'high';
+      smallCtx.drawImage(upright, 0, 0, size, size);
+      const image = smallCtx.getImageData(0, 0, size, size);
+      releaseCanvas(small);
+      processImageData(
+        image,
+        settings,
+        payload.isColor,
+        'processed',
+        payload.maskTuning,
+        payload.colorMatrix,
+        payload.tonalCharacter,
+        payload.labStyleToneCurve,
+        payload.labStyleChannelCurves,
+        payload.labTonalCharacterOverride,
+        payload.labSaturationBias ?? 0,
+        payload.labTemperatureBias ?? 0,
+        highlightDensity,
+        payload.inputProfileId ?? 'srgb',
+        payload.outputProfileId ?? 'srgb',
+        payload.profileId ?? null,
+        payload.filmType ?? 'negative',
+        residualBaseOffset,
+        payload.flareFloor ?? null,
+        payload.lightSourceBias ?? [1, 1, 1],
+        document.estimatedFilmBase,
+        document.estimatedDensityBalance,
+        payload.cubeLut ?? null,
+      );
+      return image;
+    };
+
+    const nearby = others.filter((item) => {
+      const moved = moveMarkToSquare(item, square, source.width, source.height);
+      const points = moved.kind === 'path' ? moved.points : [{ x: moved.cx, y: moved.cy }];
+      return points.some((point) => point.x > -0.2 && point.x < 1.2 && point.y > -0.2 && point.y < 1.2);
+    });
+    const before = convert(nearby);
+    const after = convert([...nearby, chosen as DustMark]);
+    releaseCanvas(canvas);
+
+    const [placed] = projectDustMarksToTransformedSpace([moveMarkToSquare(mark, square, source.width, source.height)], settings, square.size, square.size);
+    const points = placed.kind === 'path' ? placed.points : [{ x: placed.cx, y: placed.cy }];
+    const x = (Math.min(...points.map((point) => point.x)) + Math.max(...points.map((point) => point.x))) / 2;
+    const y = (Math.min(...points.map((point) => point.y)) + Math.max(...points.map((point) => point.y))) / 2;
+    const reach = Math.max(...points.map((point) => Math.hypot(point.x - x, point.y - y))) + placed.radius * Math.SQRT2;
+    return { before, after, mark: { x, y, radius: reach } };
+  };
+
+  const longSide = Math.max(source.width, source.height);
+  return { type: 'dust-crops', wide: view(3, longSide / 6), close: view(1.5, longSide / 45) };
 }
 
 async function handleDecode(payload: DecodeRequest): Promise<DecodedImage> {
@@ -1559,11 +1623,11 @@ function handlePrepareTileJob(payload: PrepareTileJobRequest) {
   const document = getStoredDocument(payload.documentId);
   clearTileJob(payload.jobId);
   const source = getTileSource(document, payload);
-  const hasDustRemoval = payload.comparisonMode === 'processed'
-    && resolveDustRemovalSettings(payload.settings.dustRemoval).marks.length > 0;
+  const repairs = payload.comparisonMode === 'processed' ? getRepairMarks(payload.settings.dustRemoval) : [];
+  const hasDustRemoval = repairs.length > 0;
 
   const geometrySourceId = hasDustRemoval
-    ? `${source.previewLevelId ?? ''}|dust|${JSON.stringify(resolveDustRemovalSettings(payload.settings.dustRemoval))}`
+    ? `${source.previewLevelId ?? ''}|dust|${JSON.stringify(repairs)}`
     : source.previewLevelId;
 
   const prepared = prepareGeometryCacheEntry({
@@ -2350,6 +2414,11 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
       case 'dust-detect':
         reply(request, handleDustDetect(request.payload));
         return;
+      case 'dust-crops': {
+        const result = handleDustCrops(request.payload);
+        reply(request, result, [result.wide, result.close].flatMap((view) => [view.before.data.buffer, view.after.data.buffer]));
+        return;
+      }
       case 'export':
         try { reply(request, await handleExport(request.payload)); }
         finally { recycleImageKernels(); }

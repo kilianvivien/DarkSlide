@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Analytics } from '@vercel/analytics/react';
 import { DEFAULT_DUST_REMOVAL, DEFAULT_EXPORT_OPTIONS, DEFAULT_NOTIFICATION_SETTINGS, FILM_PROFILES, LAB_STYLE_PROFILES, LAB_STYLE_PROFILES_MAP, LIGHT_SOURCE_PROFILES, resolveDustRemovalSettings } from './constants';
+import { DustAnswers, withAnswers, withDetectedMarks, withMarks } from './utils/dustReview';
+import { useEvent } from './hooks/useEvent';
 import { AppShell } from './components/AppShell';
 import { RollInfoModal } from './components/RollInfoModal';
+import { DustReviewModal } from './components/DustReviewModal';
 import { UpdateBanner } from './components/UpdateBanner';
 import { APP_VERSION_LABEL } from './appVersion';
 import { ColorMatrix, ConversionSettings, CropTab, DocumentHistoryEntry, EditorTool, ExportOptions, FilmProfile, HistogramMode, InputProfileSpec, InteractionQuality, MaskTuning, NotificationSettings, PointPickerMode, RenderBackendDiagnostics, Roll, TonalCharacter, WorkspaceDocument } from './types';
@@ -539,6 +542,9 @@ export default function App() {
   const activeProfile = documentState
     ? resolveDocumentProfile(documentState, profilesById, fallbackProfile)
     : fallbackProfile;
+  // Review of the doubtful dust marks, one at a time. It belongs to one document.
+  const [dustReviewDocumentId, setDustReviewDocumentId] = useState<string | null>(null);
+  const isDustReviewOpen = dustReviewDocumentId !== null && dustReviewDocumentId === documentState?.id;
   const activeLabStyle = useMemo(
     () => (documentState?.labStyleId ? LAB_STYLE_PROFILES_MAP[documentState.labStyleId] ?? null : null),
     [documentState?.labStyleId],
@@ -558,7 +564,7 @@ export default function App() {
       rotation: documentState.settings.rotation,
       levelAngle: documentState.settings.levelAngle,
       dustRemoval: applied.settings.dustRemoval && documentState.settings.dustRemoval
-        ? { ...applied.settings.dustRemoval, marks: documentState.settings.dustRemoval.marks }
+        ? { ...applied.settings.dustRemoval, marks: documentState.settings.dustRemoval.marks, dismissed: documentState.settings.dustRemoval.dismissed }
         : applied.settings.dustRemoval,
     };
     return {
@@ -1558,7 +1564,7 @@ export default function App() {
     // Preview renders and a full-resolution export share one worker thread and
     // one GPU device. Queue previews until the export is done rather than
     // interleaving them with it.
-    paused: isExportInFlight,
+    paused: isExportInFlight || isDustReviewOpen,
   });
 
   useEffect(() => {
@@ -2193,12 +2199,7 @@ export default function App() {
     if (selectedDustMarkId && !marks.some((mark) => mark.id === selectedDustMarkId)) {
       setSelectedDustMarkId(null);
     }
-    handleSettingsChange({
-      dustRemoval: {
-        ...resolvedDustRemoval,
-        marks,
-      },
-    });
+    handleSettingsChange({ dustRemoval: withMarks(resolvedDustRemoval, marks) });
   }, [documentState?.settings.dustRemoval, handleSettingsChange, selectedDustMarkId]);
 
   const handlePresetSelection = useCallback((profile: FilmProfile) => {
@@ -2482,12 +2483,7 @@ export default function App() {
         {
           documentId: documentState.id,
           settings: documentState.settings,
-          isColor: usesColorChannelPipeline({ type: activeProfile.type }),
-          profileId: activeProfile.id,
           filmType: activeProfile.filmType,
-          cubeLut: activeProfile.lut ?? null,
-          flareFloor: documentState.estimatedFlare ?? null,
-          lightSourceBias: lightSourceProfilesById.get(documentState.lightSourceId ?? 'auto')?.spectralBias ?? [1, 1, 1],
           sensitivity: dustRemoval.autoSensitivity,
           maxRadius: dustRemoval.autoMaxRadius,
           mode: dustRemoval.autoDetectMode,
@@ -2499,20 +2495,50 @@ export default function App() {
       }
 
       const latestDustRemoval = resolveDustRemovalSettings(latestDocument.settings.dustRemoval ?? DEFAULT_DUST_REMOVAL);
-      const manualMarks = latestDustRemoval.marks.filter((mark) => mark.source === 'manual');
       pushHistoryEntry(createDocumentHistoryEntry(latestDocument));
-      handleSettingsChange({
-        dustRemoval: {
-          ...latestDustRemoval,
-          marks: [...manualMarks, ...detectedMarks],
-        },
-      });
+      handleSettingsChange({ dustRemoval: withDetectedMarks(latestDustRemoval, detectedMarks) });
     } catch (error) {
       showTransientNotice(formatError(error));
     } finally {
       setIsDetectingDust(false);
     }
-  }, [activeProfile.filmType, activeProfile.id, activeProfile.lut, activeProfile.type, documentState, handleSettingsChange, isDetectingDust, lightSourceProfilesById, pushHistoryEntry, showTransientNotice, tabsRef]);
+  }, [activeProfile.filmType, documentState, handleSettingsChange, isDetectingDust, pushHistoryEntry, showTransientNotice, tabsRef]);
+
+  const loadDustCrops = useEvent((markId: string) => {
+    const worker = workerClientRef.current;
+    if (!worker || !documentState) {
+      return Promise.reject(new Error('No image is open.'));
+    }
+    return worker.dustCrops({
+      documentId: documentState.id,
+      markId,
+      settings: documentState.settings,
+      isColor: usesColorChannelPipeline({ type: activeProfile.type }),
+      profileId: activeProfile.id,
+      filmType: activeProfile.filmType,
+      inputProfileId: getResolvedInputProfileId(documentState.source, documentState.colorManagement),
+      outputProfileId: documentState.colorManagement.outputProfileId,
+      maskTuning: activeProfile.maskTuning,
+      colorMatrix: activeProfile.colorMatrix,
+      tonalCharacter: activeProfile.tonalCharacter,
+      cubeLut: activeProfile.lut ?? null,
+      labStyleToneCurve: activeLabStyle?.toneCurve,
+      labStyleChannelCurves: activeLabStyle?.channelCurves,
+      labTonalCharacterOverride: activeLabStyle?.tonalCharacterOverride,
+      labSaturationBias: activeLabStyle?.saturationBias ?? 0,
+      labTemperatureBias: activeLabStyle?.temperatureBias ?? 0,
+      flareFloor: documentState.estimatedFlare,
+      lightSourceBias: lightSourceProfilesById.get(documentState.lightSourceId ?? 'auto')?.spectralBias ?? [1, 1, 1],
+    });
+  });
+  const handleDustReviewFinish = useEvent((answers: DustAnswers) => {
+    setDustReviewDocumentId(null);
+    if (!documentState || Object.keys(answers).length === 0) return;
+    pushHistoryEntry(createDocumentHistoryEntry(documentState));
+    handleSettingsChange({
+      dustRemoval: withAnswers(resolveDustRemovalSettings(documentState.settings.dustRemoval ?? DEFAULT_DUST_REMOVAL), answers),
+    });
+  });
 
   const lastAutoDustDetectionKeyRef = useRef<string | null>(null);
   useEffect(() => {
@@ -3297,6 +3323,7 @@ export default function App() {
       onCropDone={handleCropDone}
       onResetCrop={handleResetCrop}
       onDetectDust={() => { void handleDetectDust(); }}
+      onReviewDust={() => setDustReviewDocumentId(documentState?.id ?? null)}
       onDustBrushActiveChange={handleDustBrushActiveChange}
       onSelectedDustMarkIdChange={setSelectedDustMarkId}
       onDustBrushInteractionStart={handleDustBrushInteractionStart}
@@ -3376,6 +3403,12 @@ export default function App() {
       )}
 
 
+      <DustReviewModal
+        isOpen={isDustReviewOpen}
+        marks={isDustReviewOpen ? (documentState?.settings.dustRemoval?.marks ?? []).filter((mark) => mark.review) : []}
+        loadCrops={loadDustCrops}
+        onFinish={handleDustReviewFinish}
+      />
       <RollInfoModal
         isOpen={Boolean(activeRollInfoId)}
         roll={getRollById(activeRollInfoId)}

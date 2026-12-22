@@ -1,13 +1,22 @@
 import { memo, useCallback, useMemo } from 'react';
 import { Eraser, FlaskConical, Paintbrush, Sparkles } from 'lucide-react';
 import { DustRemovalSettings } from '../types';
+import { DUST_LEVEL_SENSITIVITY, getDustLevel } from '../utils/dustEvidence';
+import { acceptMark, withMarks } from '../utils/dustReview';
 import { Slider } from './Slider';
-import { PANEL_BUTTON, panelToggleButton, SECTION_TITLE, segmentTrack, segmentItem } from './ui';
+import { PANEL_BUTTON, PRIMARY_BUTTON, panelToggleButton, SECTION_TITLE, segmentTrack, segmentItem } from './ui';
+
+const LEVELS = [
+  ['low', 'Low', 'Repairs only the surest dust and hairs. Suggests nothing.'],
+  ['normal', 'Normal', 'Repairs clear dust and hairs, and suggests a few to check.'],
+  ['high', 'High', 'Repairs the same marks as Normal and suggests more to check.'],
+] as const;
 
 interface DustPaneProps {
   dustRemoval: DustRemovalSettings;
   onSettingsChange: (settings: DustRemovalSettings) => void;
   onDetectNow: () => void;
+  onReview: () => void;
   isDetecting: boolean;
   onInteractionStart?: () => void;
   onInteractionEnd?: () => void;
@@ -19,24 +28,19 @@ export const DustPane = memo(function DustPane({
   dustRemoval,
   onSettingsChange,
   onDetectNow,
+  onReview,
   isDetecting,
   onInteractionStart,
   onInteractionEnd,
   brushActive,
   onBrushActiveChange,
 }: DustPaneProps) {
-  const autoCount = useMemo(
-    () => dustRemoval.marks.filter((mark) => mark.source === 'auto').length,
-    [dustRemoval.marks],
-  );
-  const autoSpotCount = useMemo(
-    () => dustRemoval.marks.filter((mark) => mark.source === 'auto' && mark.kind === 'spot').length,
-    [dustRemoval.marks],
-  );
-  const autoPathCount = useMemo(
-    () => dustRemoval.marks.filter((mark) => mark.source === 'auto' && mark.kind === 'path').length,
-    [dustRemoval.marks],
-  );
+  const { autoCount, repairedCount, reviewCount } = useMemo(() => {
+    const auto = dustRemoval.marks.filter((mark) => mark.source === 'auto');
+    const review = auto.filter((mark) => mark.review).length;
+    return { autoCount: auto.length, repairedCount: auto.length - review, reviewCount: review };
+  }, [dustRemoval.marks]);
+  const level = getDustLevel(dustRemoval.autoSensitivity);
   const manualCount = dustRemoval.marks.length - autoCount;
 
   const updateDustRemoval = useCallback((next: Partial<DustRemovalSettings>) => {
@@ -116,18 +120,23 @@ export const DustPane = memo(function DustPane({
             ))}
           </div>
 
-          <div className="space-y-0.5">
-            <Slider
-              label="Detection Bias"
-              value={dustRemoval.autoSensitivity}
-              min={0}
-              max={100}
-              onChange={(value) => updateDustRemoval({ autoSensitivity: value })}
-              onInteractionStart={onInteractionStart}
-              onInteractionEnd={onInteractionEnd}
-            />
-            <p className="-mt-1 text-[11px] leading-relaxed text-zinc-500">
-              Lower favors precision. Higher tries to catch more defects.
+          <div className="space-y-2">
+            <h3 className="text-[11px] text-zinc-400">Sensitivity</h3>
+            <div {...segmentTrack(3, LEVELS.findIndex(([value]) => value === level))} role="group" aria-label="Sensitivity">
+              {LEVELS.map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => updateDustRemoval({ autoSensitivity: DUST_LEVEL_SENSITIVITY[value] })}
+                  aria-pressed={level === value}
+                  className={segmentItem(level === value)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <p className="text-[11px] leading-relaxed text-zinc-500">
+              {LEVELS.find(([value]) => value === level)?.[2]}
             </p>
           </div>
 
@@ -157,7 +166,7 @@ export const DustPane = memo(function DustPane({
               <span>
                 {autoCount > 0 ? (
                   <span className="text-[10px] uppercase tracking-widest text-zinc-500">
-                    {autoSpotCount} spots · {autoPathCount} paths
+                    {repairedCount} repaired · {reviewCount} to check
                   </span>
                 ) : (
                   <span className="text-[11px] text-zinc-500">Runs automatically when enabled below.</span>
@@ -166,13 +175,40 @@ export const DustPane = memo(function DustPane({
               {autoCount > 0 && (
                 <button
                   type="button"
-                  onClick={() => updateDustRemoval({ marks: dustRemoval.marks.filter((mark) => mark.source !== 'auto') })}
-                  className="flex items-center gap-1.5 rounded-lg px-1.5 py-1 font-semibold text-zinc-500 transition-all hover:text-zinc-300"
+                  onClick={() => updateDustRemoval({ marks: dustRemoval.marks.filter((mark) => mark.source !== 'auto'), dismissed: undefined })}
+                  className="flex items-center gap-1.5 rounded-lg px-1.5 py-1 text-[11px] font-semibold text-zinc-500 transition-all hover:text-zinc-300"
                 >
                   <Eraser size={11} />
                   Clear
                 </button>
               )}
+            </div>
+          )}
+
+          {reviewCount > 0 && (
+            <div className="space-y-2">
+              <p className="text-[11px] leading-relaxed text-zinc-500">
+                Amber marks might be dust. The picture stays as it is until you decide. <span className="text-zinc-600">You can also click one to repair it, or Alt-click to dismiss it.</span>
+              </p>
+              <button type="button" onClick={onReview} className={`${PRIMARY_BUTTON} w-full rounded-lg px-4 py-2.5 text-[13px]`}>
+                Review {reviewCount} {reviewCount === 1 ? 'mark' : 'marks'}
+              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => updateDustRemoval({ marks: dustRemoval.marks.map((mark) => (mark.review ? acceptMark(mark) : mark)) })}
+                  className={PANEL_BUTTON}
+                >
+                  Repair all
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSettingsChange(withMarks(dustRemoval, dustRemoval.marks.filter((mark) => !mark.review)))}
+                  className={PANEL_BUTTON}
+                >
+                  Dismiss all
+                </button>
+              </div>
             </div>
           )}
 

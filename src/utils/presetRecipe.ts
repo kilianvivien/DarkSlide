@@ -82,6 +82,7 @@ export function buildProfileSettingsForDocument(profile: FilmProfile, document: 
   }
   if (document && profile.includesImageRepairs === false && next.dustRemoval) {
     next.dustRemoval.marks = structuredClone(document.settings.dustRemoval?.marks ?? []);
+    next.dustRemoval.dismissed = structuredClone(document.settings.dustRemoval?.dismissed);
   }
   return next;
 }
@@ -116,7 +117,10 @@ export function createPresetRecipe(
     settings.levelAngle = 0;
   }
   // Repair coordinates belong to the source image, never to a reusable look.
-  if (settings.dustRemoval) settings.dustRemoval.marks = [];
+  if (settings.dustRemoval) {
+    settings.dustRemoval.marks = [];
+    delete settings.dustRemoval.dismissed;
+  }
   return {
     ...structuredClone(profile),
     id: metadata.id,

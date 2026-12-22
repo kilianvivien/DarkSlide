@@ -250,6 +250,7 @@ export async function* runBatch(
           ...entrySettings.dustRemoval,
           autoEnabled: options.autoDustRemoval ?? entrySettings.dustRemoval.autoEnabled,
           marks: [],
+          dismissed: undefined,
         };
       }
       if (entry.detectedFrame && options.autoCrop !== false) {
@@ -268,11 +269,7 @@ export async function* runBatch(
         const autoDustMarks = await workerClient.detectDust({
           documentId,
           settings: entrySettings,
-          isColor: usesColorChannelPipeline(sharedProfile),
-          profileId: sharedProfile.id,
           filmType: sharedProfile.filmType,
-          flareFloor: entry.estimatedFlare ?? null,
-          lightSourceBias: sharedLightSourceBias ?? [1, 1, 1],
           sensitivity: entrySettings.dustRemoval.autoSensitivity,
           maxRadius: entrySettings.dustRemoval.autoMaxRadius,
           mode: entrySettings.dustRemoval.autoDetectMode,

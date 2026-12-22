@@ -121,6 +121,25 @@ describe('worker conversion analysis consistency', () => {
     expect(changed).toBeLessThan(values.length / 4);
   });
 
+  it('finds dust on the 16-bit scan, whatever the exposure setting', async () => {
+    const size = 200;
+    const values = Array.from({ length: size * size * 3 }, (_, index) => {
+      const pixel = Math.floor(index / 3);
+      const distance = Math.hypot((pixel % size) - 120, Math.floor(pixel / size) - 70);
+      return Math.round(30000 - 12000 / (1 + Math.exp((distance - 4) / 0.4)) + (Math.imul(index, 7919) % 200));
+    });
+    const buffer = tiffFile({ width: size, height: size, bits: 16, samples: 3, values });
+    await request<DecodedImage>({ type: 'decode', payload: { documentId: 'speck', buffer, fileName: 'speck.tif', mime: 'image/tiff', size: buffer.byteLength } });
+    const detect = (exposure: number) => request<{ detectedMarks: DustMark[] }>({ type: 'dust-detect', payload: {
+      documentId: 'speck', settings: createDefaultSettings({ exposure, crop: { x: 0, y: 0, width: 1, height: 1, aspectRatio: null } }), sensitivity: 50, maxRadius: 8, mode: 'both',
+    } });
+    for (const exposure of [0, 80]) {
+      const { detectedMarks } = await detect(exposure);
+      expect(detectedMarks).toHaveLength(1);
+      expect(detectedMarks[0]).toMatchObject({ kind: 'spot', cx: expect.closeTo(0.6, 1), cy: expect.closeTo(0.35, 1) });
+    }
+  });
+
   it('reuses dust repair across tone changes and invalidates it when marks change', async () => {
     await decode('dust', [120, 130, 140]);
     const settings = createDefaultSettings({ dustRemoval: { ...DEFAULT_DUST_REMOVAL, marks: [{ id: 'spot', kind: 'spot', source: 'manual', cx: 0.5, cy: 0.5, radius: 0.05 }] } });
