@@ -58,14 +58,16 @@ import { InspectorHeader } from './InspectorHeader';
 import { CanvasToolbar } from './CanvasToolbar';
 import { rotateCropClockwise } from '../utils/imagePipeline';
 import { Filmstrip } from './Filmstrip';
+import { FilmStripArt } from './FilmStripArt';
 import { ContactSheetPane } from './ContactSheetPane';
 import { ContactSheetPreview } from './ContactSheetPreview';
 import { ContactSheetController } from '../hooks/useContactSheet';
 import { FrameExportProgress } from './ExportFramesControl';
 import { FilmstripThumbnail } from '../utils/filmstripThumbnails';
+import { PRIMARY_BUTTON } from './ui';
 
 /** Export and Import share one size so the header actions line up. */
-const HEADER_BUTTON = 'inline-flex h-9 min-w-[8.5rem] items-center justify-center gap-2 rounded-lg border px-4 text-sm font-medium transition-colors';
+const HEADER_SIZE = 'inline-flex h-9 min-w-[8.5rem] items-center justify-center gap-2 rounded-lg px-4 text-sm';
 
 // Notices about the open frame drop in at the top of the canvas, clear of the
 // floating toolbar, as one compact glass card per notice.
@@ -788,7 +790,7 @@ export function AppShell({
                   <button
                     onClick={onDownload}
                     disabled={Boolean(isExporting)}
-                    className={`${HEADER_BUTTON} border-zinc-100 bg-zinc-100 text-zinc-950 shadow-lg shadow-black/20 hover:bg-white disabled:opacity-50`}
+                    className={`${PRIMARY_BUTTON} ${HEADER_SIZE}`}
                     aria-busy={isExporting}
                   >
                     {isExporting ? <Loader2 size={16} className="shrink-0 animate-spin" /> : <Download size={16} className="shrink-0" />}
@@ -869,10 +871,10 @@ export function AppShell({
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
                     exit={{ opacity: 0 }}
-                    className="pointer-events-none absolute inset-4 z-40 flex items-center justify-center rounded-3xl border-2 border-dashed border-zinc-500/70 bg-zinc-950/70 backdrop-blur-sm"
+                    className="pointer-events-none absolute inset-4 z-40 flex items-center justify-center rounded-3xl border-2 border-dashed border-accent-400/60 bg-zinc-950/70 backdrop-blur-sm"
                   >
                     <div className="flex flex-col items-center gap-3 text-center">
-                      <Upload size={34} className="text-zinc-300" />
+                      <Upload size={34} className="drop-hint text-accent-300" />
                       <p className="text-base font-semibold text-zinc-100">Drop files to import</p>
                       <p className="text-xs text-zinc-400">TIFF, JPEG, PNG, WebP, or desktop RAW files</p>
                     </div>
@@ -888,21 +890,21 @@ export function AppShell({
                     exit={{ opacity: 0, scale: 0.95 }}
                     className="flex max-w-md flex-col items-center text-center"
                   >
-                    <div className="mb-6 flex h-20 w-20 items-center justify-center rounded-3xl border border-zinc-800 bg-zinc-900 shadow-2xl">
-                      <ImageIcon size={32} className="text-zinc-600" />
+                    <div className="mb-9">
+                      <FilmStripArt />
                     </div>
                     <h2 className="mb-3 text-2xl font-semibold tracking-tight text-zinc-200">Drop your negatives here</h2>
-                    <p className="mb-8 text-sm leading-relaxed text-zinc-500">Import TIFF, JPEG, or PNG scans, plus RAW files in the desktop app.</p>
+                    <p className="mb-8 text-sm text-balance leading-relaxed text-zinc-500">Import TIFF, JPEG, or PNG scans, plus RAW files in the desktop app.</p>
                     <div className="flex items-center gap-2.5">
                       <button
                         onClick={() => void onOpenImage()}
-                        className="rounded-2xl bg-zinc-100 px-8 py-3 font-semibold text-zinc-950 shadow-xl shadow-black/40 transition-all hover:bg-white"
+                        className={`${PRIMARY_BUTTON} rounded-2xl px-8 py-3`}
                       >
                         Select Files
                       </button>
                       <button
                         onClick={() => void onOpenFolder()}
-                        className="flex items-center gap-2 rounded-2xl border border-zinc-700/70 bg-zinc-900 px-6 py-3 font-semibold text-zinc-200 transition-all hover:border-zinc-600 hover:bg-zinc-800"
+                        className="flex items-center gap-2 rounded-2xl border border-zinc-700/70 bg-zinc-900 px-6 py-3 font-semibold text-zinc-200 transition-[color,background-color,border-color,transform] duration-150 hover:border-zinc-600 hover:bg-zinc-800 active:scale-[0.98]"
                       >
                         <FolderOpen size={17} />
                         Select Folder
@@ -1094,7 +1096,7 @@ export function AppShell({
               )}
 
               {overlayContent && (
-                <div className="absolute inset-0 z-20 flex items-center justify-center bg-zinc-950/55 backdrop-blur-sm">
+                <div className="fade-in absolute inset-0 z-20 flex items-center justify-center bg-zinc-950/55 backdrop-blur-sm">
                   <div className="w-full max-w-md rounded-3xl border border-zinc-800 bg-zinc-950/95 px-6 py-5 shadow-2xl shadow-black/60">
                     <div className="flex items-center gap-4">
                       <Loader2 className="shrink-0 animate-spin text-zinc-200" size={30} />
@@ -1103,8 +1105,8 @@ export function AppShell({
                         <p className="mt-1 text-xs text-zinc-400">{overlayContent.detail}</p>
                       </div>
                     </div>
-                    <div className="mt-4 h-2 overflow-hidden rounded-full bg-zinc-800">
-                      <div className="h-full w-1/2 animate-pulse rounded-full bg-zinc-200" />
+                    <div className="mt-4 h-1 overflow-hidden rounded-full bg-zinc-800">
+                      <div className="loading-bar h-full w-2/5 rounded-full bg-accent-400" />
                     </div>
                   </div>
                 </div>
@@ -1166,7 +1168,7 @@ export function AppShell({
                           suggestionNotice.onAction();
                           onSetSuggestionNotice(null);
                         }}
-                        className="shrink-0 rounded-md bg-zinc-100 px-2.5 py-1 text-xs font-semibold text-zinc-900 transition-colors hover:bg-white"
+                        className={`${PRIMARY_BUTTON} shrink-0 rounded-md px-2.5 py-1 text-xs`}
                       >
                         {suggestionNotice.actionLabel}
                       </button>

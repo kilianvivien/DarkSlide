@@ -13,6 +13,7 @@ import { useModalA11y } from '../hooks/useModalA11y';
 import { SHORTCUTS } from '../utils/shortcutHelp';
 import { MAX_RESIDENT_DOC_OPTIONS, MaxResidentDocs } from '../utils/residentDocsStore';
 import { AUTO_APPLY_NONE_PRESET_ID } from '../utils/preferenceStore';
+import { PRIMARY_BUTTON } from './ui';
 
 const COLOR_PROFILE_IDS: ColorProfileId[] = ['srgb', 'display-p3', 'adobe-rgb', 'linear'];
 
@@ -1243,7 +1244,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => { void handleLightSourceFormSave(); }}
-                                  className="rounded-md bg-zinc-100 px-3 py-1.5 text-[12px] font-medium text-zinc-950 transition-colors hover:bg-white"
+                                  className={`${PRIMARY_BUTTON} rounded-md px-3 py-1.5 text-[12px]`}
                                 >
                                   Save
                                 </button>

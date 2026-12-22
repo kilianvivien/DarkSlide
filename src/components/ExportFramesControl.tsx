@@ -1,6 +1,6 @@
 import { memo, useEffect, useState } from 'react';
 import { Download, Loader2, X } from 'lucide-react';
-import { SEGMENT_TRACK, segmentItem } from './ui';
+import { segmentTrack, segmentItem, PRIMARY_BUTTON } from './ui';
 
 export type ExportScope = 'current' | 'selected' | 'all';
 
@@ -59,7 +59,7 @@ export const ExportFramesControl = memo(function ExportFramesControl({
 
   return (
     <section aria-label="Export frames" className="space-y-2.5">
-      <div role="radiogroup" aria-label="Frames to export" className={`${SEGMENT_TRACK} grid-cols-3`}>
+      <div role="radiogroup" aria-label="Frames to export" {...segmentTrack(options.length, options.findIndex((option) => option.id === scope))}>
         {options.map((option) => (
           <button
             key={option.id}
@@ -103,7 +103,7 @@ export const ExportFramesControl = memo(function ExportFramesControl({
           onClick={() => (scope === 'current' ? onExportCurrent() : onExportFrames(scope))}
           disabled={busy}
           aria-busy={isExporting}
-          className="grid w-full grid-cols-[1rem_auto] items-center justify-center gap-2 rounded-lg bg-zinc-100 px-4 py-2.5 text-sm font-semibold text-zinc-950 shadow-lg shadow-black/20 transition-colors hover:bg-white disabled:opacity-50"
+          className={`${PRIMARY_BUTTON} grid w-full grid-cols-[1rem_auto] items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm`}
         >
           {isExporting ? <Loader2 size={15} className="shrink-0 animate-spin" /> : <Download size={15} className="shrink-0" />}
           <span className="whitespace-nowrap">

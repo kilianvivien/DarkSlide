@@ -2,7 +2,7 @@ import { memo, useCallback, useMemo } from 'react';
 import { Eraser, FlaskConical, Paintbrush, Sparkles } from 'lucide-react';
 import { DustRemovalSettings } from '../types';
 import { Slider } from './Slider';
-import { PANEL_BUTTON, panelToggleButton, SECTION_TITLE, SEGMENT_TRACK, segmentItem } from './ui';
+import { PANEL_BUTTON, panelToggleButton, SECTION_TITLE, segmentTrack, segmentItem } from './ui';
 
 interface DustPaneProps {
   dustRemoval: DustRemovalSettings;
@@ -98,7 +98,7 @@ export const DustPane = memo(function DustPane({
         </h2>
 
         <div className="space-y-4">
-          <div className={`${SEGMENT_TRACK} grid-cols-3`}>
+          <div {...segmentTrack(3, ['spots', 'scratches', 'both'].indexOf(dustRemoval.autoDetectMode))}>
             {([
               ['spots', 'Spots'],
               ['scratches', 'Scratches'],

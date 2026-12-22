@@ -5,6 +5,7 @@ import { FILM_PROFILES } from '../constants';
 import { Roll } from '../types';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useModalA11y } from '../hooks/useModalA11y';
+import { PRIMARY_BUTTON } from './ui';
 
 type RollInfoModalProps = {
   isOpen: boolean;
@@ -167,7 +168,7 @@ export function RollInfoModal({
                 <button
                   type="button"
                   onClick={() => onSave(roll.id, draft)}
-                  className="rounded-xl bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-950 transition-colors hover:bg-white"
+                  className={`${PRIMARY_BUTTON} rounded-xl px-4 py-2 text-sm`}
                 >
                   Save Roll Metadata
                 </button>

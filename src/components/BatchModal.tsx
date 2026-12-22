@@ -14,7 +14,7 @@ import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useModalA11y } from '../hooks/useModalA11y';
 import { normalizeExportOptions } from '../utils/exportOptions';
 import { Slider } from './Slider';
-import { FIELD_LABEL, SECTION_TITLE, SEGMENT_TRACK, segmentItem } from './ui';
+import { FIELD_LABEL, SECTION_TITLE, segmentTrack, segmentItem, PRIMARY_BUTTON } from './ui';
 
 type SettingsSourceMode = 'current' | 'builtin' | 'custom';
 
@@ -626,7 +626,7 @@ export function BatchModal({
                   <div className="space-y-6">
                     <section>
                       <h3 className={SECTION_TITLE}><StepNumber>1</StepNumber> Recipe</h3>
-                      <div role="radiogroup" aria-label="Settings source" className={`${SEGMENT_TRACK} grid-cols-3`}>
+                      <div role="radiogroup" aria-label="Settings source" {...segmentTrack(3, ['current', 'builtin', 'custom'].indexOf(settingsSource))}>
                         {([
                           { value: 'current', label: 'This frame', disabled: !currentSettings || !currentProfile },
                           { value: 'builtin', label: 'Built-in', disabled: false },
@@ -708,7 +708,7 @@ export function BatchModal({
                     <section>
                       <h3 className={SECTION_TITLE}><StepNumber>3</StepNumber> Output</h3>
                       <div className="space-y-3.5">
-                        <div role="radiogroup" aria-label="Output format" className={`${SEGMENT_TRACK} grid-cols-4`}>
+                        <div role="radiogroup" aria-label="Output format" {...segmentTrack(4, ['image/jpeg', 'image/png', 'image/webp', 'image/tiff'].indexOf(exportOptions.format))}>
                           {(['image/jpeg', 'image/png', 'image/webp', 'image/tiff'] as const).map((format) => (
                             <button
                               key={format}
@@ -731,7 +731,7 @@ export function BatchModal({
                         {isPngOrTiff ? (
                           <div className="flex items-center justify-between gap-3">
                             <span className={FIELD_LABEL}>Bit Depth</span>
-                            <div role="radiogroup" aria-label="Bit depth" className={`${SEGMENT_TRACK} w-36 grid-cols-2`}>
+                            <div role="radiogroup" aria-label="Bit depth" {...segmentTrack(2, exportOptions.bitDepth === 8 ? 0 : 1, 'w-36')}>
                               {([8, 16] as const).map((bitDepth) => (
                                 <button
                                   key={bitDepth}
@@ -921,7 +921,7 @@ export function BatchModal({
                   type="button"
                   onClick={() => void handleStart()}
                   disabled={isRunning || runnableCount === 0}
-                  className="inline-flex items-center gap-2 rounded-lg bg-zinc-100 px-4 py-2 text-[13px] font-semibold text-zinc-950 shadow-lg shadow-black/20 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-40"
+                  className={`${PRIMARY_BUTTON} inline-flex items-center gap-2 rounded-lg px-4 py-2 text-[13px] disabled:cursor-not-allowed disabled:opacity-40`}
                 >
                   {isRunning ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
                   {isRunning ? 'Converting…' : startLabel}

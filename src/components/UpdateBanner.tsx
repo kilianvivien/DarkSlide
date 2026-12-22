@@ -1,5 +1,6 @@
 import { AlertCircle, Download, RefreshCw, RotateCw, X } from 'lucide-react';
 import type { UpdatePhase } from '../hooks/useAutoUpdate';
+import { PRIMARY_BUTTON } from './ui';
 
 type UpdateBannerProps = {
   phase: UpdatePhase;
@@ -91,7 +92,7 @@ export function UpdateBanner({
           <button
             type="button"
             onClick={onInstall}
-            className="flex items-center gap-2 rounded-lg bg-zinc-100 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-white"
+            className={`${PRIMARY_BUTTON} flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs`}
           >
             <Download size={13} />
             {phase === 'error' ? 'Retry' : 'Install Update'}
@@ -107,7 +108,7 @@ export function UpdateBanner({
           <button
             type="button"
             onClick={onRestart}
-            className="flex items-center gap-2 rounded-lg bg-zinc-100 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-white"
+            className={`${PRIMARY_BUTTON} flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs`}
           >
             <RotateCw size={13} />
             Restart Now

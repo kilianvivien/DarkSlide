@@ -27,7 +27,7 @@ import { Histogram } from './Histogram';
 import { Slider } from './Slider';
 import { GroupSwitch } from './GroupSwitch';
 import { ExportFramesControl, FrameExportProgress } from './ExportFramesControl';
-import { ARMED, FIELD_LABEL, HEADER_ACTION, PANEL_BUTTON, panelToggleButton, SECTION_TITLE, SEGMENT_TRACK, SELECT_INPUT, segmentItem } from './ui';
+import { ARMED, FIELD_LABEL, HEADER_ACTION, PANEL_BUTTON, panelToggleButton, SECTION_TITLE, segmentTrack, SELECT_INPUT, segmentItem } from './ui';
 
 const noop = () => undefined;
 
@@ -129,6 +129,8 @@ function computeAutoBalance(data: HistogramData, isColor: boolean): Curves {
     blue: hi_b > lo_b ? [{ x: lo_b, y: 0 }, { x: hi_b, y: 255 }] : [{ x: 0, y: 0 }, { x: 255, y: 255 }],
   };
 }
+
+const EXPORT_FORMATS: ExportFormat[] = ['image/jpeg', 'image/png', 'image/webp', 'image/tiff'];
 
 interface SidebarProps {
   settings: ConversionSettings;
@@ -915,8 +917,8 @@ export const Sidebar = memo(function Sidebar({
                   <div className="space-y-3">
                     <div className="space-y-1.5">
                       <label className={`block ${FIELD_LABEL}`}>Format</label>
-                      <div className={`${SEGMENT_TRACK} grid-cols-4`}>
-                        {(['image/jpeg', 'image/png', 'image/webp', 'image/tiff'] as ExportFormat[]).map((format) => (
+                      <div {...segmentTrack(EXPORT_FORMATS.length, EXPORT_FORMATS.indexOf(exportOptions.format))}>
+                        {EXPORT_FORMATS.map((format) => (
                           <button
                             key={format}
                             type="button"
@@ -958,7 +960,7 @@ export const Sidebar = memo(function Sidebar({
                     {showBitDepthControl && (
                       <div className="space-y-1.5">
                         <label className={`block ${FIELD_LABEL}`}>Bit Depth</label>
-                        <div className={`${SEGMENT_TRACK} grid-cols-2`}>
+                        <div {...segmentTrack(2, exportOptions.bitDepth === 8 ? 0 : 1)}>
                           {([8, 16] as const).map((bitDepth) => (
                             <button
                               key={bitDepth}

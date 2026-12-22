@@ -8,7 +8,7 @@ import { bakePresetToCubeLut, createProfileFromCubeLut, cubeLutPerformsInversion
 import { encodeProfileForTransport, validateDarkslideFile } from '../utils/presetStore';
 import { RAW_IMPORT_PROFILE_ID } from '../utils/rawImport';
 import { DarkslidePresetFile, FilmProfile, FilmProfileCategory, PresetFolder, ScannerType } from '../types';
-import { SEGMENT_TRACK, segmentItem } from './ui';
+import { segmentTrack, segmentItem } from './ui';
 
 const GENERIC_IDS = new Set(['generic-bw', 'generic-color']);
 
@@ -835,7 +835,7 @@ export const PresetsPane: React.FC<PresetsPaneProps> = ({
 
       <div className={`px-5 pt-3 ${isSearching ? 'pb-3' : 'pb-0'} border-b border-zinc-800 shrink-0`}>
         <div className="flex items-center gap-2 pb-3">
-          <div className={`${SEGMENT_TRACK} flex-1 grid-cols-2`}>
+          <div {...segmentTrack(2, presetTab === 'builtin' ? 0 : 1, 'flex-1')}>
             {(['builtin', 'custom'] as const).map((tab) => (
               <button
                 key={tab}

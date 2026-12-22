@@ -180,7 +180,7 @@ export const Filmstrip = memo(function Filmstrip({
             return (
               <li
                 key={tab.id}
-                className="group relative w-[124px] shrink-0"
+                className="frame-in group relative w-[124px] shrink-0"
                 draggable
                 onDragStart={() => setDraggedTabId(tab.id)}
                 onDragEnd={() => setDraggedTabId(null)}
@@ -208,18 +208,18 @@ export const Filmstrip = memo(function Filmstrip({
                     toggle: event.metaKey || event.ctrlKey,
                     range: event.shiftKey,
                   })}
-                  className={`relative block h-[78px] w-full overflow-hidden rounded-lg bg-zinc-900 transition-shadow ${
+                  className={`relative block h-[78px] w-full overflow-hidden rounded-lg bg-zinc-900 transition-[box-shadow,filter] duration-150 ${
                     isActive
                       ? 'ring-2 ring-zinc-100'
                       : isSelected
                         ? 'ring-2 ring-accent-400'
-                        : 'ring-1 ring-zinc-800 hover:ring-zinc-600'
+                        : 'ring-1 ring-zinc-800 hover:ring-zinc-600 hover:brightness-110'
                   }`}
                 >
                   {thumbnail ? (
-                    <img src={thumbnail.url} alt="" draggable={false} className={`h-full w-full object-contain ${isStale ? 'opacity-60' : ''}`} />
+                    <img src={thumbnail.url} alt="" draggable={false} className={`fade-in h-full w-full object-contain transition-opacity ${isStale ? 'opacity-60' : ''}`} />
                   ) : (
-                    <span className="flex h-full w-full items-center justify-center font-mono text-[9px] uppercase tracking-[0.18em] text-zinc-600">
+                    <span className={`flex h-full w-full items-center justify-center font-mono text-[9px] uppercase tracking-[0.18em] text-zinc-600 ${tab.document.status === 'loading' ? 'shimmer' : ''}`}>
                       {tab.document.status === 'loading' ? 'Loading' : 'Open to preview'}
                     </span>
                   )}
