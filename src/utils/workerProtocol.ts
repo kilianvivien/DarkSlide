@@ -4,11 +4,15 @@ import type {
   AutoAnalyzeResult,
   ApplyFilmBaseEstimateRequest,
   CancelTileJobRequest,
+  ColorManagementSettings,
+  ColorProfileId,
   ContactSheetRequest,
   ContactSheetResult,
   ConversionAnalysisRequest,
   ConversionAnalysis,
   ConversionAnalysisResult,
+  ConversionSettings,
+  CurvePoint,
   DecodeRequest,
   DecodedImage,
   DetectedFrame,
@@ -19,6 +23,7 @@ import type {
   ExportRequest,
   ExportResult,
   FilmBaseSample,
+  FilmProfile,
   PreparePreviewBitmapRequest,
   PreparedPreviewBitmapResult,
   PrepareTileJobRequest,
@@ -31,6 +36,7 @@ import type {
   RenderRequest,
   RenderResult,
   SampleRequest,
+  TonalCharacter,
   WorkerMemoryDiagnostics,
 } from '../types';
 
@@ -39,10 +45,32 @@ export interface DisposePayload {
 }
 
 export interface EvictPreviewsPayload {
-  documentId?: string | null;
-  preserveDocumentId?: string | null;
-  maxResidentDocuments?: number | null;
+  documentId: string;
 }
+
+/** One frame of a contact sheet, converted at cell size. */
+export interface ContactSheetCellRequest {
+  documentId: string;
+  cellMaxDimension: number;
+  outputProfileId: ColorProfileId;
+  settings: ConversionSettings;
+  profile: FilmProfile;
+  colorManagement?: ColorManagementSettings;
+  labStyleToneCurve?: CurvePoint[];
+  labStyleChannelCurves?: { r?: CurvePoint[]; g?: CurvePoint[]; b?: CurvePoint[] };
+  labTonalCharacterOverride?: Partial<TonalCharacter>;
+  labSaturationBias?: number;
+  labTemperatureBias?: number;
+  flareFloor?: [number, number, number] | null;
+  lightSourceBias?: [number, number, number];
+}
+
+export interface ContactSheetCellResult { imageData: ImageData }
+
+export type ContactSheetLayoutRequest = Pick<
+  ContactSheetRequest,
+  'columns' | 'cellMaxDimension' | 'margin' | 'backgroundColor' | 'showCaptions' | 'captionFontSize' | 'exportOptions'
+> & { labels: string[]; images: ImageData[] };
 
 export interface DetectFramePayload {
   documentId: string;
@@ -83,7 +111,8 @@ export type WorkerRequest =
   | { type: 'dust-crops'; payload: DustCropsRequest }
   | { type: 'export'; payload: ExportRequest }
   | { type: 'encode-image'; payload: EncodeImageRequest }
-  | { type: 'contact-sheet'; payload: ContactSheetRequest }
+  | { type: 'contact-sheet-cell'; payload: ContactSheetCellRequest }
+  | { type: 'contact-sheet'; payload: ContactSheetLayoutRequest }
   | { type: 'diagnostics'; payload: Record<string, never> }
   | { type: 'dispose'; payload: DisposePayload }
   | { type: 'evict-previews'; payload: EvictPreviewsPayload };
@@ -102,6 +131,7 @@ export type WorkerSuccessPayload =
   | EncodedExport
   | RawExportResult
   | ContactSheetResult
+  | ContactSheetCellResult
   | FilmBaseSample
   | ReestimateFilmBaseResult
   | DetectedFrame

@@ -218,17 +218,18 @@ export async function* runBatch(
             throw new Error(`Missing file for batch entry "${entry.filename}".`);
           }
 
-          const buffer = await entry.file.arrayBuffer();
+          const { file } = entry;
+          const buffer = await file.arrayBuffer();
           yield { type: 'progress', entryId: entry.id, progress: 0.25 };
 
           const decoded = await workerClient.decode({
             documentId,
             buffer,
             fileName: entry.filename,
-            mime: entry.file.type || 'application/octet-stream',
+            mime: file.type || 'application/octet-stream',
             // Desktop entries are lazy references; their recorded size is authoritative.
             size: entry.size || buffer.byteLength,
-          });
+          }, undefined, () => file.arrayBuffer());
           sourceMetadata = decoded.metadata;
           entry.estimatedFlare = decoded.estimatedFlare;
           entry.startupTone = decoded.startupTone ?? null;

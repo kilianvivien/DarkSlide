@@ -116,13 +116,14 @@ async function decodeFileEntry(worker: ImageWorkerClient, entry: BatchJobEntry, 
   if (!entry.nativePath && entry.size > MAX_FILE_SIZE_BYTES) {
     throw new Error(`"${entry.filename}" exceeds the supported file size limit.`);
   }
+  const { file } = entry;
   return worker.decode({
     documentId,
-    buffer: await entry.file.arrayBuffer(),
+    buffer: await file.arrayBuffer(),
     fileName: entry.filename,
-    mime: entry.file.type || 'application/octet-stream',
-    size: entry.file.size,
-  });
+    mime: file.type || 'application/octet-stream',
+    size: file.size,
+  }, undefined, () => file.arrayBuffer());
 }
 
 /**

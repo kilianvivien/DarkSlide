@@ -617,7 +617,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <div>
                             <p className="text-[13px] font-semibold text-zinc-100">Memory Usage</p>
                             <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">
-                              How many open images stay loaded in memory. Lower values free up RAM sooner when switching between files.
+                              How many open images stay ready at full size, about 300 MB each for a 24 MP scan. The others stay open with their edits and load again when you go back to them.
                             </p>
                           </div>
                           <div className="flex flex-wrap gap-2">

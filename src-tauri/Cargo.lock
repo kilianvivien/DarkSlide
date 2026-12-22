@@ -726,6 +726,7 @@ name = "darkslide"
 version = "1.4.0"
 dependencies = [
  "bytemuck",
+ "libc",
  "percent-encoding",
  "rawler",
  "rayon",

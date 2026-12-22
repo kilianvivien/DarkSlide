@@ -205,6 +205,7 @@ type UseWorkspaceCommandsOptions = {
   getErrorCode: (error: unknown) => string | null;
   resolveRollId: (nativePath: string | null | undefined, fileName: string) => string | null;
   getRollById: (rollId: string | null) => Roll | null;
+  pictureFrame: (document: WorkspaceDocument) => Promise<void>;
 };
 
 export function useWorkspaceCommands({
@@ -299,6 +300,7 @@ export function useWorkspaceCommands({
   getErrorCode,
   resolveRollId,
   getRollById,
+  pictureFrame,
   isPickingFilmBase,
   activePointPicker,
 }: UseWorkspaceCommandsOptions) {
@@ -404,6 +406,7 @@ export function useWorkspaceCommands({
     setTransientNotice,
     resolveRollId,
     getRollById,
+    pictureFrame,
   });
 
   const handleSettingsChange = useCallback((newSettings: Partial<ConversionSettings>) => {
@@ -832,11 +835,8 @@ export function useWorkspaceCommands({
   const handleMaxResidentDocsChange = useCallback((value: MaxResidentDocs) => {
     setMaxResidentDocs(value);
     saveMaxResidentDocs(value);
-    void workerClientRef.current?.trimResidentDocuments(value, activeTabId).then(() => {
-      void refreshRenderBackendDiagnostics();
-    }).catch(() => {
-      // Ignore trimming failures triggered from settings changes.
-    });
+    workerClientRef.current?.trimResidentDocuments(value, activeTabId);
+    void refreshRenderBackendDiagnostics();
   }, [activeTabId, refreshRenderBackendDiagnostics, setMaxResidentDocs, workerClientRef]);
 
   const handleProfileChange = useCallback((profile: FilmProfile) => {

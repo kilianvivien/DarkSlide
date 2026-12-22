@@ -528,7 +528,7 @@ describe('runBatch auto-crop and file entries', () => {
       { autoMode: 'off' },
     ));
 
-    expect(workerClient.decode).toHaveBeenCalledWith(expect.objectContaining({ size: 123_456 }));
+    expect(workerClient.decode).toHaveBeenCalledWith(expect.objectContaining({ size: 123_456 }), undefined, expect.any(Function));
     // The second file is not read until the first one has been exported.
     expect(order.indexOf('read:b.tiff')).toBeGreaterThan(order.indexOf('export'));
   });

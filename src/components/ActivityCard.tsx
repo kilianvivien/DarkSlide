@@ -11,7 +11,7 @@ const HIDE_AFTER_MS = 400;
 
 /** The activity worth showing: null for work too short to mention. */
 function useVisibleActivity(): Activity | null {
-  const activity = useActivity('export', 'sheet', 'dust', 'save');
+  const activity = useActivity('load', 'export', 'sheet', 'dust', 'save');
   const [last, setLast] = useState<Activity | null>(null);
   const [isUp, setIsUp] = useState(false);
   const isBusy = activity !== null;

@@ -238,6 +238,113 @@ describe('ImageWorkerClient', () => {
     client.terminate();
   });
 
+  describe('frames that are not in use', () => {
+    const base = { sample: { r: 104, g: 160, b: 132 }, source: 'frame-rebate' as const, confidence: 0.7, rejectedCandidates: 0, clamped: false };
+    const balance = { scaleR: 1.05, scaleG: 1, scaleB: 0.96, source: 'auto-histogram' as const };
+
+    /** A worker that knows which documents it holds and answers at once. */
+    async function openRoll(limit: number | null, names: string[], readAgain?: () => Promise<ArrayBuffer>) {
+      const { ImageWorkerClient } = await import('./imageWorkerClient');
+      const client = new ImageWorkerClient();
+      const worker = MockWorker.instances[0];
+      const held = new Set<string>();
+      const log: string[] = [];
+      let size = 10;
+      vi.spyOn(worker, 'postMessage').mockImplementation((message) => {
+        const { id, type, payload } = message as unknown as { id: string; type: string; payload: { documentId: string } };
+        const { documentId } = payload;
+        log.push(`${type}:${documentId}`);
+        let reply: unknown = {};
+        if (type === 'decode') {
+          held.add(documentId);
+          reply = { metadata: { id: documentId, name: documentId, width: size, height: size }, previewLevels: [], estimatedFilmBase: base, estimatedFilmBaseSample: base.sample, estimatedDensityBalance: balance };
+        } else if (type === 'dispose') {
+          held.delete(documentId);
+        } else if (!held.has(documentId)) {
+          queueMicrotask(() => worker.onmessage?.({ data: { id, ok: false, error: { code: 'WORKER_ERROR', message: 'The image document is no longer available.' } } } as MessageEvent));
+          return;
+        }
+        queueMicrotask(() => worker.onmessage?.({ data: { id, ok: true, payload: reply } } as MessageEvent));
+      });
+      client.trimResidentDocuments(limit);
+      for (const name of names) {
+        await client.decode({
+          documentId: name, buffer: new ArrayBuffer(8), fileName: name, size: 8,
+          ...(readAgain ? { mime: 'image/tiff' } : { mime: 'image/x-raw-ipc', nativeRawPath: `/${name}` }),
+        }, undefined, readAgain);
+      }
+      await flushAsyncWork(10);
+      return { client, held, log, rescanAt: (next: number) => { size = next; } };
+    }
+
+    it('keeps only the frames used last, and wakes one with the film base that was in use', async () => {
+      nativeState.invoke.mockResolvedValue(new ArrayBuffer(8));
+      const { client, held, log } = await openRoll(2, ['a', 'b', 'c', 'd']);
+      expect([...held]).toEqual(['c', 'd']);
+      expect(client.isAsleep('a')).toBe(true);
+      expect(client.isAsleep('d')).toBe(false);
+
+      log.length = 0;
+      await client.detectFrame('a');
+      await flushAsyncWork(10);
+      expect(log.slice(0, 3)).toEqual(['decode:a', 'apply-film-base-estimate:a', 'detect-frame:a']);
+      expect([...held].sort()).toEqual(['a', 'd']);
+      client.terminate();
+    });
+
+    it('never puts the frame on screen or one at work to sleep', async () => {
+      nativeState.invoke.mockResolvedValue(new ArrayBuffer(8));
+      const { client, held } = await openRoll(null, ['a', 'b', 'c']);
+      expect(held.size).toBe(3);
+      client.trimResidentDocuments(1, 'a');
+      await flushAsyncWork(10);
+      expect([...held]).toEqual(['a']);
+      await Promise.all([client.detectFrame('b'), client.detectFrame('c')]);
+      await flushAsyncWork(10);
+      expect([...held]).toEqual(['a']);
+      client.terminate();
+    });
+
+    it('reads a TIFF again without keeping a copy, and says so when it is gone', async () => {
+      const readAgain = vi.fn(async () => new ArrayBuffer(8));
+      const { client } = await openRoll(1, ['a.tif', 'b.tif'], readAgain);
+      expect(readAgain).not.toHaveBeenCalled();
+      await client.detectFrame('a.tif');
+      expect(readAgain).toHaveBeenCalledTimes(1);
+      readAgain.mockRejectedValueOnce(new Error('No such file'));
+      await expect(client.detectFrame('b.tif')).rejects.toThrow(/b\.tif can no longer be read.*edits are kept.*No such file/);
+      await expect(client.detectFrame('b.tif')).resolves.toBeDefined();
+      client.terminate();
+    });
+
+    it('refuses a file that was replaced by another scan', async () => {
+      nativeState.invoke.mockResolvedValue(new ArrayBuffer(8));
+      const { client, held, rescanAt } = await openRoll(1, ['a', 'b']);
+      rescanAt(20);
+      await expect(client.detectFrame('a')).rejects.toThrow('has changed since it was opened');
+      expect(held.has('a')).toBe(false);
+      client.terminate();
+    });
+
+    it('reads one file at a time and skips frames that were only clicked past', async () => {
+      const { client } = await openRoll(1, ['a', 'b', 'c', 'd']);
+      nativeState.invoke.mockReset();
+      let finishFirst: (buffer: ArrayBuffer) => void = () => undefined;
+      nativeState.invoke.mockImplementationOnce(() => new Promise((resolve) => { finishFirst = resolve; }));
+      nativeState.invoke.mockResolvedValue(new ArrayBuffer(8));
+      const passes = ['a', 'b', 'c'].map((documentId) => client.render({ ...createRenderPayload(), documentId }));
+      const [, skipped] = passes.map((pass) => pass.then(() => 'shown', (error: Error) => error.message));
+      await vi.waitFor(() => expect(nativeState.invoke).toHaveBeenCalledTimes(1));
+      void client.cancelActivePreviewRender('a');
+      void client.cancelActivePreviewRender('b');
+      finishFirst(new ArrayBuffer(8));
+      expect(await skipped).toContain('JOB_CANCELLED');
+      await passes[2];
+      expect(nativeState.invoke.mock.calls.map(([, args]) => (args as { path: string }).path)).toEqual(['/a', '/c']);
+      client.terminate();
+    });
+  });
+
   it('analyses a RAW edit from 1.3 on the pixels 1.3 decoded', async () => {
     const { ImageWorkerClient } = await import('./imageWorkerClient');
     const client = new ImageWorkerClient();

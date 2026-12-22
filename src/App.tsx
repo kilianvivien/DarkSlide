@@ -28,7 +28,7 @@ import { ImageWorkerClient } from './utils/imageWorkerClient';
 import { cubeLutSignature } from './utils/cubeLut';
 import { computeHighlightDensity, getTransformedDimensions } from './utils/imagePipeline';
 import { applyStabilizedFrameToTab, planRollFrames, RollFrameMeasurement } from './utils/rollCropStabilization';
-import { captureThumbnail, FilmstripThumbnail, getThumbnailKey } from './utils/filmstripThumbnails';
+import { captureFramePicture, captureThumbnail, FilmstripThumbnail, getThumbnailKey, readFramePicture } from './utils/filmstripThumbnails';
 import { applySelectionClick, FilmstripSelection, reconcileSelection } from './utils/filmstripSelection';
 import { mergeSyncedSettings } from './utils/settingsSync';
 import { FailedFrame, FrameExportProgress } from './components/ExportFramesControl';
@@ -221,6 +221,9 @@ export default function App() {
     captureThumbnail: boolean;
   } | null>(null);
   const [filmstripThumbnails, setFilmstripThumbnails] = useState<Record<string, FilmstripThumbnail>>({});
+  // The last picture of each frame, for frames that must load their file again.
+  const framePicturesRef = useRef(new Map<string, { picture: Blob; angle: number }>());
+  const drawnDocumentIdRef = useRef<string | null>(null);
   const currentPreviewImageDataRef = useRef<ImageData | null>(null);
   const previewRetryFrameRef = useRef<number | null>(null);
   const interactivePreviewFrameRef = useRef<number | null>(null);
@@ -971,12 +974,8 @@ export default function App() {
       return;
     }
 
-    void worker
-      .trimResidentDocuments(maxResidentDocs, activeTabId)
-      .then(() => refreshRenderBackendDiagnostics())
-      .catch(() => {
-        // Ignore resident-doc trimming failures and keep the editor responsive.
-      });
+    worker.trimResidentDocuments(maxResidentDocs, activeTabId);
+    void refreshRenderBackendDiagnostics();
   }, [activeTabId, maxResidentDocs, refreshRenderBackendDiagnostics, tabs.length]);
 
   useEffect(() => {
@@ -1135,6 +1134,17 @@ export default function App() {
     }
   }, []);
 
+  const keepFramePicture = useCallback((document: WorkspaceDocument, source: HTMLCanvasElement) => {
+    const { id, settings } = document;
+    const url = captureThumbnail(source);
+    if (!url) return;
+    setFilmstripThumbnails((current) => ({ ...current, [id]: { url, key: getThumbnailKey(document) } }));
+    void captureFramePicture(source).then((picture) => {
+      const isOpen = tabsRef.current.some((tab) => tab.id === id);
+      if (picture && isOpen) framePicturesRef.current.set(id, { picture, angle: settings.rotation + settings.levelAngle });
+    });
+  }, [tabsRef]);
+
   const flushPendingPreview = useCallback(function attemptPreviewDraw(attempt = 0) {
     const pendingPreview = pendingPreviewRef.current;
     if (!pendingPreview) {
@@ -1152,13 +1162,10 @@ export default function App() {
     const canvasDrawMs = drawPreview(pendingPreview.imageData, pendingPreview.imageBitmap);
     if (canvasDrawMs !== null) {
       pendingPreviewRef.current = null;
+      drawnDocumentIdRef.current = pendingPreview.documentId;
       if (pendingPreview.captureThumbnail && displayCanvasRef.current) {
-        const url = captureThumbnail(displayCanvasRef.current);
         const thumbnailDocument = tabsRef.current.find((tab) => tab.id === pendingPreview.documentId)?.document ?? null;
-        if (url && thumbnailDocument) {
-          const key = getThumbnailKey(thumbnailDocument);
-          setFilmstripThumbnails((current) => ({ ...current, [pendingPreview.documentId]: { url, key } }));
-        }
+        if (thumbnailDocument) keepFramePicture(thumbnailDocument, displayCanvasRef.current);
       }
       setRenderedPreviewAngle(pendingPreview.angle);
       setPreviewVisibility(true);
@@ -1189,7 +1196,24 @@ export default function App() {
     previewRetryFrameRef.current = window.requestAnimationFrame(() => {
       attemptPreviewDraw(attempt + 1);
     });
-  }, [drawPreview, setPreviewVisibility, tabsRef]);
+  }, [drawPreview, keepFramePicture, setPreviewVisibility, tabsRef]);
+
+  // Reading a scan again takes a second or two. Until then, show the frame as
+  // it last looked instead of the one that was open before.
+  useEffect(() => {
+    const kept = activeTabId ? framePicturesRef.current.get(activeTabId) : undefined;
+    if (!activeTabId || !kept || !workerClientRef.current?.isAsleep(activeTabId)) return undefined;
+    let isCurrent = true;
+    drawnDocumentIdRef.current = null;
+    void readFramePicture(kept.picture).then((picture) => {
+      if (!isCurrent || !picture || drawnDocumentIdRef.current === activeTabId) return;
+      drawPreview(picture, null);
+      setRenderedPreviewAngle(kept.angle);
+      setPreviewVisibility(true);
+      lastCompletedSettledRenderKeyRef.current = null;
+    }).catch(() => undefined);
+    return () => { isCurrent = false; };
+  }, [activeTabId, drawPreview, setPreviewVisibility]);
 
   useEffect(() => {
     if (!displayCanvasRef.current) {
@@ -1834,6 +1858,55 @@ export default function App() {
     ultraSmoothDragEnabled,
   ]);
 
+  /** How a frame converts with its own settings, preset, lab style and light source. */
+  const getDocumentLook = useCallback((document: WorkspaceDocument) => {
+    const profile = resolveDocumentProfile(document, profilesById, fallbackProfile);
+    const labStyle = document.labStyleId ? LAB_STYLE_PROFILES_MAP[document.labStyleId] ?? null : null;
+    return {
+      documentId: document.id,
+      settings: document.settings,
+      isColor: usesColorChannelPipeline(profile),
+      profileId: profile.id,
+      filmType: profile.filmType,
+      inputProfileId: getResolvedInputProfileId(document.source, document.colorManagement),
+      flareFloor: document.estimatedFlare,
+      lightSourceBias: lightSourceProfilesById.get(document.lightSourceId ?? 'auto')?.spectralBias ?? [1, 1, 1] as [number, number, number],
+      maskTuning: profile.maskTuning,
+      colorMatrix: profile.colorMatrix,
+      tonalCharacter: profile.tonalCharacter,
+      cubeLut: profile.lut ?? null,
+      labStyleToneCurve: labStyle?.toneCurve,
+      labStyleChannelCurves: labStyle?.channelCurves,
+      labTonalCharacterOverride: labStyle?.tonalCharacterOverride,
+      labSaturationBias: labStyle?.saturationBias ?? 0,
+      labTemperatureBias: labStyle?.temperatureBias ?? 0,
+    };
+  }, [fallbackProfile, lightSourceProfilesById, profilesById]);
+
+  // When several scans open in a row, each one leaves the screen before its
+  // first preview is ready, so its filmstrip picture is made on the way.
+  const pictureFrame = useCallback(async (document: WorkspaceDocument) => {
+    try {
+      const result = await workerClientRef.current?.render({
+        ...getDocumentLook(document),
+        estimatedDensityBalance: document.estimatedDensityBalance ?? null,
+        outputProfileId: document.colorManagement.outputProfileId,
+        revision: 0,
+        targetMaxDimension: 1024,
+        comparisonMode: 'processed',
+        background: true,
+      });
+      if (!result) return;
+      const canvas = window.document.createElement('canvas');
+      canvas.width = result.width;
+      canvas.height = result.height;
+      getCanvas2dContext(canvas)?.putImageData(normalizePreviewImageData(result.imageData, result.width, result.height), 0, 0);
+      keepFramePicture(document, canvas);
+    } catch {
+      // The frame still opens; its picture comes with its first preview.
+    }
+  }, [getDocumentLook, keepFramePicture]);
+
   const {
     importFile,
     handleSettingsChange,
@@ -1977,6 +2050,7 @@ export default function App() {
     getErrorCode,
     resolveRollId,
     getRollById,
+    pictureFrame,
   });
 
   const sessionRecovery = useSessionRecovery({ tabs, activeTabId, setActiveTabId, importFile, formatError: formatFullError });
@@ -2846,6 +2920,9 @@ export default function App() {
 
   // Drop thumbnails of closed frames.
   useEffect(() => {
+    for (const id of framePicturesRef.current.keys()) {
+      if (!tabIdsInOrder.includes(id)) framePicturesRef.current.delete(id);
+    }
     setFilmstripThumbnails((current) => {
       const stale = Object.keys(current).filter((id) => !tabIdsInOrder.includes(id));
       if (stale.length === 0) return current;
@@ -2961,36 +3038,17 @@ export default function App() {
       return null;
     }
 
-    const profile = resolveDocumentProfile(tab.document, profilesById, fallbackProfile);
-    const labStyle = tab.document.labStyleId ? LAB_STYLE_PROFILES_MAP[tab.document.labStyleId] ?? null : null;
-    const lightSourceBias = lightSourceProfilesById.get(tab.document.lightSourceId ?? 'auto')?.spectralBias ?? [1, 1, 1];
     const result = await worker.export({
-      documentId,
-      settings: tab.document.settings,
-      isColor: usesColorChannelPipeline(profile),
-      profileId: profile.id,
-      filmType: profile.filmType,
-      inputProfileId: getResolvedInputProfileId(tab.document.source, tab.document.colorManagement),
+      ...getDocumentLook(tab.document),
       outputProfileId: (optionsOverride ?? tab.document.exportOptions).outputProfileId,
       options: optionsOverride
         ? { ...optionsOverride, filenameBase: tab.document.exportOptions.filenameBase }
         : tab.document.exportOptions,
       sourceExif: tab.document.source.exif,
-      flareFloor: tab.document.estimatedFlare,
-      lightSourceBias,
-      maskTuning: profile.maskTuning,
-      colorMatrix: profile.colorMatrix,
-      tonalCharacter: profile.tonalCharacter,
-      cubeLut: profile.lut ?? null,
-      labStyleToneCurve: labStyle?.toneCurve,
-      labStyleChannelCurves: labStyle?.channelCurves,
-      labTonalCharacterOverride: labStyle?.tonalCharacterOverride,
-      labSaturationBias: labStyle?.saturationBias ?? 0,
-      labTemperatureBias: labStyle?.temperatureBias ?? 0,
       highlightDensityEstimate: tab.document.histogram ? computeHighlightDensity(tab.document.histogram) : 0,
     });
     return { result, worker, tab };
-  }, [fallbackProfile, lightSourceProfilesById, profilesById, tabsRef]);
+  }, [getDocumentLook, tabsRef]);
 
   // Exports several frames, each with its own look, using the output settings
   // of the frame being edited (the Export panel). Unlike Convert Files, no

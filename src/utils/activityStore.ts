@@ -2,7 +2,7 @@
 // export panels. Same shape as toastStore: any code can start an activity and
 // components subscribe.
 
-export type ActivityKind = 'open' | 'export' | 'sheet' | 'dust' | 'save';
+export type ActivityKind = 'open' | 'load' | 'export' | 'sheet' | 'dust' | 'save';
 
 /** A step in plain words and how far along the whole activity is, 0 to 1. */
 export type ProgressReport = (step: string, fraction?: number | null) => void;

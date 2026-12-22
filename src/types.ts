@@ -595,6 +595,8 @@ export interface RenderRequest {
   revision: number;
   targetMaxDimension: number;
   comparisonMode: 'processed' | 'original';
+  /** A picture for the filmstrip: neither replaces the preview on screen nor is replaced by it. */
+  background?: boolean;
   previewMode?: PreviewMode;
   interactionQuality?: InteractionQuality | null;
   histogramMode?: HistogramMode;

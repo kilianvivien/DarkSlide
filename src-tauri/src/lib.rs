@@ -1,6 +1,8 @@
 
 mod file_access;
 mod film_demosaic;
+#[cfg(target_os = "macos")]
+mod large_buffers;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,6 +25,10 @@ use tauri_plugin_fs::FsExt;
 #[cfg(target_os = "macos")]
 use tauri::RunEvent;
 
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOCATOR: large_buffers::ReturnLargeBuffers = large_buffers::ReturnLargeBuffers;
+
 const GITHUB_REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
 // Binary RAW transport. JSON-encoding every 16-bit sample made a 24 MP RAW
@@ -44,8 +50,9 @@ const GITHUB_REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
 const RAW_IPC_MAGIC: &[u8; 8] = b"DSRIPC01";
 const RAW_IPC_VERSION: u16 = 2;
 const RAW_IPC_HEADER_BYTES: usize = 68;
-// Full-size RAW buffers are large; bound how many are developed at once.
-const RAW_DECODE_CONCURRENCY: usize = 2;
+// Developing a RAW takes about 1 GB and already uses every core, so a second
+// one at the same time costs memory without saving time.
+const RAW_DECODE_CONCURRENCY: usize = 1;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

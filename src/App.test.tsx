@@ -38,7 +38,7 @@ const workerState = vi.hoisted(() => ({
   legacyAnalysis: vi.fn(),
   disposeDocument: vi.fn(async () => ({ disposed: true })),
   evictPreviews: vi.fn(async () => ({ evicted: true })),
-  trimResidentDocuments: vi.fn(async () => ({ evicted: true })),
+  trimResidentDocuments: vi.fn(),
   cancelActivePreviewRender: vi.fn(async () => undefined),
   noteCoalescedPreviewRequest: vi.fn(),
   preparePreviewBitmap: vi.fn(),
@@ -531,6 +531,10 @@ vi.mock('./utils/imageWorkerClient', () => ({
 
     evictPreviews(...args: Parameters<typeof workerState.evictPreviews>) {
       return workerState.evictPreviews(...args);
+    }
+
+    isAsleep() {
+      return false;
     }
 
     trimResidentDocuments(...args: Parameters<typeof workerState.trimResidentDocuments>) {
@@ -4220,14 +4224,18 @@ describe('App import and preview pipeline', () => {
     expect(frames[0]).toHaveAttribute('aria-current', 'true');
   });
 
-  it('imports a folder up to the open-frame limit and says what was left out', async () => {
+  it('imports a folder up to the open-frame limit, pictures every frame and says what was left out', async () => {
     fileBridgeState.isDesktopShell.mockReturnValue(true);
-    fileBridgeState.openImageFolder.mockResolvedValue(Array.from({ length: 10 }, (_, index) => ({
+    fileBridgeState.openImageFolder.mockResolvedValue(Array.from({ length: 42 }, (_, index) => ({
       file: createFile(`frame-${String(index + 1).padStart(2, '0')}.tiff`, 'image/tiff'),
       path: `/scans/frame-${index + 1}.tiff`,
       size: 12,
     })));
-    workerState.decode.mockResolvedValue(createDecodedImage(64, 48));
+    // A real scan takes a moment, so the interface updates in between.
+    workerState.decode.mockImplementation(async () => {
+      await new Promise((resolve) => { window.setTimeout(resolve, 1); });
+      return createDecodedImage(64, 48);
+    });
     workerState.render.mockImplementation(async (payload: { documentId: string; revision: number }) => (
       createRenderResult(payload.documentId, payload.revision, 64, 48)
     ));
@@ -4246,17 +4254,21 @@ describe('App import and preview pipeline', () => {
     });
     await flushMicrotasks();
 
-    expect(workerState.decode).toHaveBeenCalledTimes(8);
-    expect(screen.getAllByRole('button', { name: /^Frame \d+:/ })).toHaveLength(8);
-    // The last import settles after its first render.
-    for (let step = 0; step < 5; step += 1) {
+    // Each import settles after its first render.
+    for (let step = 0; step < 60; step += 1) {
       await act(async () => {
         vi.runOnlyPendingTimers();
       });
       await flushMicrotasks();
     }
+    expect(workerState.decode).toHaveBeenCalledTimes(40);
+    expect(screen.getAllByRole('button', { name: /^Frame \d+:/ })).toHaveLength(40);
+    const pictured = workerState.render.mock.calls.flatMap(([payload]) => (
+      (payload as { background?: boolean; documentId: string }).background ? [payload.documentId] : []
+    ));
+    expect(new Set(pictured).size).toBe(40);
     unsubscribe();
-    expect(toastTitles).toContain('Opened the first 8 of 10 scans');
+    expect(toastTitles).toContain('Opened the first 40 of 42 scans');
   });
 
   it('opens files through the native dialog when running in the desktop shell', async () => {

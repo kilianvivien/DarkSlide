@@ -13,7 +13,6 @@ import {
   ColorProfileId,
   ColorMatrix,
   CancelTileJobRequest,
-  ContactSheetRequest,
   ContactSheetResult,
   ConversionAnalysisRequest,
   ConversionAnalysis,
@@ -102,6 +101,9 @@ import { usesColorChannelPipeline } from './pipelineIntent';
 import { encodeExportRaster } from './exportEncoder';
 import {
   WorkerError,
+  ContactSheetCellRequest,
+  ContactSheetCellResult,
+  ContactSheetLayoutRequest,
   LegacyAnalysisPayload,
   WorkerMessage,
   WorkerProgress,
@@ -1050,39 +1052,8 @@ function evictDocumentPreviews(documentId: string) {
   return true;
 }
 
-function handleEvictPreviews(payload: { documentId?: string | null; preserveDocumentId?: string | null; maxResidentDocuments?: number | null }) {
-  if (payload.documentId) {
-    evictDocumentPreviews(payload.documentId);
-    return { evicted: true } as const;
-  }
-
-  if (payload.maxResidentDocuments === null || payload.maxResidentDocuments === undefined) {
-    return { evicted: true } as const;
-  }
-
-  const keepLimit = Math.max(1, payload.maxResidentDocuments);
-  const preserveDocumentId = payload.preserveDocumentId ?? null;
-  const sortedDocuments = Array.from(documents.entries())
-    .sort(([, left], [, right]) => right.lastAccessedAt - left.lastAccessedAt);
-
-  const keepIds = new Set<string>();
-  if (preserveDocumentId && documents.has(preserveDocumentId)) {
-    keepIds.add(preserveDocumentId);
-  }
-
-  for (const [documentId] of sortedDocuments) {
-    if (keepIds.size >= keepLimit) {
-      break;
-    }
-    keepIds.add(documentId);
-  }
-
-  for (const [documentId] of sortedDocuments) {
-    if (!keepIds.has(documentId)) {
-      evictDocumentPreviews(documentId);
-    }
-  }
-
+function handleEvictPreviews(payload: { documentId: string }) {
+  evictDocumentPreviews(payload.documentId);
   return { evicted: true } as const;
 }
 
@@ -2254,9 +2225,90 @@ async function handleExport(payload: ExportRequest, report: ProgressReport) {
   } satisfies ExportResult;
 }
 
-async function handleContactSheet(payload: ContactSheetRequest, report: ProgressReport) {
+/** One frame of the sheet. Separate requests let a roll load frame by frame. */
+function handleContactSheetCell(payload: ContactSheetCellRequest): ContactSheetCellResult {
+  const { documentId, cellMaxDimension, outputProfileId, settings, profile, colorManagement } = payload;
+  const document = getStoredDocument(documentId);
+  const level = selectPreviewLevel(
+    document.previews.map((preview) => preview.level),
+    cellMaxDimension,
+  );
+  const preview = document.previews.find((candidate) => candidate.level.id === level.id) ?? document.previews[document.previews.length - 1];
+  const previewSource = createDustRemovedCanvas(preview.canvas, settings);
+  const transformed = renderTransformedCanvas(previewSource, settings);
+  if (previewSource !== preview.canvas) {
+    releaseCanvas(previewSource);
+  }
+  const sourceContext = transformed.canvas.getContext('2d', { willReadFrequently: true });
+  if (!sourceContext) {
+    throw new Error('Could not render contact sheet cell.');
+  }
+
+  const imageData = sourceContext.getImageData(0, 0, transformed.width, transformed.height);
+  const cellInputProfileId = resolveStoredInputProfileId(document, colorManagement?.inputMode ?? 'auto', colorManagement?.inputProfileId ?? 'srgb');
+  const cellAnalysisArgs = {
+    settings,
+    isColor: usesColorChannelPipeline(profile),
+    profileId: profile.id,
+    filmType: profile.filmType ?? 'negative',
+    inputProfileId: cellInputProfileId,
+    outputProfileId,
+    lightSourceBias: payload.lightSourceBias ?? [1, 1, 1] as [number, number, number],
+    flareFloor: payload.flareFloor ?? null,
+    maskTuning: profile.maskTuning,
+    colorMatrix: composeCameraColorMatrix(profile.colorMatrix, document.cameraColorMatrix),
+    tonalCharacter: profile.tonalCharacter,
+    cubeLut: profile.lut ?? null,
+    labStyleToneCurve: payload.labStyleToneCurve,
+    labStyleChannelCurves: payload.labStyleChannelCurves,
+    labTonalCharacterOverride: payload.labTonalCharacterOverride,
+    labSaturationBias: payload.labSaturationBias ?? 0,
+    labTemperatureBias: payload.labTemperatureBias ?? 0,
+  };
+  const residualBaseOffset = getPinnedResidualBaseOffset(
+    document,
+    settings,
+    cellAnalysisArgs.isColor,
+    cellAnalysisArgs.filmType,
+    cellInputProfileId,
+    outputProfileId,
+    cellAnalysisArgs.lightSourceBias,
+    cellAnalysisArgs.flareFloor,
+    profile.id,
+  );
+  const cellHighlightDensity = getPinnedHighlightDensity(document, cellAnalysisArgs, residualBaseOffset);
+  processImageData(
+    imageData,
+    settings,
+    cellAnalysisArgs.isColor,
+    'processed',
+    profile.maskTuning,
+    cellAnalysisArgs.colorMatrix,
+    profile.tonalCharacter,
+    payload.labStyleToneCurve,
+    payload.labStyleChannelCurves,
+    payload.labTonalCharacterOverride,
+    payload.labSaturationBias ?? 0,
+    payload.labTemperatureBias ?? 0,
+    cellHighlightDensity,
+    cellInputProfileId,
+    outputProfileId,
+    profile.id,
+    profile.filmType ?? 'negative',
+    residualBaseOffset,
+    payload.flareFloor ?? null,
+    payload.lightSourceBias ?? [1, 1, 1],
+    document.estimatedFilmBase,
+    document.estimatedDensityBalance,
+    profile.lut ?? null,
+  );
+
+  return { imageData };
+}
+
+async function handleContactSheet(payload: ContactSheetLayoutRequest, report: ProgressReport) {
   const columns = clamp(Math.round(payload.columns), 1, 8);
-  const rows = Math.max(1, Math.ceil(payload.cells.length / columns));
+  const rows = Math.max(1, Math.ceil(payload.images.length / columns));
   const captionHeight = payload.showCaptions ? payload.captionFontSize + 8 : 0;
   const totalWidth = columns * payload.cellMaxDimension + (columns + 1) * payload.margin;
   const totalHeight = rows * (payload.cellMaxDimension + captionHeight) + (rows + 1) * payload.margin;
@@ -2273,87 +2325,7 @@ async function handleContactSheet(payload: ContactSheetRequest, report: Progress
   context.font = `${payload.captionFontSize}px monospace`;
   context.fillStyle = payload.backgroundColor[0] + payload.backgroundColor[1] + payload.backgroundColor[2] > 382 ? '#111111' : '#f4f4f5';
 
-  for (let index = 0; index < payload.cells.length; index += 1) {
-    report(`Placing frame ${index + 1} of ${payload.cells.length}`, (index / payload.cells.length) * 0.9);
-    const cell = payload.cells[index];
-    const settings = payload.settingsPerCell[index];
-    const profile = payload.profilePerCell[index];
-    const document = getStoredDocument(cell.documentId);
-    const colorManagement = payload.colorManagementPerCell[index];
-    const level = selectPreviewLevel(
-      document.previews.map((preview) => preview.level),
-      payload.cellMaxDimension,
-    );
-    const preview = document.previews.find((candidate) => candidate.level.id === level.id) ?? document.previews[document.previews.length - 1];
-    const previewSource = createDustRemovedCanvas(preview.canvas, settings);
-    const transformed = renderTransformedCanvas(previewSource, settings);
-    if (previewSource !== preview.canvas) {
-      releaseCanvas(previewSource);
-    }
-    const sourceContext = transformed.canvas.getContext('2d', { willReadFrequently: true });
-    if (!sourceContext) {
-      throw new Error('Could not render contact sheet cell.');
-    }
-
-    const imageData = sourceContext.getImageData(0, 0, transformed.width, transformed.height);
-    const cellInputProfileId = resolveStoredInputProfileId(document, colorManagement?.inputMode ?? 'auto', colorManagement?.inputProfileId ?? 'srgb');
-    const cellAnalysisArgs = {
-      settings,
-      isColor: usesColorChannelPipeline(profile),
-      profileId: profile.id,
-      filmType: profile.filmType ?? 'negative',
-      inputProfileId: cellInputProfileId,
-      outputProfileId: payload.exportOptions.outputProfileId,
-      lightSourceBias: payload.lightSourceBiasPerCell?.[index] ?? [1, 1, 1] as [number, number, number],
-      flareFloor: payload.flareFloorPerCell?.[index] ?? null,
-      maskTuning: profile.maskTuning,
-      colorMatrix: composeCameraColorMatrix(profile.colorMatrix, document.cameraColorMatrix),
-      tonalCharacter: profile.tonalCharacter,
-      cubeLut: profile.lut ?? null,
-      labStyleToneCurve: payload.labStyleToneCurvePerCell?.[index],
-      labStyleChannelCurves: payload.labStyleChannelCurvesPerCell?.[index],
-      labTonalCharacterOverride: payload.labTonalCharacterOverridePerCell?.[index],
-      labSaturationBias: payload.labSaturationBiasPerCell?.[index] ?? 0,
-      labTemperatureBias: payload.labTemperatureBiasPerCell?.[index] ?? 0,
-    };
-    const residualBaseOffset = getPinnedResidualBaseOffset(
-      document,
-      settings,
-      cellAnalysisArgs.isColor,
-      cellAnalysisArgs.filmType,
-      cellInputProfileId,
-      payload.exportOptions.outputProfileId,
-      cellAnalysisArgs.lightSourceBias,
-      cellAnalysisArgs.flareFloor,
-      profile.id,
-    );
-    const cellHighlightDensity = getPinnedHighlightDensity(document, cellAnalysisArgs, residualBaseOffset);
-    processImageData(
-      imageData,
-      settings,
-      cellAnalysisArgs.isColor,
-      'processed',
-      profile.maskTuning,
-      cellAnalysisArgs.colorMatrix,
-      profile.tonalCharacter,
-      payload.labStyleToneCurvePerCell?.[index],
-      payload.labStyleChannelCurvesPerCell?.[index],
-      payload.labTonalCharacterOverridePerCell?.[index],
-      payload.labSaturationBiasPerCell?.[index] ?? 0,
-      payload.labTemperatureBiasPerCell?.[index] ?? 0,
-      cellHighlightDensity,
-      cellInputProfileId,
-      payload.exportOptions.outputProfileId,
-      profile.id,
-      profile.filmType ?? 'negative',
-      residualBaseOffset,
-      payload.flareFloorPerCell?.[index] ?? null,
-      payload.lightSourceBiasPerCell?.[index] ?? [1, 1, 1],
-      document.estimatedFilmBase,
-      document.estimatedDensityBalance,
-      profile.lut ?? null,
-    );
-
+  for (const [index, imageData] of payload.images.entries()) {
     const col = index % columns;
     const row = Math.floor(index / columns);
     const cellX = payload.margin + col * (payload.cellMaxDimension + payload.margin);
@@ -2374,7 +2346,7 @@ async function handleContactSheet(payload: ContactSheetRequest, report: Progress
 
     if (payload.showCaptions) {
       context.fillText(
-        cell.label,
+        payload.labels[index],
         cellX + payload.cellMaxDimension / 2,
         cellY + payload.cellMaxDimension + 8,
         payload.cellMaxDimension,
@@ -2382,7 +2354,7 @@ async function handleContactSheet(payload: ContactSheetRequest, report: Progress
     }
   }
 
-  report(`Writing the ${FORMAT_NAMES[payload.exportOptions.format]} file`, 0.9);
+  report(`Writing the ${FORMAT_NAMES[payload.exportOptions.format]} file`, 0);
   const blob = await canvas.convertToBlob({
     type: payload.exportOptions.format,
     quality: payload.exportOptions.format === 'image/png' ? undefined : payload.exportOptions.quality,
@@ -2468,6 +2440,11 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
         try { reply(request, await handleExport(request.payload, reportTo(request))); }
         finally { recycleImageKernels(); }
         return;
+      case 'contact-sheet-cell': {
+        const result = handleContactSheetCell(request.payload);
+        reply(request, result, [result.imageData.data.buffer]);
+        return;
+      }
       case 'contact-sheet':
         reply(request, await handleContactSheet(request.payload, reportTo(request)));
         return;

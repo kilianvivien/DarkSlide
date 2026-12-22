@@ -28,7 +28,7 @@ import { addRecentFile } from '../utils/recentFilesStore';
 import { getFileExtension, sanitizeFilenameBase } from '../utils/imagePipeline';
 import { refitTone, withCameraRawChannelGains, withStartupTone } from '../utils/presetRecipe';
 import { AUTO_APPLY_NONE_PRESET_ID, loadPreferences } from '../utils/preferenceStore';
-import { confirmRestoreSidecar, isDesktopShell, readSidecars } from '../utils/fileBridge';
+import { confirmRestoreSidecar, isDesktopShell, openImageFileByPath, readSidecars } from '../utils/fileBridge';
 import {
   buildRawInitialSettings,
   createRawImportProfile,
@@ -86,6 +86,8 @@ type UseFileImportOptions = {
   setTransientNotice: (notice: TransientNoticeState) => void;
   resolveRollId?: (nativePath: string | null | undefined, fileName: string) => string | null;
   getRollById?: (rollId: string | null) => Roll | null;
+  /** Makes the filmstrip picture of a frame that another one is about to replace on screen. */
+  pictureFrame?: (document: WorkspaceDocument) => Promise<void>;
 };
 
 const RAW_GENERIC_PROFILE_ID = 'generic-color';
@@ -111,7 +113,7 @@ function notifyRawCaptureIssues(
     pushToast({
       level: 'warning',
       title: 'Film base is clipped',
-      message: `${fileName}: the clear film base reaches the sensor's limit, so colours can't be measured accurately. Lower the scan exposure.`,
+      message: `${fileName}: the clear film base reaches the sensor's limit, so this frame can't be measured accurately. Lower the scan exposure.`,
     });
   }
 }
@@ -179,6 +181,7 @@ export function useFileImport({
   setTransientNotice,
   resolveRollId,
   getRollById,
+  pictureFrame,
 }: UseFileImportOptions) {
   const importSessionRef = useRef(0);
   const ignoredSidecarsRef = useRef(new Set<string>());
@@ -470,6 +473,12 @@ export function useFileImport({
           throw rawError;
         }
       } else {
+        // A desktop file is read again from its path; the browser keeps the `File`.
+        const readSource = async () => (
+          nativePath && isDesktopShell()
+            ? (await openImageFileByPath(nativePath))!.file.arrayBuffer()
+            : file.arrayBuffer()
+        );
         const buffer = await file.arrayBuffer();
         if (importSession !== importSessionRef.current || activeDocumentIdRef.current !== documentId) {
           appendDiagnostic({
@@ -492,7 +501,7 @@ export function useFileImport({
           mime: file.type || 'application/octet-stream',
           size: sourceFileSize,
           displayScaleFactor,
-        }, report);
+        }, report, readSource);
         report('Preparing the first preview', 0.95);
 
         const rotationFromMetadata = rotationFromExifOrientation(decoded.metadata.exif?.orientation);
@@ -644,7 +653,9 @@ export function useFileImport({
           estimatedDensityBalance: saved.edit.estimatedDensityBalance ?? null,
         });
       }
-      tabsApi.replaceDocument(documentId, saved ? applySavedEdit(nextDocument, saved.edit) : nextDocument);
+      const openedDocument = saved ? applySavedEdit(nextDocument, saved.edit) : nextDocument;
+      tabsApi.replaceDocument(documentId, openedDocument);
+      if (position) await pictureFrame?.(openedDocument);
 
       if (decoded.metadata.unsupportedColorProfileName) {
         setTransientNotice({
@@ -727,6 +738,7 @@ export function useFileImport({
     workerClientRef,
     getRollById,
     resolveRollId,
+    pictureFrame,
   ]);
 
   return {

@@ -182,3 +182,31 @@ the full gain is about 1.6 s larger.
   interface thread.
 - The worker reports its steps while it works. The app shows them with a real
   progress bar, and a request that still reports no longer times out.
+
+## Opening a whole roll
+
+36 RAW files of 24 MP opened together in the desktop app, on a 24 GB Mac.
+Figures are `footprint` values. The old combined values are sums per process,
+and peaks of different processes need not fall at the same moment.
+
+| | Before | After |
+| --- | ---: | ---: |
+| Rust process, settled / peak | 5.9 / 8.3 GB | 0.06 / 1.0 GB |
+| Web content, settled / peak | 6.1 / 7.7 GB | 1.8 / 2.7 GB |
+| All together, settled | about 12 GB | about 2 GB |
+| All together, highest moment | not measured | about 3.6 GB |
+| Frames that stay open | 8 | 40 |
+
+- Only the last frames used keep their full-size pixels (3 by default, the
+  "Memory Usage" setting). The others sleep: they keep their edits, analysis and
+  a small picture, and read their file again when needed. Waking a frame takes
+  about 0.7 s, and its kept picture shows at once. The stored film base and
+  balance are applied again, never measured again. Preview, 16-bit TIFF and
+  8-bit PNG were identical before and after sleeping, with crop, tilt and repair.
+- The content security policy did not allow Tauri's own `ipc:` address. Tauri
+  then silently sent every RAW as text, about 512 MB for each file, with copies
+  on both sides. `connect-src` now allows it, and a test guards the setting.
+- macOS kept large freed buffers inside the Rust process. Buffers of 1 MB and
+  more now go straight back to the system (`large_buffers.rs`).
+- One RAW is decoded at a time. A decode already uses every core.
+- A contact sheet converts its frames one by one.
