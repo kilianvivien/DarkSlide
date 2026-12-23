@@ -718,7 +718,7 @@ export class ImageWorkerClient {
       if (payload.nativeRawPath) {
         const { invoke } = await import('@tauri-apps/api/core');
         payload.buffer = normalizeRawIpcBuffer(await invoke<unknown>('decode_raw_binary', { path: payload.nativeRawPath, recover: true }));
-        payload.rawOverview = await readOverviewNatively(payload.nativeRawPath, payload.buffer, payload.rawFlatField ?? null);
+        payload.rawOverview = await readOverviewNatively(payload.nativeRawPath, payload.buffer, payload.rawFlatField ?? null, 2048);
       } else {
         payload.buffer = await cached.readAgain!();
       }
@@ -731,6 +731,12 @@ export class ImageWorkerClient {
 
   private async loadDocumentAgain(documentId: string, cached: CachedDecodeRequest, report: ProgressReport) {
     const payload = await this.readSourceAgain(cached);
+    // A native wake has already checked file identity. Reuse its calibration
+    // and rebuild the 4096 display level only if the viewport asks for it.
+    const known = this.documentCalibration.get(documentId);
+    if (payload.rawOverview && known?.estimatedFilmBase) {
+      payload.rawCalibration = { estimatedFilmBase: known.estimatedFilmBase, estimatedDensityBalance: known.estimatedDensityBalance };
+    }
     // Closed while its file was being read.
     if (this.decodeCache.get(documentId) !== cached) throw new Error(MISSING_DOCUMENT_MESSAGE);
     const decoded = await this.request<DecodedImage>('decode', payload, decodeTransfer(payload), report);
@@ -786,7 +792,7 @@ export class ImageWorkerClient {
     return !cached.asleep && cached.workerEpoch === this.workerEpoch;
   }
 
-  /** Whether showing this document first has to read its file again. */
+  /** Only request speculative work while the foreground is idle. */
   async warmScan(path: string) {
     if (!isDesktopShell() || this.isTerminated || this.pending.size || this.exportDepth || this.documentRecovery.size) return;
     try {

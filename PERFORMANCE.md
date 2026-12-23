@@ -11,12 +11,23 @@ The lockfiles are part of the change; image 0.25 and UTIF 3.1 remain in place.
   It avoids the old metadata analyzer's dummy decode and whole-file hash.
   Camera-native encoding uses Rayon; little-endian IPC packing copies contiguous
   u16 bytes without serializing individual samples.
-- The image worker receives the native RAW payload, performs flat-field correction,
-  builds the preview, estimates film base and startup exposure, and keeps the
-  original 16-bit samples. The React thread no longer scans all RAW pixels.
-  Recovery retains a path and correction snapshot rather than a second full
-  pixel buffer, and coalesces concurrent reopen requests. Native byte responses
-  are normalized; WebKit buffers that cannot transfer have a clone fallback.
+- On desktop, ordinary RAW imports send a 68-byte header, reduced previews,
+  sampled pixels and a scanner trace. Rust retains the original scan in a
+  300 MiB least-recently-used cache. One larger scan can occupy it alone.
+  A sleeping frame retains its path and correction snapshot. Reads check
+  file size and modification time before reusing the scan.
+- At full resolution the worker requests a turned rectangle for the screen,
+  GPU export tiles, pickers and dust review. Levelling and 8-bit repairs
+  still use a temporary RGBA canvas to match WebKit interpolation, alpha and
+  repair order. Resized and LUT-based high-depth exports receive transformed
+  float rows in bands of at most 256 before worker conversion.
+- The full RAW transport remains available for calibration, legacy analysis,
+  missing native measurements, scans up to 2048 pixels on the long side and
+  scans over the 60 MP worker high-depth limit. An unavailable native command
+  can also trigger a worker fallback.
+- Without WebGPU the desktop worker sends RGBA previews and a conversion
+  recipe to the native Rust kernel. It applies the byte-based spatial filters
+  and measures the histogram after conversion.
 - Rust WebAssembly kernels handle high-depth geometry, per-pixel conversion,
   and flat-field correction inside the worker. Built-in profiles use the kernels;
   parsed ICC curves and cube LUTs retain the TypeScript reference path.
@@ -55,6 +66,33 @@ The minaret TIFF still benefits from manual white balance and tone corrections.
 Its rendered 8-bit source cannot be expected to match the camera-native NEF
 exactly. This change does not apply a scan-specific color preset or claim to
 recover data clipped while the TIFF was created.
+
+## Desktop RAW engine, 1.4.0
+
+Measured on the development Mac in a separate Tauri build. The baseline was
+`da2f4ac`. Each trial exported eight 24 MP negatives twice with automatic
+crop and dust repair to 16-bit TIFF. Memory is the combined peak across the
+app and WebKit. All 16 files matched byte for byte.
+
+| Trial | Two passes | Peak MB |
+| --- | ---: | ---: |
+| Baseline | 15.97 s | 2035 |
+| Header and overview | 14.74 s | 1469 |
+| One decode ahead, all preview levels | 11.68 s | 1662 |
+| One decode ahead, only batch analysis levels | 10.83 s | 1448 |
+
+A repeat with the final region and recovery changes took 11.36 seconds and
+peaked at 1558 MB. The last trial transfers only the 512 and 1024 levels for files without an
+open tab. Normal tabs retain the display pyramid. The desktop comparison on
+one rotated, cropped frame covered levelled and unlevelled views, both
+pickers, both dust close-ups, legacy analysis, JPEG, 8-bit TIFF, resized
+16-bit TIFF and a LUT export. Each matched its own baseline with GPU
+rendering enabled and disabled. On six sleeping frames with the next scan decoded ahead, a 2048-pixel
+render took 189–209 ms when the worker repeated calibration and 87–106 ms
+when it reused the saved calibration. All six matched the preview, crop and
+dust results from before sleep. Timings cover the client render call after
+prefetch, excluding display presentation. A 36-frame run remains a separate
+release check.
 
 ## Measured results
 

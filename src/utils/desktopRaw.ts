@@ -47,7 +47,7 @@ export async function decodeDesktopRawForWorker(options: DesktopRawDecodeForWork
   const rawResult = decodeRawHeader(buffer);
   const rawFlatField = getActiveFlatFieldProfile();
   const rawFilmBase = await measureFilmBaseNatively(options.path, rawResult.width, rawResult.height, rawFlatField);
-  const rawOverview = await readOverviewNatively(options.path, buffer, rawFlatField, options.analysisOnly);
+  const rawOverview = await readOverviewNatively(options.path, buffer, rawFlatField, options.analysisOnly ? 1024 : Infinity);
 
   return {
     rawResult,

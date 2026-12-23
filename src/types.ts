@@ -609,6 +609,8 @@ export interface DecodeRequest {
   rawFilmBase?: import('./utils/filmBaseFinder').FilmBaseMeasure | null;
   /** From the desktop engine. Missing when the worker has to read the scan itself. */
   rawOverview?: import('./utils/rawOverview').RawOverview;
+  /** Already measured for this file, including edits made while it slept. */
+  rawCalibration?: Pick<ApplyFilmBaseEstimateRequest, 'estimatedFilmBase' | 'estimatedDensityBalance'>;
 }
 
 export interface RenderRequest {

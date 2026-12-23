@@ -50,12 +50,12 @@ export async function measureFilmBaseNatively(path: string, width: number, heigh
 }
 
 /** What the import needs of a RAW decoded just before, `payload` being that decode. */
-export async function readOverviewNatively(path: string, payload: ArrayBuffer, flatField: FlatFieldProfile | null, analysisOnly = false): Promise<RawOverview | undefined> {
+export async function readOverviewNatively(path: string, payload: ArrayBuffer, flatField: FlatFieldProfile | null, maxDimension = Infinity): Promise<RawOverview | undefined> {
   try {
     const raw = decodeRawHeader(payload);
     // Larger scans keep no 16-bit data in the worker, which then uses its canvas.
     if (raw.width * raw.height > MAX_HIGH_DEPTH_RAW_PIXELS) return undefined;
-    const levels = getReducedPreviewSizes(raw.width, raw.height).filter(level => !analysisOnly || level.maxDimension <= 1024);
+    const levels = getReducedPreviewSizes(raw.width, raw.height).filter(level => level.maxDimension <= maxDimension);
     const { invoke } = await import('@tauri-apps/api/core');
     const request = packOverviewRequest(path, raw.width, raw.height, flatField, mirrorFromExifOrientation(raw.orientation), levels);
     const buffer = normalizeRawIpcBuffer(await invoke<unknown>('read_overview', request));

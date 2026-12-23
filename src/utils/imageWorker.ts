@@ -1565,7 +1565,7 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
         mirrorHorizontal: mirrorFromExifOrientation(header.orientation),
       };
     const preparedAt = performance.now();
-    const decoded = await handleDecode({ ...prepared, displayScaleFactor: payload.displayScaleFactor, rawOverview: payload.rawOverview }, report);
+    const decoded = await handleDecode({ ...prepared, displayScaleFactor: payload.displayScaleFactor, rawOverview: payload.rawOverview, rawCalibration: payload.rawCalibration }, report);
     if (payload.nativeRawPath) {
       getStoredDocument(payload.documentId).nativeSource = {
         path: payload.nativeRawPath,
@@ -1618,17 +1618,20 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
     const decoderColorProfileId = payload.declaredColorProfileId ?? getColorProfileIdFromName(payload.declaredColorProfileName);
     const sourceProfile = decoderColorProfileId ?? 'srgb';
     const samples = overview?.samples ?? (highDepthSource && sampleScan(highDepthSource.data, width, height, 3, 65535));
-    const priorDensityBalance = samples && rawEstimate
-      ? measureDensityBalance(samples, rawEstimate.sample, sourceProfile)
-      : canvas ? estimateCanvasDensityBalance(canvas, rawEstimate?.sample ?? null, sourceProfile) : null;
-    const guarded = guardFilmBaseAgainstCrush(rawEstimate, readSmallestPreview(previewStore), priorDensityBalance, sourceProfile);
-    const estimatedFilmBase = guarded.estimate;
+    const known = payload.rawCalibration;
+    let estimatedFilmBase = known?.estimatedFilmBase ?? null;
+    let estimatedDensityBalance = known?.estimatedDensityBalance ?? null;
+    if (!known) {
+      const priorDensityBalance = samples && rawEstimate
+        ? measureDensityBalance(samples, rawEstimate.sample, sourceProfile)
+        : canvas ? estimateCanvasDensityBalance(canvas, rawEstimate?.sample ?? null, sourceProfile) : null;
+      const guarded = guardFilmBaseAgainstCrush(rawEstimate, readSmallestPreview(previewStore), priorDensityBalance, sourceProfile);
+      estimatedFilmBase = guarded.estimate;
+      estimatedDensityBalance = payload.cameraColorMatrix
+        ? asCameraMeasuredBalance(guarded.densityBalance)
+        : guarded.densityBalance;
+    }
     const estimatedFilmBaseSample = estimatedFilmBase?.sample ?? null;
-    // Only a camera-native decode (it carries its camera matrix) is measured
-    // in the space where a measurement should beat the stock presets.
-    const estimatedDensityBalance = payload.cameraColorMatrix
-      ? asCameraMeasuredBalance(guarded.densityBalance)
-      : guarded.densityBalance;
     const metadata: SourceMetadata = {
       id: payload.documentId,
       name: payload.fileName,
@@ -1662,7 +1665,7 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
 
     return {
       metadata,
-      ...measureTone(samples ?? sampleGrid(imageData!.data, width, height, 4, 255), estimatedFilmBase, sourceProfile),
+      ...(known ? {} : measureTone(samples ?? sampleGrid(imageData!.data, width, height, 4, 255), estimatedFilmBase, sourceProfile)),
       previewLevels: [...previewStore.map((preview) => preview.level), ...(nativeOnly ? [sourceLevel(getStoredDocument(payload.documentId))] : [])],
       estimatedFlare,
       estimatedFilmBaseSample,

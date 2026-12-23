@@ -300,6 +300,22 @@ describe('ImageWorkerClient', () => {
       return { client, held, log, applied, rescanAt: (next: number) => { size = next; } };
     }
 
+    it('sends the stored calibration with a native overview after sleep', async () => {
+      const { rawIpcPayload } = await import('../test/rawIpcPayload');
+      const { getOverviewBytes } = await import('./rawOverview');
+      const header = rawIpcPayload({ width: 10, height: 10, data: new Array(300).fill(0) }).slice(0, 68);
+      nativeState.invoke.mockImplementation(async (command: string) => command === 'decode_raw_binary'
+        ? header : new ArrayBuffer(getOverviewBytes(10, 10, [])));
+      const { client } = await openRoll(1, ['a', 'b']);
+      await client.detectFrame('a');
+      expect(MockWorker.instances[0].postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'decode', payload: expect.objectContaining({
+          documentId: 'a', rawCalibration: { estimatedFilmBase: base, estimatedDensityBalance: balance },
+        }) }), expect.any(Array),
+      );
+      client.terminate();
+    });
+
     it('changes the film base of a sleeping frame without reading its file', async () => {
       nativeState.invoke.mockResolvedValue(new ArrayBuffer(8));
       const { client, log, applied } = await openRoll(1, ['a', 'b']);

@@ -162,3 +162,16 @@ The evaluator, schema, and much of this procedure were contributed by [tdurieux]
 `npm run bench -- <name>` measures film base detection and automatic dust on local scans listed in `bench/manifest.json`. The scans live in `Resources/Bench/scans`, outside git, so the command only works where they are present. It needs Rust to decode scans the first time. Reports go to `Resources/Bench/results/<name>/`.
 
 `npm run bench:speed` times the pipeline instead, on a synthetic negative, so it runs anywhere. See [PERFORMANCE.md](../PERFORMANCE.md).
+
+`npm run bench:analysis` compares film base, dust, overviews and a turned,
+mirrored, flat-field-corrected region on all cached scans. `npm run bench:export`
+checks four 16-bit export recipes per scan.
+
+`npm run bench:gpu` runs the production WGSL shader and the Rust WASM kernel
+in an isolated headless Chrome process using SwiftShader. It fails if WebGPU
+or WASM cannot run or any channel differs by more than one 8-bit code. It
+covers original, colour and monochrome output on 24 tiles of scattered
+samples. CI uses the checked-in fixture. With the 24 decoded scans available,
+`npm run bench:gpu -- --refresh` regenerates it. The fixture contains 256
+samples per scan in a deterministic order, so this check covers per-pixel
+conversion and does not assess spatial filters or hardware-specific drivers.
