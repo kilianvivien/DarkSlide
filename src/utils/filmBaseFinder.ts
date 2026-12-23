@@ -3,6 +3,10 @@
 // in long straight edges against the denser picture or the holder. Bare light
 // (past the end of the strip, or through sprocket holes) has the same shape
 // but sits a distinct step lighter than the clear film beside it.
+//
+// The desktop app measures RAWs with a Rust copy of this file,
+// src-tauri/src/film_base.rs. Change both together, then run
+// `npm run bench:analysis`.
 import type { FilmBaseEstimate } from '../types';
 
 const GRID_CELLS = 250;          // cells along the longer side
@@ -36,7 +40,8 @@ interface ClearFilm {
 // surroundings of the film outside it.
 export interface PixelBox { x: number; y: number; width: number; height: number }
 
-const LINEAR = Float32Array.from({ length: 65536 }, (_, i) => {
+/** The density of each 16-bit code. */
+export const FILM_DENSITY = Float32Array.from({ length: 65536 }, (_, i) => {
   const v = i / 65535;
   return -Math.log10(Math.max(1e-5, v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
 });
@@ -75,7 +80,7 @@ function buildGrid(pixels: ArrayLike<number>, width: number, height: number, str
         for (let x = gx * size; x < (gx + 1) * size; x += step) {
           const offset = (y * width + x) * stride;
           for (let c = 0; c < 3; c += 1) {
-            const value = LINEAR[Math.round(pixels[offset + c] * codeScale)];
+            const value = FILM_DENSITY[Math.round(pixels[offset + c] * codeScale)];
             sum[c] += value;
             squares[c] += value * value;
           }
@@ -304,21 +309,37 @@ function lightestTone(grid: Grid): { tone: Triple; trusted: boolean } | null {
   return { tone, trusted: spread > 2 * EDGE_STEP && lighter <= film * MAX_LIGHTER_SHARE };
 }
 
-export function findFilmBase(
+/** What the scan shows of the film base. The same as `Measure` in film_base.rs. */
+export type FilmBaseMeasure =
+  | { kind: 'clearFilm'; tone: Triple; edge: number; touchesBorder: boolean; passedOver: number }
+  | { kind: 'lightest'; tone: Triple; trusted: boolean };
+
+export function findFilmBase(...scan: Parameters<typeof measureFilmBase>): FilmBaseEstimate | null {
+  return toFilmBaseEstimate(measureFilmBase(...scan));
+}
+
+export function measureFilmBase(
   pixels: ArrayLike<number>,
   width: number,
   height: number,
   stride: 3 | 4,
   codeScale: number, // to 0..65535
   picture: PixelBox | null = null,
-): FilmBaseEstimate | null {
+): FilmBaseMeasure | null {
   if (width < 8 || height < 8 || pixels.length < width * height * stride) return null;
   const grid = buildGrid(pixels, width, height, stride, codeScale, picture);
-  const toSample = (tone: Triple) => ({ r: densityToCode(tone[0]), g: densityToCode(tone[1]), b: densityToCode(tone[2]) });
   const film = findClearFilm(grid);
-  if (film) {
+  if (film) return { kind: 'clearFilm', tone: film.tone, edge: film.edge, touchesBorder: film.touchesBorder, passedOver: film.passedOver };
+  const lightest = lightestTone(grid);
+  return lightest && { kind: 'lightest', ...lightest };
+}
+
+export function toFilmBaseEstimate(film: FilmBaseMeasure | null): FilmBaseEstimate | null {
+  if (!film) return null;
+  const sample = { r: densityToCode(film.tone[0]), g: densityToCode(film.tone[1]), b: densityToCode(film.tone[2]) };
+  if (film.kind === 'clearFilm') {
     return {
-      sample: toSample(film.tone),
+      sample,
       source: film.touchesBorder ? 'outer-border' : 'frame-rebate',
       // From 0.7 at the weakest accepted edge to 1 for an unbroken one.
       confidence: 0.7 + 0.3 * ((film.edge - MIN_EDGE) / (1 - MIN_EDGE)),
@@ -326,12 +347,10 @@ export function findFilmBase(
       clamped: false,
     };
   }
-  const lightest = lightestTone(grid);
-  if (!lightest) return null;
   return {
-    sample: toSample(lightest.tone),
-    source: lightest.trusted ? 'in-frame' : 'low-confidence',
-    confidence: lightest.trusted ? UNKNOWN_CONFIDENCE : 0,
+    sample,
+    source: film.trusted ? 'in-frame' : 'low-confidence',
+    confidence: film.trusted ? UNKNOWN_CONFIDENCE : 0,
     rejectedCandidates: 0,
     clamped: false,
   };

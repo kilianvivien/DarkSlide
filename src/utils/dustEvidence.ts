@@ -16,6 +16,10 @@ import { detectDustMarks } from './dustDetection';
 //
 // Limits were chosen on the film bench and on marks labelled by hand; see
 // Docs/film-bench-findings.md.
+//
+// The desktop app measures RAWs with a Rust copy, src-tauri/src/dust_search.rs:
+// everything here except `judgeSpot`, `judgeLine` and `judgeDust`, which decide
+// for both. Change both together, then run `npm run bench:analysis`.
 
 export interface DustSource {
   data: Uint16Array | Uint8ClampedArray;
@@ -56,7 +60,7 @@ function quantile(values: number[], amount: number) {
 
 const middle = (values: Triple) => values[0] + values[1] + values[2] - Math.max(...values) - Math.min(...values);
 
-function baseDensity(source: DustSource, table: Float32Array, filmBase: FilmBaseSample | null): Triple {
+export function baseDensity(source: DustSource, table: Float32Array, filmBase: FilmBaseSample | null): Triple {
   if (filmBase) {
     const scale = (table.length - 1) / 255;
     return [filmBase.r, filmBase.g, filmBase.b].map((code) => table[Math.round(code * scale)]) as Triple;
@@ -510,29 +514,55 @@ export function findSoftSpots(source: DustSource, table: Float32Array, options: 
   return found;
 }
 
-function isAt(source: DustSource, spot: SpotDustMark, mark: DustMark) {
+type ScanSize = Pick<DustSource, 'width' | 'height'>;
+
+function isAt(source: ScanSize, spot: SpotDustMark, mark: DustMark) {
   const points = mark.kind === 'spot' ? [{ x: mark.cx, y: mark.cy }] : mark.points;
   const reach = (spot.radius + mark.radius) * Math.hypot(source.width, source.height);
   return points.some((point) => Math.hypot((point.x - spot.cx) * source.width, (point.y - spot.cy) * source.height) < reach);
 }
 
-/** `scannerDust`: marks already known from the other frames, see `findScannerDust`. */
-export function findDust(source: DustSource, options: DustScanOptions, onChecked?: (done: number, total: number) => void, scannerDust: SpotDustMark[] = []): DustMark[] {
+/** What the scan shows of dust, before anything is decided. */
+export interface DustFindings {
+  proposals: Array<{ mark: SpotDustMark; evidence: SpotEvidence } | { mark: PathDustMark; evidence: LineEvidence }>;
+  soft: SpotDustMark[];
+}
+
+export function looksForSoftSpots(options: DustScanOptions) {
+  return options.mode !== 'scratches' && getDustLevel(options.sensitivity) !== 'low';
+}
+
+export function measureDust(source: DustSource, options: DustScanOptions, onChecked?: (done: number, total: number) => void): DustFindings {
   const table = densityTable(source.data);
-  const level = getDustLevel(options.sensitivity);
   const proposed = proposeDust(source, table, options);
   const step = Math.max(1, Math.ceil(proposed.length / 20));
-  const marks = proposed.flatMap((mark, index): DustMark[] => {
-    if (index % step === 0) onChecked?.(index, proposed.length);
-    const verdict = mark.kind === 'path'
-      ? judgeLine(measureLine(source, table, mark), level)
-      : judgeSpot(measureSpot(source, table, mark), level);
+  return {
+    proposals: proposed.map((mark, index) => {
+      if (index % step === 0) onChecked?.(index, proposed.length);
+      return mark.kind === 'path'
+        ? { mark, evidence: measureLine(source, table, mark) }
+        : { mark, evidence: measureSpot(source, table, mark) };
+    }),
+    soft: looksForSoftSpots(options) ? findSoftSpots(source, table, options) : [],
+  };
+}
+
+/** `scannerDust`: marks already known from the other frames, see `findScannerDust`. */
+export function findDust(source: DustSource, options: DustScanOptions, onChecked?: (done: number, total: number) => void, scannerDust: SpotDustMark[] = []): DustMark[] {
+  return judgeDust(source, options, measureDust(source, options, onChecked), scannerDust);
+}
+
+/** Decides what to repair, what to ask about and what to leave out. */
+export function judgeDust(source: ScanSize, options: DustScanOptions, { proposals, soft }: DustFindings, scannerDust: SpotDustMark[] = []): DustMark[] {
+  const level = getDustLevel(options.sensitivity);
+  const marks = proposals.flatMap((proposal): DustMark[] => {
+    const { mark } = proposal;
+    const verdict = 'coverage' in proposal.evidence ? judgeLine(proposal.evidence, level) : judgeSpot(proposal.evidence, level);
     if (verdict === 'drop') return [];
     return [verdict === 'review' ? { ...mark, review: true as const } : mark];
   });
   if (options.mode === 'scratches') return marks;
   // Where both find a speck, the one measured on this frame knows its size.
-  const soft = level === 'low' ? [] : findSoftSpots(source, table, options);
   const spots = [...soft, ...scannerDust.filter((spot) => !soft.some((other) => isAt(source, spot, other)))];
   return [
     // A crisp mark in the same place already covers it, unless it was a doubt.

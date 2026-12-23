@@ -84,7 +84,7 @@ import { MAX_FILE_SIZE_BYTES, PREVIEW_LEVELS, RAW_EXTENSIONS, resolveDustRemoval
 import { decodeTiffRaster, TiffDecodeError } from './tiff';
 import { convertImageDataColorProfile, convertRgbBetweenProfiles, getColorProfileIdFromName, parseInputIccProfile } from './colorProfiles';
 import { extractExifMetadata, extractRasterColorProfile } from './imageMetadata';
-import { DustSource, dustDensityTable, findDust } from './dustEvidence';
+import { baseDensity, DustSource, dustDensityTable, findDust } from './dustEvidence';
 import { findScannerDust, ScanTrace, traceScan } from './scannerDust';
 import { detectFrame } from './frameDetection';
 import { estimateFlare } from './flareEstimation';
@@ -93,8 +93,9 @@ import { applyDustRemoval, applyDustRemoval16 } from './dustRemoval';
 import { copyQuarterTurn, getHighDepthGeometry } from './highDepthGeometry';
 import { type FlatFieldProfile, getFlatFieldTables } from './flatField';
 import type { ConversionArguments } from './conversionBands';
+import type { NativeDustPlan } from './nativeAnalysis';
 import type { NativeExportPlan } from './nativeExport';
-import { getSourceBounds, moveMarkToSquare, projectDustMarksToTransformedSpace, squareAround } from './dustGeometry';
+import { getSourceBounds, getVisibleMarks, moveMarkToSquare, projectDustMarksToTransformedSpace, squareAround } from './dustGeometry';
 import { getRepairMarks } from './dustReview';
 import {
   prepareGeometryCacheEntry,
@@ -1270,32 +1271,50 @@ function applyAnalysisInversionStage(
 
 // Dust is looked for on the scan itself, at full depth where there is one, so
 // the answer does not depend on the conversion.
-function handleDustDetect(payload: DustDetectRequest, report: ProgressReport) {
-  report('Searching the scan');
+function prepareDustSearch(payload: DustDetectRequest) {
   const document = getStoredDocument(payload.documentId);
   const { width, height } = document.sourceCanvas;
-  const source = getDustSource(document);
   // The slider is in pixels of a 2048 px picture.
   const maxRadius = payload.maxRadius * Math.max(1, Math.max(width, height) / 2048);
   const trace = scanTraces.get(payload.documentId);
   const scannerDust = trace && payload.mode !== 'scratches'
     ? findScannerDust(trace, Array.from(scanTraces.values()), maxRadius)
     : [];
-  const found = findDust(source, {
+  const options = {
     sensitivity: payload.sensitivity,
     maxRadius: payload.maxRadius,
     mode: payload.mode,
     filmBase: document.estimatedFilmBaseSample ?? null,
     isSlide: payload.filmType === 'slide',
     bounds: getSourceBounds(payload.settings, width, height),
-  }, (done, total) => report(`Checking mark ${done + 1} of ${total}`, 0.5 + (done / total) * 0.5), scannerDust);
-  // The bounds of a rotated crop reach past its corners.
-  const visible = new Set(projectDustMarksToTransformedSpace(found, payload.settings, width, height).map((mark) => mark.id));
+  };
+  return { document, width, height, options, scannerDust };
+}
 
+function handleDustDetect(payload: DustDetectRequest, report: ProgressReport) {
+  report('Searching the scan');
+  const { document, width, height, options, scannerDust } = prepareDustSearch(payload);
+  const found = findDust(getDustSource(document), options,
+    (done, total) => report(`Checking mark ${done + 1} of ${total}`, 0.5 + (done / total) * 0.5), scannerDust);
+  return { type: 'dust-detect', detectedMarks: getVisibleMarks(found, payload.settings, width, height) } as const;
+}
+
+/** What the desktop engine needs to look for dust, or null when this worker has to. */
+function handleNativeDustPlan(payload: DustDetectRequest): NativeDustPlan | null {
+  const { document, options, scannerDust } = prepareDustSearch(payload);
+  const { nativeSource, highDepthSource } = document;
+  if (!nativeSource || !highDepthSource) return null;
+  const { path, mirror, flatField } = nativeSource;
+  const { width, height } = highDepthSource;
+  const density = dustDensityTable(highDepthSource.data);
   return {
-    type: 'dust-detect',
-    detectedMarks: found.filter((mark) => visible.has(mark.id)),
-  } as const;
+    scan: { path, width, height, mirror, flatField: flatField && { gridWidth: flatField.gridWidth, gridHeight: flatField.gridHeight } },
+    flatFieldTables: flatField && getFlatFieldTables(flatField),
+    density,
+    base: baseDensity({ ...highDepthSource, channels: 3 }, density, options.filmBase),
+    options,
+    scannerDust,
+  };
 }
 
 const DUST_CROP_SIZE = 560;
@@ -1404,7 +1423,7 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
     const raw = decodeRawIpcPayload(payload.buffer);
     const flatField = applyFlatFieldToRawResult(raw, payload.rawFlatField ?? null);
     const flatFieldMs = performance.now() - startedAt;
-    const prepared = createWorkerDecodeRequestFromRaw(payload.documentId, payload.fileName, payload.size, raw, true);
+    const prepared = createWorkerDecodeRequestFromRaw(payload.documentId, payload.fileName, payload.size, raw, true, payload.rawFilmBase);
     const preparedAt = performance.now();
     const decoded = await handleDecode({ ...prepared, displayScaleFactor: payload.displayScaleFactor }, report);
     if (payload.nativeRawPath) {
@@ -2463,6 +2482,9 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
         return;
       case 'dust-detect':
         reply(request, handleDustDetect(request.payload, reportTo(request)));
+        return;
+      case 'native-dust-plan':
+        reply(request, handleNativeDustPlan(request.payload));
         return;
       case 'dust-crops': {
         const result = handleDustCrops(request.payload);

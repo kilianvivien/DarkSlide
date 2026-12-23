@@ -12,13 +12,39 @@ use std::time::{Duration, Instant, SystemTime};
 
 use darkslide_image_kernels::repair::{Mark, Repair, Shape};
 use darkslide_image_kernels::spatial::Spatial;
-use darkslide_image_kernels::{flat_field, quarter_turn, transform, Conversion};
+use darkslide_image_kernels::{flat_field as flat_field_rows, quarter_turn, transform, Conversion};
 use flate2::{Compress, Compression, FlushCompress, Status};
 use rayon::prelude::*;
 use serde::Deserialize;
 
 /// A decoded RAW, and the file it came from.
 pub struct Scan { pub width: usize, pub height: usize, pub data: Vec<u16> }
+
+impl Scan {
+    pub fn expect_size(&self, width: usize, height: usize) -> Result<(), String> {
+        if (self.width, self.height) == (width, height) && self.data.len() == width * height * 3 { return Ok(()); }
+        Err("The scan on disk is not the one that was opened.".to_string())
+    }
+
+    /// The samples as the worker has them: flat field, then mirror.
+    pub fn corrected(&self, flat_field: Option<&FlatField>, mirror: bool) -> Result<Cow<'_, [u16]>, String> {
+        let stride = self.width * 3;
+        let mut data = Cow::Borrowed(self.data.as_slice());
+        if let Some(FlatField { grid, gains, decode, encode }) = flat_field {
+            let done = data.to_mut().par_chunks_mut(stride * 64).enumerate().all(|(index, rows)| {
+                let p = [self.width, self.height, grid.grid_width, grid.grid_height, index * 64].map(|v| v as f64);
+                flat_field_rows(rows, &p, gains, decode, encode)
+            });
+            if !done { return Err("The flat field does not fit this scan.".to_string()); }
+        }
+        if mirror {
+            data.to_mut().par_chunks_mut(stride).for_each(|row| {
+                for x in 0..self.width / 2 { for c in 0..3 { row.swap(x * 3 + c, (self.width - 1 - x) * 3 + c); } }
+            });
+        }
+        Ok(data)
+    }
+}
 
 type Stamp = (PathBuf, Option<SystemTime>, u64);
 
@@ -114,7 +140,19 @@ struct JobSpatial { noise_reduction: f64, sharpen_radius: f64, sharpen_amount: f
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct FlatFieldGrid { grid_width: usize, grid_height: usize }
+pub struct FlatFieldGrid { grid_width: usize, grid_height: usize }
+
+/// The flat-field map and its tables, as made by `getFlatFieldTables`.
+pub struct FlatField { grid: FlatFieldGrid, gains: Vec<f32>, decode: Vec<f32>, encode: Vec<u16> }
+
+impl FlatField {
+    /// Reads the three tables when there is a map.
+    pub fn take(bytes: &mut &[u8], grid: Option<FlatFieldGrid>, lengths: [usize; 3]) -> Result<Option<Self>, String> {
+        let (gains, decode) = (floats(take(bytes, lengths[0], 4)?), floats(take(bytes, lengths[1], 4)?));
+        let encode = take(bytes, lengths[2], 2)?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        Ok(grid.map(|grid| FlatField { grid, gains, decode, encode }))
+    }
+}
 
 /// How many values of each table follow the description, in this order.
 #[derive(Deserialize)]
@@ -144,7 +182,7 @@ pub struct Job {
     width: usize,
     height: usize,
     mirror: bool,
-    flat_field: Option<FlatFieldGrid>,
+    flat_field: Option<FlatField>,
     marks: Vec<Mark>,
     geometry: Geometry,
     spatial: Spatial,
@@ -152,12 +190,17 @@ pub struct Job {
     curves: Vec<f32>,
     /// The file up to its first pixel, written by the interface.
     head: Vec<u8>,
-    gains: Vec<f32>,
-    decode: Vec<f32>,
-    encode: Vec<u16>,
 }
 
-fn take<'a>(bytes: &mut &'a [u8], count: usize, size: usize) -> Result<&'a [u8], String> {
+pub fn floats(bytes: &[u8]) -> Vec<f32> { bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().expect("four bytes"))).collect() }
+
+/// The JSON description at the start of a request: its length, then the text.
+pub fn describe<T: serde::de::DeserializeOwned>(bytes: &mut &[u8]) -> Result<T, String> {
+    let length = u32::from_le_bytes(take(bytes, 1, 4)?.try_into().expect("four bytes"));
+    serde_json::from_slice(take(bytes, length as usize, 1)?).map_err(|error| error.to_string())
+}
+
+pub fn take<'a>(bytes: &mut &'a [u8], count: usize, size: usize) -> Result<&'a [u8], String> {
     let length = count.checked_mul(size).filter(|length| *length <= bytes.len()).ok_or("The export request is incomplete.")?;
     let (taken, rest) = bytes.split_at(length);
     *bytes = rest;
@@ -169,18 +212,14 @@ impl Job {
     /// All numbers are little-endian.
     pub fn parse(mut bytes: &[u8]) -> Result<Self, String> {
         let bytes = &mut bytes;
-        let length = u32::from_le_bytes(take(bytes, 1, 4)?.try_into().expect("four bytes"));
-        let d: Description = serde_json::from_slice(take(bytes, length as usize, 1)?).map_err(|error| error.to_string())?;
+        let d: Description = describe(bytes)?;
         let doubles = |bytes: &[u8]| bytes.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().expect("eight bytes"))).collect();
-        let floats = |bytes: &[u8]| bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().expect("four bytes"))).collect();
         Ok(Job {
             parameters: doubles(take(bytes, d.lengths.parameters, 8)?),
             curves: floats(take(bytes, d.lengths.curves, 4)?),
             head: take(bytes, d.lengths.head, 1)?.to_vec(),
-            gains: floats(take(bytes, d.lengths.gains, 4)?),
-            decode: floats(take(bytes, d.lengths.decode, 4)?),
-            encode: take(bytes, d.lengths.encode, 2)?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect(),
-            id: d.id, path: d.path, format: d.format, width: d.width, height: d.height, mirror: d.mirror, flat_field: d.flat_field,
+            flat_field: FlatField::take(bytes, d.flat_field, [d.lengths.gains, d.lengths.decode, d.lengths.encode])?,
+            id: d.id, path: d.path, format: d.format, width: d.width, height: d.height, mirror: d.mirror,
             marks: d.marks.into_iter().map(Mark::from).collect(),
             geometry: d.geometry,
             spatial: Spatial { noise_reduction: d.spatial.noise_reduction, sharpen_radius: d.spatial.sharpen_radius, sharpen_amount: d.spatial.sharpen_amount },
@@ -191,9 +230,7 @@ impl Job {
 
     fn check(&self, scan: &Scan) -> Result<(), String> {
         let Geometry { crop, turns, .. } = &self.geometry;
-        if (scan.width, scan.height) != (self.width, self.height) || scan.data.len() != scan.width * scan.height * 3 {
-            return Err("The scan on disk is not the one that was opened.".to_string());
-        }
+        scan.expect_size(self.width, self.height)?;
         let turned = match turns { Some(turns) if turns % 2 == 1 => (scan.height, scan.width), _ => (scan.width, scan.height) };
         let fits = |start: usize, size: usize, limit: usize| start.checked_add(size).is_some_and(|end| end <= limit);
         let inside = turns.is_none() || (fits(crop.x, crop.width, turned.0) && fits(crop.y, crop.height, turned.1));
@@ -211,19 +248,7 @@ impl Job {
 /// The scan as the settings expect it: flat field, mirror, then repairs.
 fn prepare<'a>(job: &Job, scan: &'a Scan, report: &(dyn Fn(&str, f64) + Sync)) -> Result<Cow<'a, [u16]>, String> {
     let stride = scan.width * 3;
-    let mut data = Cow::Borrowed(scan.data.as_slice());
-    if let Some(grid) = &job.flat_field {
-        let done = data.to_mut().par_chunks_mut(stride * 64).enumerate().all(|(index, rows)| {
-            let p = [scan.width, scan.height, grid.grid_width, grid.grid_height, index * 64].map(|v| v as f64);
-            flat_field(rows, &p, &job.gains, &job.decode, &job.encode)
-        });
-        if !done { return Err("The flat field does not fit this scan.".to_string()); }
-    }
-    if job.mirror {
-        data.to_mut().par_chunks_mut(stride).for_each(|row| {
-            for x in 0..scan.width / 2 { for c in 0..3 { row.swap(x * 3 + c, (scan.width - 1 - x) * 3 + c); } }
-        });
-    }
+    let mut data = scan.corrected(job.flat_field.as_ref(), job.mirror)?;
     if !job.marks.is_empty() {
         let mut marks: Vec<&Mark> = job.marks.iter().collect();
         marks.sort_by(|a, b| b.radius.total_cmp(&a.radius));
@@ -387,7 +412,7 @@ mod tests {
         Job {
             id: "a".into(), path: String::new(), format, width: 40, height: 30, mirror: false, flat_field: None, marks: vec![],
             geometry: Geometry { crop, turns, rotated_width: 40.0, rotated_height: 30.0, cosine: 1.0, sine: 0.0 },
-            spatial: Spatial::default(), parameters, curves: vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0], head: b"head".to_vec(), gains: vec![], decode: vec![], encode: vec![],
+            spatial: Spatial::default(), parameters, curves: vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0], head: b"head".to_vec(),
         }
     }
     fn scan() -> Scan { Scan { width: 40, height: 30, data: (0..40 * 30 * 3).map(|v| (v * 18) as u16).collect() } }

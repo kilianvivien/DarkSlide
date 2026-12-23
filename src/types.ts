@@ -605,6 +605,8 @@ export interface DecodeRequest {
   nativeRawPath?: string;
   rawNativeMs?: number;
   rawFlatField?: import('./utils/flatField').FlatFieldProfile | null;
+  /** Measured by the desktop engine. Null when the scan shows none; missing when the worker has to measure it. */
+  rawFilmBase?: import('./utils/filmBaseFinder').FilmBaseMeasure | null;
 }
 
 export interface RenderRequest {

@@ -238,3 +238,9 @@ export function getSourceBounds(settings: ConversionSettings, imageWidth: number
     height: Math.max(1, Math.ceil(Math.max(...ys) - 1e-6) - y),
   };
 }
+
+/** Leaves out marks outside the crop. The bounds of a rotated crop reach past its corners. */
+export function getVisibleMarks(marks: DustMark[], settings: ConversionSettings, imageWidth: number, imageHeight: number) {
+  const visible = new Set(projectDustMarksToTransformedSpace(marks, settings, imageWidth, imageHeight).map((mark) => mark.id));
+  return marks.filter((mark) => visible.has(mark.id));
+}

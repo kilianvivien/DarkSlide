@@ -1,6 +1,9 @@
 
+mod analysis;
+mod dust_search;
 mod export;
 mod file_access;
+mod film_base;
 mod film_demosaic;
 #[cfg(target_os = "macos")]
 mod large_buffers;
@@ -111,6 +114,10 @@ impl DecodeLimiter {
         *available -= 1;
         Ok(DecodePermit { limiter: self })
     }
+}
+
+impl DecodeLimiter {
+    fn is_busy(&self) -> bool { self.available.lock().map(|available| *available == 0).unwrap_or(true) }
 }
 
 impl Drop for DecodePermit<'_> {
@@ -453,6 +460,21 @@ pub fn benchmark_export(job: &Path, samples: &Path, output: &Path) -> Result<f64
     Ok(took)
 }
 
+/// Runs analysis requests on raw 16-bit samples, for `npm run bench:analysis`.
+/// Returns the reply to each as JSON, with the time in milliseconds.
+pub fn benchmark_analysis(samples: &Path, jobs: &[PathBuf]) -> Result<Vec<(f64, String)>, String> {
+    let read = |path: &Path| fs::read(path).map_err(|error| error.to_string());
+    let data: Vec<u16> = read(samples)?.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+    let mut scan = export::Scan { width: 0, height: 0, data };
+    jobs.iter().map(|path| {
+        let job = analysis::Job::parse(&read(path)?)?;
+        (scan.width, scan.height) = (job.width, job.height);
+        let start = std::time::Instant::now();
+        let reply = if job.wants_dust() { serde_json::to_string(&job.dust(&scan, &|_, _| {})?) } else { serde_json::to_string(&job.film_base(&scan)?) };
+        Ok((start.elapsed().as_secs_f64() * 1000.0, reply.map_err(|error| error.to_string())?))
+    }).collect()
+}
+
 fn split_filename(filename: &str) -> (String, String) {
     if let Some(extension_index) = filename.rfind('.').filter(|index| *index > 0) {
         (
@@ -544,35 +566,67 @@ fn write_export(access: &FileAccess, granted: file_access::Granted, path: &str, 
 }
 
 #[derive(Clone, Serialize)]
-struct ExportProgress { id: String, step: String, fraction: f64 }
+struct EngineProgress { id: String, step: String, fraction: f64 }
+
+/// Tells the interface how far a request has come.
+fn progress_reporter(app: &tauri::AppHandle, id: &str) -> impl Fn(&str, f64) + Send + Sync + 'static {
+    let (app, id) = (app.clone(), id.to_string());
+    move |step: &str, fraction: f64| {
+        let _ = app.emit("engine-progress", EngineProgress { id: id.clone(), step: step.to_string(), fraction });
+    }
+}
+
+async fn readable_raw(app: &tauri::AppHandle, path: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(path);
+    with_file_access(app.clone(), move |access, granted| access.readable(&path, RAW_EXTENSIONS, granted)).await
+}
+
+/// The scan if it is the one decoded last, or else decoded again.
+async fn scan_of(app: &tauri::AppHandle, path: &Path, report: &(dyn Fn(&str, f64) + Send + Sync)) -> Result<Arc<export::Scan>, String> {
+    if let Some(scan) = app.state::<export::LastScan>().get(path) { return Ok(scan); }
+    report("Reading the scan", 0.0);
+    let scan = run_raw_decode(path.to_string_lossy().into_owned(), false, |decoded| Ok(Arc::new(decoded.into_scan()))).await?;
+    app.state::<export::LastScan>().keep(path, Arc::clone(&scan));
+    Ok(scan)
+}
 
 /// Makes a full-size export and keeps the file until it is saved or discarded.
 #[tauri::command]
 async fn render_export(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
-    let mut job = export::Job::parse(&request_bytes(&request)?)?;
-    let path = PathBuf::from(&job.path);
-    let path = with_file_access(app.clone(), move |access, granted| access.readable(&path, RAW_EXTENSIONS, granted)).await?;
-    job.path = path.to_string_lossy().into_owned();
-    let report = {
-        let (app, id) = (app.clone(), job.id.clone());
-        move |step: &str, fraction: f64| {
-            let _ = app.emit("export-progress", ExportProgress { id: id.clone(), step: step.to_string(), fraction });
-        }
-    };
-    let scan = match app.state::<export::LastScan>().get(&path) {
-        Some(scan) => scan,
-        None => {
-            report("Reading the scan", 0.0);
-            let scan = run_raw_decode(job.path.clone(), false, |decoded| Ok(Arc::new(decoded.into_scan()))).await?;
-            app.state::<export::LastScan>().keep(&path, Arc::clone(&scan));
-            scan
-        }
-    };
+    let job = export::Job::parse(&request_bytes(&request)?)?;
+    let path = readable_raw(&app, &job.path).await?;
+    let report = progress_reporter(&app, &job.id);
+    let scan = scan_of(&app, &path, &report).await?;
     tauri::async_runtime::spawn_blocking(move || {
         let file = export::render(&job, &scan, &report)?;
         app.state::<export::FinishedExports>().add(job.id, file);
         Ok(())
     }).await.map_err(|error| error.to_string())?
+}
+
+/// Measures the film base of the scan that was just decoded. Never decodes it
+/// again: the worker measures it faster than that.
+#[tauri::command]
+async fn measure_film_base(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<Option<film_base::Measure>, String> {
+    let job = analysis::Job::parse(&request_bytes(&request)?)?;
+    let path = readable_raw(&app, &job.path).await?;
+    let scan = app.state::<export::LastScan>().get(&path).ok_or("Another scan has been opened since.")?;
+    tauri::async_runtime::spawn_blocking(move || job.film_base(&scan)).await.map_err(|error| error.to_string())?
+}
+
+/// Looks for dust and measures each mark. The interface judges them.
+#[tauri::command]
+async fn search_dust(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<dust_search::Findings, String> {
+    let job = analysis::Job::parse(&request_bytes(&request)?)?;
+    let path = readable_raw(&app, &job.path).await?;
+    // Waiting for other frames to be read, and pushing them out of memory, would
+    // cost more than letting the worker search.
+    if raw_decode_limiter().is_busy() && app.state::<export::LastScan>().get(&path).is_none() {
+        return Err("Other scans are being read.".to_string());
+    }
+    let report = progress_reporter(&app, &job.id);
+    let scan = scan_of(&app, &path, &report).await?;
+    tauri::async_runtime::spawn_blocking(move || job.dust(&scan, &report)).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -895,6 +949,8 @@ pub fn run() {
             save_blob_to_directory_binary,
             save_file_binary,
             render_export,
+            measure_film_base,
+            search_dust,
             save_finished_export,
             save_finished_export_as,
             discard_finished_export,

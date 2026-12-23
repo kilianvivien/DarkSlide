@@ -2,6 +2,7 @@ import type { DecodeRequest } from '../types';
 import { decodeRawIpcPayload, normalizeRawIpcBuffer } from './rawImport';
 import type { FlatFieldBuildResult } from './flatField';
 import { getActiveFlatFieldProfile } from './flatFieldStore';
+import { measureFilmBaseNatively } from './nativeEngine';
 
 export interface DesktopRawDecodeForWorkerOptions {
   documentId: string;
@@ -43,13 +44,15 @@ export async function decodeDesktopRawForWorker(options: DesktopRawDecodeForWork
   // Header validation and a typed view are cheap; every pixel operation runs
   // in the image worker, which takes ownership of the original IPC buffer.
   const rawResult = decodeRawIpcPayload(buffer);
+  const rawFlatField = getActiveFlatFieldProfile();
+  const rawFilmBase = await measureFilmBaseNatively(options.path, rawResult.width, rawResult.height, rawFlatField);
 
   return {
     rawResult,
     decodeRequest: {
       documentId: options.documentId, fileName: options.fileName, size: options.size,
       buffer, mime: 'image/x-raw-ipc', nativeRawPath: options.path, rawNativeMs,
-      rawFlatField: getActiveFlatFieldProfile(),
+      rawFlatField, rawFilmBase,
       cameraColorMatrix: rawResult.cameraColorMatrix,
     } satisfies DecodeRequest,
   };

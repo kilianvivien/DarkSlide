@@ -217,3 +217,22 @@ and peaks of different processes need not fall at the same moment.
   more now go straight back to the system (`large_buffers.rs`).
 - One RAW is decoded at a time. A decode already uses every core.
 - A contact sheet converts its frames one by one.
+
+## Film base and dust in Rust
+
+Measured in a desktop build on an M4 Pro, 8 frames of 24 MP, second of two runs.
+
+| | Before | After |
+| --- | ---: | ---: |
+| Film base search | 424 ms | 6 ms |
+| Dust search | 834 ms | 45 ms |
+| RAW to first preview | 1.0 to 1.4 s | 0.7 s |
+| Roll, per frame: open, crop, dust, 16-bit TIFF | 2.2 s | 1.0 s |
+
+- The desktop app measures both on the RAW it has just decoded, on every core
+  (`film_base.rs`, `dust_search.rs`). TypeScript still decides which marks to
+  repair, so there is one set of rules.
+- All 16 exported files are the same byte for byte. `npm run bench:analysis`
+  compares every number of 8 searches on each bench scan.
+- The browser, TIFF scans and any failure in Rust use the TypeScript as before.
+- The other analysis steps take 50 ms or less each and stay in the worker.

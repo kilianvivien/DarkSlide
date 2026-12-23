@@ -41,17 +41,20 @@ export interface NativeExportPlan {
   filename: string;
 }
 
-/** The request body: length of the description, the description, then the tables. */
 export function packNativeExport(id: string, plan: NativeExportPlan, head: Uint8Array): Uint8Array<ArrayBuffer> {
-  const tables = plan.flatFieldTables;
   const { parameters, curves } = plan.recipe;
-  const parts: (ArrayBufferView & { length: number })[] = [
-    parameters, curves, head, tables?.gains ?? new Float32Array(), tables?.decode ?? new Float32Array(), tables?.encode ?? new Uint16Array(),
-  ];
-  const [parameterCount, curveCount, headCount, gains, decode, encode] = parts.map((part) => part.length);
-  const description = new TextEncoder().encode(JSON.stringify({
-    ...plan.description, id, lengths: { parameters: parameterCount, curves: curveCount, head: headCount, gains, decode, encode },
-  }));
+  return packNativeRequest({ ...plan.description, id }, { parameters, curves, head, ...flatFieldParts(plan.flatFieldTables) });
+}
+
+export function flatFieldParts(tables: FlatFieldTables | null) {
+  return { gains: tables?.gains ?? new Float32Array(), decode: tables?.decode ?? new Float32Array(), encode: tables?.encode ?? new Uint16Array() };
+}
+
+/** A request body: length of the description, the description, then the tables in the order given. */
+export function packNativeRequest(content: object, tables: Record<string, ArrayBufferView & { length: number }>): Uint8Array<ArrayBuffer> {
+  const parts = Object.values(tables);
+  const lengths = Object.fromEntries(Object.entries(tables).map(([name, part]) => [name, part.length]));
+  const description = new TextEncoder().encode(JSON.stringify({ ...content, lengths }));
   const body = new Uint8Array(4 + description.length + parts.reduce((sum, part) => sum + part.byteLength, 0));
   new DataView(body.buffer).setUint32(0, description.length, true);
   body.set(description, 4);

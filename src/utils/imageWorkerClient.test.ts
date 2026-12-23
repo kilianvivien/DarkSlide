@@ -881,6 +881,53 @@ describe('ImageWorkerClient', () => {
     nativeState.invoke.mockReset();
   });
 
+  it('lets the desktop engine look for dust on a RAW, and the worker when that fails', async () => {
+    nativeState.isTauri.mockReturnValue(true);
+    const { ImageWorkerClient } = await import('./imageWorkerClient');
+    const client = new ImageWorkerClient();
+    const worker = MockWorker.instances[0];
+    const answer = (index: number, payload: unknown) => worker.onmessage?.({ data: { id: worker.postedMessages[index].id, ok: true, payload } } as MessageEvent);
+    const decoded = client.decode({
+      documentId: 'raw', buffer: new ArrayBuffer(4), fileName: 'scan.nef', mime: 'image/x-raw-ipc', size: 1, nativeRawPath: '/scan.nef',
+    });
+    await flushAsyncWork();
+    answer(0, { metadata: { id: 'raw', name: 'scan.nef', mime: 'image/x-raw-ipc', extension: '.nef', size: 1, width: 1, height: 1 }, previewLevels: [] });
+    await decoded;
+
+    const plan = {
+      scan: { path: '/scan.nef', width: 600, height: 400, mirror: false, flatField: null }, flatFieldTables: null, density: new Float32Array(3), base: [0.2, 0.3, 0.4],
+      options: { sensitivity: 50, maxRadius: 8, mode: 'both', filmBase: null, isSlide: false, bounds: { x: 0, y: 0, width: 600, height: 400 } }, scannerDust: [],
+    };
+    const clear = { signal: 0.4, colour: 0.05, surroundings: 0.1, uneven: 0.1, rough: 0.1, texture: 0.1, sharpness: 0.9 };
+    nativeState.invoke.mockResolvedValue({ soft: [], proposals: [
+      { mark: { kind: 'spot', cx: 0.5, cy: 0.5, radius: 0.004 }, evidence: clear },
+      { mark: { kind: 'spot', cx: 0.2, cy: 0.5, radius: 0.004 }, evidence: { ...clear, signal: 0.01 } },
+    ] });
+    const request = { documentId: 'raw', settings: createRenderPayload().settings, sensitivity: 50, maxRadius: 8, mode: 'both' } as const;
+    const native = client.detectDust(request);
+    await flushAsyncWork();
+    expect(worker.postedMessages[1].type).toBe('native-dust-plan');
+    answer(1, plan);
+    // The engine measures; which marks to keep is decided here.
+    expect(await native).toEqual([{ id: expect.stringMatching(/^dust-auto-/), kind: 'spot', source: 'auto', cx: 0.5, cy: 0.5, radius: 0.004 }]);
+    const [command, body] = nativeState.invoke.mock.calls.at(-1) as [string, Uint8Array];
+    expect(command).toBe('search_dust');
+    const length = new DataView(body.buffer).getUint32(0, true);
+    expect(JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)))).toMatchObject({
+      path: '/scan.nef', dust: { base: [0.2, 0.3, 0.4], maxRadius: 8, mode: 'both', soft: true }, lengths: { gains: 0, decode: 0, encode: 0, density: 3 },
+    });
+
+    nativeState.invoke.mockRejectedValue('Other scans are being read.');
+    const fallback = client.detectDust(request);
+    await flushAsyncWork();
+    answer(2, plan);
+    await vi.waitFor(() => expect(worker.postedMessages[3]?.type).toBe('dust-detect'));
+    answer(3, { type: 'dust-detect', detectedMarks: [] });
+    expect(await fallback).toEqual([]);
+    nativeState.isTauri.mockReturnValue(false);
+    nativeState.invoke.mockReset();
+  });
+
   it('routes RAW 16-bit exports directly to the worker without retaining the high-depth buffer in the recovery cache', async () => {
     const { ImageWorkerClient } = await import('./imageWorkerClient');
     const client = new ImageWorkerClient();

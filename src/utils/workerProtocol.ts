@@ -1,4 +1,5 @@
 import type { EncodedExport } from './exportEncoder';
+import type { NativeDustPlan } from './nativeAnalysis';
 import type { NativeExportPlan } from './nativeExport';
 import type {
   AutoAnalyzeRequest,
@@ -111,6 +112,7 @@ export type WorkerRequest =
   | { type: 'compute-flare'; payload: ComputeFlarePayload }
   | { type: 'legacy-analysis'; payload: LegacyAnalysisPayload }
   | { type: 'dust-detect'; payload: DustDetectRequest }
+  | { type: 'native-dust-plan'; payload: DustDetectRequest }
   | { type: 'dust-crops'; payload: DustCropsRequest }
   | { type: 'export'; payload: ExportRequest }
   | { type: 'native-export-plan'; payload: ExportRequest }
@@ -134,6 +136,7 @@ export type WorkerSuccessPayload =
   | ExportResult
   | EncodedExport
   | NativeExportPlan
+  | NativeDustPlan
   | RawExportResult
   | ContactSheetResult
   | ContactSheetCellResult

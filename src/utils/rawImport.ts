@@ -5,7 +5,7 @@ import { decodeProfileChannel, encodeProfileChannel, getColorProfileIdFromName }
 import { applyFlatField, type FlatFieldProfile } from './flatField';
 import { clamp } from './math';
 import { HOLDER_STEP, measurePictureArea } from './pictureArea';
-import { findFilmBase, type PixelBox } from './filmBaseFinder';
+import { type FilmBaseMeasure, findFilmBase, type PixelBox, toFilmBaseEstimate } from './filmBaseFinder';
 import { preserveProfileCalibration } from './presetRecipe';
 import { EXPOSURE_UNITS_PER_STOP } from './whiteBalance';
 
@@ -200,6 +200,7 @@ export function createWorkerDecodeRequestFromRaw(
   size: number,
   rawResult: RawDecodeResult,
   takeOwnership = false,
+  filmBase?: FilmBaseMeasure | null,
 ): DecodeRequest {
   const previewRgba = (rawResult.bitDepth ?? 8) === 16
     ? rgb16ToRgba8(rawResult.data, rawResult.width, rawResult.height).buffer
@@ -209,7 +210,7 @@ export function createWorkerDecodeRequestFromRaw(
   // full-resolution 16-bit RGB buffer when present (independent of whether it
   // survived the high-depth size cap), otherwise the 8-bit RGB. The 8-bit
   // preview is a display artifact and never the source of truth here.
-  const precomputedFilmBase = (rawResult.bitDepth ?? 8) === 16
+  const precomputedFilmBase = filmBase !== undefined ? toFilmBaseEstimate(filmBase) : (rawResult.bitDepth ?? 8) === 16
     ? estimateFilmBase16(rawResult.data, rawResult.width, rawResult.height)
     : estimateFilmBase(rawResult.data, rawResult.width, rawResult.height, 3);
 

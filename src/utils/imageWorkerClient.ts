@@ -55,6 +55,8 @@ import { WebGPUPipeline } from './gpu/WebGPUPipeline';
 import { finalizeExportBlob } from './imageMetadata';
 import { isDesktopShell } from './fileBridge';
 import { readBlobBytes } from './binaryEncoding';
+import type { NativeDustPlan } from './nativeAnalysis';
+import { findDustNatively, invokeWithProgress } from './nativeEngine';
 import { NativeExportFile, type NativeExportPlan, packNativeExport } from './nativeExport';
 import { partOf, type ProgressReport, withActivity } from './activityStore';
 import { ContactSheetCellRequest, ContactSheetCellResult, WorkerMessage, WorkerProgress, WorkerRequest, WorkerResponse } from './workerProtocol';
@@ -137,6 +139,7 @@ const WORKER_REQUEST_TIMEOUT_MS: Record<WorkerRequest['type'], number> = {
   'dust-detect': 10_000,
   'dust-crops': 10_000,
   'native-export-plan': 10_000,
+  'native-dust-plan': 10_000,
   export: 30_000,
   'encode-image': 30_000,
   'contact-sheet': 30_000,
@@ -1957,6 +1960,11 @@ export class ImageWorkerClient {
 
   private async detectDustWith(payload: DustDetectRequest, report: ProgressReport): Promise<DustMark[]> {
     return this.withDocument(payload.documentId, async () => {
+      const plan = isDesktopShell() && this.decodeCache.get(payload.documentId)?.payload.nativeRawPath
+        ? await this.requestWithDocumentRecovery(payload.documentId, () => this.request<NativeDustPlan | null>('native-dust-plan', payload), true)
+        : null;
+      const found = plan && await findDustNatively(plan, payload.settings, report);
+      if (found) return found;
       const result = await this.requestWithDocumentRecovery<{ type: 'dust-detect'; detectedMarks: DustMark[] }>(
         payload.documentId,
         () => this.request<{ type: 'dust-detect'; detectedMarks: DustMark[] }>(
@@ -2059,19 +2067,14 @@ export class ImageWorkerClient {
       allowRecovery,
     );
     if (!plan) return null;
-    let stopListening: (() => void) | undefined;
     try {
-      const [{ invoke }, { listen }] = await Promise.all([import('@tauri-apps/api/core'), import('@tauri-apps/api/event')]);
       const id = crypto.randomUUID();
-      stopListening = await listen<{ id: string; step: string; fraction: number }>('export-progress', ({ payload: progress }) => {
-        if (progress.id === id) report(progress.step, progress.fraction * 0.98);
-      });
       const head = await finalizeExportBlob(
         { blob: new Blob([plan.head], { type: payload.options.format }), profileEmbedded: plan.profileEmbedded },
         payload.options,
         payload.sourceExif,
       );
-      await invoke('render_export', packNativeExport(id, plan, await readBlobBytes(head.blob)));
+      await invokeWithProgress('render_export', id, packNativeExport(id, plan, await readBlobBytes(head.blob)), report);
       appendDiagnostic({
         level: 'info',
         code: 'NATIVE_EXPORT_COMPLETED',
@@ -2087,8 +2090,6 @@ export class ImageWorkerClient {
         context: { documentId: payload.documentId, reason: error instanceof Error ? error.message : String(error) },
       });
       return null;
-    } finally {
-      stopListening?.();
     }
   }
 
