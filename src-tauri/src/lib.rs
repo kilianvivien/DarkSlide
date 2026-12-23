@@ -135,7 +135,7 @@ fn raw_decode_limiter() -> &'static DecodeLimiter {
     LIMITER.get_or_init(|| DecodeLimiter::new(RAW_DECODE_CONCURRENCY))
 }
 
-fn encode_raw_ipc_payload(decoded: &DecodedRaw) -> Result<Vec<u8>, String> {
+fn encode_raw_header(decoded: &DecodedRaw) -> Result<Vec<u8>, String> {
     let expected_samples = u64::from(decoded.width)
         .checked_mul(u64::from(decoded.height))
         .and_then(|value| value.checked_mul(3))
@@ -149,7 +149,7 @@ fn encode_raw_ipc_payload(decoded: &DecodedRaw) -> Result<Vec<u8>, String> {
         ));
     }
 
-    let mut bytes = Vec::with_capacity(RAW_IPC_HEADER_BYTES + decoded.data.len() * 2);
+    let mut bytes = Vec::with_capacity(RAW_IPC_HEADER_BYTES);
     bytes.extend_from_slice(RAW_IPC_MAGIC);
     bytes.extend_from_slice(&RAW_IPC_VERSION.to_le_bytes());
     bytes.extend_from_slice(&16_u16.to_le_bytes());
@@ -163,6 +163,11 @@ fn encode_raw_ipc_payload(decoded: &DecodedRaw) -> Result<Vec<u8>, String> {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
     debug_assert_eq!(bytes.len(), RAW_IPC_HEADER_BYTES);
+    Ok(bytes)
+}
+
+fn encode_raw_ipc_payload(decoded: &DecodedRaw) -> Result<Vec<u8>, String> {
+    let mut bytes = encode_raw_header(decoded)?;
     #[cfg(target_endian = "little")]
     bytes.extend_from_slice(bytemuck::cast_slice(&decoded.data));
     #[cfg(target_endian = "big")]
@@ -209,12 +214,11 @@ async fn decode_raw_binary(app: tauri::AppHandle, path: String, classic: Option<
         path.into_os_string().into_string().map_err(|_| "The file path contains unsupported characters.".to_string())
     }).await?;
     let classic = classic.unwrap_or(false);
-    // Frees the previous scan before this one needs the memory.
-    app.state::<export::LastScan>().clear();
+    app.state::<export::ScanCache>().reserve_decode();
     let bytes = run_raw_decode(path.clone(), classic, move |decoded| {
         let bytes = encode_raw_ipc_payload(&decoded)?;
         // An export right after this does not have to read the file again.
-        if !classic { app.state::<export::LastScan>().keep(Path::new(&path), Arc::new(decoded.into_scan())); }
+        if !classic { app.state::<export::ScanCache>().keep(Path::new(&path), Arc::new(decoded.into_scan()), bytes[..RAW_IPC_HEADER_BYTES].to_vec()); }
         Ok(bytes)
     }).await?;
     Ok(tauri::ipc::Response::new(bytes))
@@ -591,10 +595,14 @@ async fn readable_raw(app: &tauri::AppHandle, path: &str) -> Result<PathBuf, Str
 
 /// The scan if it is the one decoded last, or else decoded again.
 async fn scan_of(app: &tauri::AppHandle, path: &Path, report: &(dyn Fn(&str, f64) + Send + Sync)) -> Result<Arc<export::Scan>, String> {
-    if let Some(scan) = app.state::<export::LastScan>().get(path) { return Ok(scan); }
+    if let Some(scan) = app.state::<export::ScanCache>().get(path) { return Ok(scan); }
     report("Reading the scan", 0.0);
-    let scan = run_raw_decode(path.to_string_lossy().into_owned(), false, |decoded| Ok(Arc::new(decoded.into_scan()))).await?;
-    app.state::<export::LastScan>().keep(path, Arc::clone(&scan));
+    app.state::<export::ScanCache>().reserve_decode();
+    let (scan, header) = run_raw_decode(path.to_string_lossy().into_owned(), false, |decoded| {
+        let header = encode_raw_header(&decoded)?;
+        Ok((Arc::new(decoded.into_scan()), header))
+    }).await?;
+    app.state::<export::ScanCache>().keep(path, Arc::clone(&scan), header);
     Ok(scan)
 }
 
@@ -618,7 +626,7 @@ async fn render_export(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) 
 async fn measure_film_base(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<Option<film_base::Measure>, String> {
     let job = analysis::Job::parse(&request_bytes(&request)?)?;
     let path = readable_raw(&app, &job.path).await?;
-    let scan = app.state::<export::LastScan>().get(&path).ok_or("Another scan has been opened since.")?;
+    let scan = app.state::<export::ScanCache>().get(&path).ok_or("Another scan has been opened since.")?;
     tauri::async_runtime::spawn_blocking(move || job.film_base(&scan)).await.map_err(|error| error.to_string())?
 }
 
@@ -628,7 +636,7 @@ async fn measure_film_base(app: tauri::AppHandle, request: tauri::ipc::Request<'
 async fn read_overview(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Response, String> {
     let job = analysis::Job::parse(&request_bytes(&request)?)?;
     let path = readable_raw(&app, &job.path).await?;
-    let scan = app.state::<export::LastScan>().get(&path).ok_or("Another scan has been opened since.")?;
+    let scan = app.state::<export::ScanCache>().get(&path).ok_or("Another scan has been opened since.")?;
     let bytes = tauri::async_runtime::spawn_blocking(move || job.overview(&scan)).await.map_err(|error| error.to_string())??;
     Ok(tauri::ipc::Response::new(bytes))
 }
@@ -640,7 +648,7 @@ async fn search_dust(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) ->
     let path = readable_raw(&app, &job.path).await?;
     // Waiting for other frames to be read, and pushing them out of memory, would
     // cost more than letting the worker search.
-    if raw_decode_limiter().is_busy() && app.state::<export::LastScan>().get(&path).is_none() {
+    if raw_decode_limiter().is_busy() && app.state::<export::ScanCache>().get(&path).is_none() {
         return Err("Other scans are being read.".to_string());
     }
     let report = progress_reporter(&app, &job.id);
@@ -961,7 +969,7 @@ pub fn run() {
         // RunEvent::Opened handler queries unmanaged state it panics across the
         // FFI boundary and aborts the process.
         .manage(PendingOpenedFiles::default())
-        .manage(export::LastScan::default())
+        .manage(export::ScanCache::default())
         .manage(export::FinishedExports::default())
         .invoke_handler(tauri::generate_handler![
             decode_raw_binary,

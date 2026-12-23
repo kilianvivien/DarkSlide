@@ -48,27 +48,51 @@ impl Scan {
 
 type Stamp = (PathBuf, Option<SystemTime>, u64);
 
-/// The RAW decoded last. Exports usually follow an import, and decoding again
-/// takes longer than the export itself. One 24 MP scan is about 146 MB.
+/// Least recently used first. Allow two typical 24 MP frames, or one
+/// larger scan. Readers hold an Arc only for the lifetime of their job.
+const CACHE_BYTES: usize = 300 * 1024 * 1024;
 #[derive(Default)]
-pub struct LastScan(Mutex<Option<(Stamp, Arc<Scan>)>>);
+pub struct ScanCache(Mutex<Vec<(Stamp, Arc<Scan>, Vec<u8>)>>);
 
 fn stamp(path: &Path) -> Option<Stamp> {
     let metadata = path.metadata().ok()?;
     Some((path.to_path_buf(), metadata.modified().ok(), metadata.len()))
 }
 
-impl LastScan {
-    pub fn clear(&self) { *self.0.lock().unwrap_or_else(|error| error.into_inner()) = None; }
+impl ScanCache {
+    fn trim(entries: &mut Vec<(Stamp, Arc<Scan>, Vec<u8>)>, budget: usize) {
+        let mut used = 0;
+        for i in (0..entries.len()).rev() {
+            used += entries[i].1.data.capacity() * 2;
+            if used > budget {
+                entries.drain(..=i);
+                break;
+            }
+        }
+    }
 
-    pub fn keep(&self, path: &Path, scan: Arc<Scan>) {
-        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = stamp(path).map(|stamp| (stamp, scan));
+    pub fn reserve_decode(&self) { Self::trim(&mut self.0.lock().unwrap_or_else(|error| error.into_inner()), CACHE_BYTES / 2); }
+
+    pub fn keep(&self, path: &Path, scan: Arc<Scan>, header: Vec<u8>) {
+        let Some(key) = stamp(path) else { return };
+        let mut entries = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        entries.retain(|(old, _, _)| old.0 != path);
+        Self::trim(&mut entries, CACHE_BYTES.saturating_sub(scan.data.capacity() * 2));
+        entries.push((key, scan, header));
+    }
+
+    pub fn lookup(&self, path: &Path) -> Option<(Arc<Scan>, Vec<u8>)> {
+        let wanted = stamp(path)?;
+        let mut entries = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let index = entries.iter().position(|(key, _, _)| *key == wanted)?;
+        let entry = entries.remove(index);
+        let result = (Arc::clone(&entry.1), entry.2.clone());
+        entries.push(entry);
+        Some(result)
     }
 
     pub fn get(&self, path: &Path) -> Option<Arc<Scan>> {
-        let wanted = stamp(path)?;
-        self.0.lock().unwrap_or_else(|error| error.into_inner()).as_ref()
-            .filter(|(known, _)| *known == wanted).map(|(_, scan)| Arc::clone(scan))
+        self.lookup(path).map(|(scan, _)| scan)
     }
 }
 
@@ -477,12 +501,24 @@ mod tests {
     fn the_last_scan_is_dropped_when_its_file_changes() {
         let path = std::env::temp_dir().join(format!("darkslide-last-scan-{}", std::process::id()));
         std::fs::write(&path, b"one").unwrap();
-        let last = LastScan::default();
-        last.keep(&path, Arc::new(scan()));
+        let last = ScanCache::default();
+        last.keep(&path, Arc::new(scan()), vec![]);
         assert!(last.get(&path).is_some());
         std::fs::write(&path, b"another").unwrap();
         assert!(last.get(&path).is_none());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn cache_promotes_reads_before_evicting() {
+        let cache = ScanCache::default();
+        let paths = [file!(), "Cargo.toml"].map(Path::new);
+        let bytes = scan().data.capacity() * 2;
+        for path in paths { cache.keep(path, Arc::new(scan()), vec![1]); }
+        assert!(cache.get(paths[0]).is_some());
+        ScanCache::trim(&mut cache.0.lock().unwrap(), bytes);
+        assert!(cache.get(paths[0]).is_some());
+        assert!(cache.get(paths[1]).is_none());
     }
 
     #[test]
