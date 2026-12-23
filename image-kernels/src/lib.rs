@@ -1,6 +1,8 @@
 //! Worker-side image kernels. All color calculations use f64, matching JS;
 //! only the existing Float32 raster/table boundaries round to f32.
 
+pub mod preview;
+
 // Used by the desktop engine only. The browser keeps the TypeScript versions.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod repair;
@@ -299,14 +301,14 @@ pub fn flat_field(data: &mut [u16], p: &[f64], gains: &[f32], decode: &[f32], en
 #[cfg(target_arch = "wasm32")]
 mod abi {
     use std::cell::RefCell;
-    enum Buffer { Float(Vec<f32>), Double(Vec<f64>), Short(Vec<u16>) }
+    enum Buffer { Float(Vec<f32>), Double(Vec<f64>), Short(Vec<u16>), Byte(Vec<u8>) }
     thread_local! { static BUFFERS: RefCell<Vec<Option<Buffer>>> = const { RefCell::new(Vec::new()) }; }
     thread_local! { static CONVERSION: RefCell<Option<super::Conversion>> = const { RefCell::new(None) }; }
     #[no_mangle]
     pub extern "C" fn allocate(kind: u32, len: usize) -> usize {
-        let bytes = match kind { 0 => 4, 1 => 8, 2 => 2, _ => return 0 };
+        let bytes = match kind { 0 => 4, 1 => 8, 2 => 2, 3 => 1, _ => return 0 };
         if len > 512 * 1024 * 1024 / bytes { return 0; }
-        let value = match kind { 0 => Buffer::Float(vec![0.0; len]), 1 => Buffer::Double(vec![0.0; len]), 2 => Buffer::Short(vec![0; len]), _ => return 0 };
+        let value = match kind { 0 => Buffer::Float(vec![0.0; len]), 1 => Buffer::Double(vec![0.0; len]), 2 => Buffer::Short(vec![0; len]), 3 => Buffer::Byte(vec![0; len]), _ => return 0 };
         BUFFERS.with(|buffers| {
             let mut b = buffers.borrow_mut();
             if let Some(i) = b.iter().position(Option::is_none) { b[i] = Some(value); i + 1 }
@@ -319,6 +321,7 @@ mod abi {
             Some(Buffer::Float(v)) => v.as_ptr() as usize,
             Some(Buffer::Double(v)) => v.as_ptr() as usize,
             Some(Buffer::Short(v)) => v.as_ptr() as usize,
+            Some(Buffer::Byte(v)) => v.as_ptr() as usize,
             None => 0,
         })
     }
@@ -363,6 +366,23 @@ mod abi {
                 (Buffer::Short(d), Some(Buffer::Double(p)), Some(Buffer::Float(g)), Some(Buffer::Float(l)), Some(Buffer::Short(e))) => super::flat_field(d, p, g, l, e), _ => false,
             };
             b[data - 1] = Some(value); result
+        })
+    }
+    /// `params`: width and height of the scan, width and height of the result,
+    /// first source row held, first row to make, number of rows.
+    #[no_mangle]
+    pub extern "C" fn downscale(source: usize, output: usize, params: usize) -> bool {
+        if source == output || output == params { return false; }
+        BUFFERS.with(|buffers| {
+            let mut b = buffers.borrow_mut();
+            let Some(mut value) = b.get_mut(output.wrapping_sub(1)).and_then(Option::take) else { return false; };
+            let result = match (b.get(source.wrapping_sub(1)).and_then(Option::as_ref), &mut value, b.get(params.wrapping_sub(1)).and_then(Option::as_ref)) {
+                (Some(Buffer::Short(s)), Buffer::Byte(d), Some(Buffer::Double(p))) if p.len() == 7 => {
+                    let p: Vec<usize> = p.iter().map(|v| *v as usize).collect();
+                    d.get_mut(..p[2] * p[6] * 4).is_some_and(|rows| super::preview::downscale(s, p[4], [p[0], p[1]], [p[2], p[3]], p[5], rows))
+                }, _ => false,
+            };
+            b[output - 1] = Some(value); result
         })
     }
 }

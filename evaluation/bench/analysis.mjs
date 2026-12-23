@@ -1,5 +1,5 @@
 // npm run bench:analysis [ScanId ...]
-// Finds the film base and the dust of the bench scans with the app's own
+// Finds the film base and the dust and makes the previews of the bench scans with the app's own
 // TypeScript and with the desktop engine, and compares every number exactly.
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
@@ -25,7 +25,7 @@ try {
   await Promise.all(Array.from({ length: PARALLEL }, async () => {
     for (let id = queue.shift(); id; id = queue.shift()) {
       try {
-        const { stdout } = await run(process.execPath, [join(outDir, 'analysis.js'), `${cache}/${id}.rawipc`, join(outDir, id), `${root}src-tauri/target/release/examples/analysis_job`], { maxBuffer: 1 << 26 });
+        const { stdout } = await run(process.execPath, [join(outDir, 'analysis.js'), `${cache}/${id}.rawipc`, join(outDir, id), `${root}src-tauri/target/release/examples/analysis_job`, `${root}src/utils/wasm/image_kernels.wasm`], { maxBuffer: 1 << 26 });
         process.stdout.write(stdout);
       } catch (error) { failed += 1; console.error(`${id}: ${error.stdout ?? ''}${error.stderr || error.message}`); }
     }

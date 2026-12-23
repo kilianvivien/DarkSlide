@@ -56,7 +56,7 @@ import { finalizeExportBlob } from './imageMetadata';
 import { isDesktopShell } from './fileBridge';
 import { readBlobBytes } from './binaryEncoding';
 import type { NativeDustPlan } from './nativeAnalysis';
-import { findDustNatively, invokeWithProgress } from './nativeEngine';
+import { findDustNatively, invokeWithProgress, makePreviewsNatively } from './nativeEngine';
 import { NativeExportFile, type NativeExportPlan, packNativeExport } from './nativeExport';
 import { partOf, type ProgressReport, withActivity } from './activityStore';
 import { ContactSheetCellRequest, ContactSheetCellResult, WorkerMessage, WorkerProgress, WorkerRequest, WorkerResponse } from './workerProtocol';
@@ -68,6 +68,11 @@ type ImageWorkerClientOptions = {
   onGPUDeviceLost?: (message: string) => void;
   onExportStateChange?: (isExporting: boolean) => void;
 };
+
+// Everything large in a decode request moves to the worker instead of being copied.
+function decodeTransfer({ buffer, highDepthRawBuffer, rawPreviews }: DecodeRequest): Transferable[] {
+  return [buffer, highDepthRawBuffer, rawPreviews?.buffer].filter((part) => part !== undefined);
+}
 
 type PendingResolver = {
   resolve: (value: unknown) => void;
@@ -678,6 +683,7 @@ export class ImageWorkerClient {
       // cache; after a worker restart the document can recover the preview path
       // and 16-bit export will gracefully fall back until the file is reopened.
       highDepthRawBuffer: undefined,
+      rawPreviews: undefined,
       rawDimensions: payload.rawDimensions ? { ...payload.rawDimensions } : undefined,
       precomputedFilmBaseSample: payload.precomputedFilmBaseSample ? { ...payload.precomputedFilmBaseSample } : payload.precomputedFilmBaseSample,
       precomputedFilmBase: payload.precomputedFilmBase
@@ -708,6 +714,7 @@ export class ImageWorkerClient {
       if (payload.nativeRawPath) {
         const { invoke } = await import('@tauri-apps/api/core');
         payload.buffer = normalizeRawIpcBuffer(await invoke<unknown>('decode_raw_binary', { path: payload.nativeRawPath }));
+        payload.rawPreviews = await makePreviewsNatively(payload.nativeRawPath, payload.buffer, payload.rawFlatField ?? null);
       } else {
         payload.buffer = await cached.readAgain!();
       }
@@ -722,7 +729,7 @@ export class ImageWorkerClient {
     const payload = await this.readSourceAgain(cached);
     // Closed while its file was being read.
     if (this.decodeCache.get(documentId) !== cached) throw new Error(MISSING_DOCUMENT_MESSAGE);
-    const decoded = await this.request<DecodedImage>('decode', payload, [payload.buffer], report);
+    const decoded = await this.request<DecodedImage>('decode', payload, decodeTransfer(payload), report);
     if (this.decodeCache.get(documentId) !== cached) {
       await this.request('dispose', { documentId }).catch(() => undefined);
       throw new Error(MISSING_DOCUMENT_MESSAGE);
@@ -1455,8 +1462,7 @@ export class ImageWorkerClient {
   async decode(payload: DecodeRequest, onProgress?: ProgressReport, readAgain?: () => Promise<ArrayBuffer>) {
     this.cachedPreviewSource = null;
     const cachedPayload = this.cloneDecodeRequest(payload, readAgain);
-    const transfer = payload.highDepthRawBuffer ? [payload.buffer, payload.highDepthRawBuffer] : [payload.buffer];
-    const decoded = await this.request<DecodedImage>('decode', payload, transfer, onProgress);
+    const decoded = await this.request<DecodedImage>('decode', payload, decodeTransfer(payload), onProgress);
     this.decodeCache.set(payload.documentId, {
       payload: cachedPayload,
       estimatedFilmBaseSample: decoded.estimatedFilmBaseSample ?? null,

@@ -3,6 +3,7 @@ import { type DustFindings, type DustScanOptions, type LineEvidence, looksForSof
 import { FILM_DENSITY } from './filmBaseFinder';
 import { type FlatFieldProfile, flatFieldMatches, getFlatFieldTables } from './flatField';
 import { flatFieldParts, type FlatFieldTables, packNativeRequest } from './nativeExport';
+import type { PreviewSize } from './previewLevels';
 
 // What the desktop engine is asked to measure on a RAW, and its answers. Read by
 // `Description` in src-tauri/src/analysis.rs. `nativeEngine.ts` sends the requests.
@@ -20,6 +21,16 @@ export function packFilmBaseRequest(path: string, width: number, height: number,
   // Measured before the scan is mirrored, as in `createWorkerDecodeRequestFromRaw`.
   const scan: ScanDescription = { path, width, height, mirror: false, flatField: map && { gridWidth: map.gridWidth, gridHeight: map.gridHeight } };
   return packNativeRequest({ ...scan, id: 'film-base', dust: null }, { ...flatFieldParts(map && getFlatFieldTables(map)), density: FILM_DENSITY });
+}
+
+/** `mirror`: the previews show the scan as the worker keeps it. */
+export function packPreviewRequest(path: string, width: number, height: number, flatField: FlatFieldProfile | null, mirror: boolean, sizes: PreviewSize[]) {
+  const map = flatField && flatFieldMatches(flatField, width, height) ? flatField : null;
+  const scan: ScanDescription = { path, width, height, mirror, flatField: map && { gridWidth: map.gridWidth, gridHeight: map.gridHeight } };
+  return packNativeRequest(
+    { ...scan, id: 'previews', dust: null, previews: sizes.map((size) => [size.width, size.height]) },
+    { ...flatFieldParts(map && getFlatFieldTables(map)), density: FILM_DENSITY },
+  );
 }
 
 /** All the desktop engine and `judgeDust` need to look for dust, from the worker. */

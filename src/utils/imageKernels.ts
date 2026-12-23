@@ -8,9 +8,10 @@ interface KernelExports extends WebAssembly.Exports {
   process: (data: number, channels: number, params: number, curves: number) => number;
   transform: (source: number, width: number, height: number, output: number, params: number) => number;
   flat_field: (data: number, params: number, gains: number, decode: number, encode: number) => number;
+  downscale: (source: number, output: number, params: number) => number;
 }
 
-type Samples = Float32Array | Float64Array | Uint16Array;
+type Samples = Float32Array | Float64Array | Uint16Array | Uint8Array;
 const BATCH_PIXELS = 16384;
 
 export class ImageKernels {
@@ -26,7 +27,8 @@ export class ImageKernels {
     const pointer = this.exports.pointer(handle);
     return kind === 1 ? new Float64Array(this.exports.memory.buffer, pointer, length)
       : kind === 2 ? new Uint16Array(this.exports.memory.buffer, pointer, length)
-        : new Float32Array(this.exports.memory.buffer, pointer, length);
+        : kind === 3 ? new Uint8Array(this.exports.memory.buffer, pointer, length)
+          : new Float32Array(this.exports.memory.buffer, pointer, length);
   }
   process(data: Float32Array, channels: number, params: Float64Array, curves: Float32Array) {
     this.convert(data.length, channels, params, curves,
@@ -86,6 +88,29 @@ export class ImageKernels {
         if (!this.exports.flat_field(d, p, g, l, e)) throw new Error('Invalid flat-field kernel parameters.');
         data.set(this.view(2, d, count) as Uint16Array, offset);
       }
+    } finally { handles.forEach((handle) => this.exports.release(handle)); }
+  }
+  /** A smaller 8-bit RGBA picture of a 16-bit RGB scan, as `preview.rs` makes it. */
+  downscale(source: Uint16Array, width: number, height: number, targetWidth: number, targetHeight: number) {
+    const handles: number[] = [];
+    try {
+      const rows = Math.min(32, targetHeight);
+      const stride = width * 3;
+      // A strip can begin and end inside a source row.
+      const held = Math.min(height, Math.ceil(rows * height / targetHeight) + 2);
+      const s = this.allocate(2, held * stride); handles.push(s);
+      const d = this.allocate(3, targetWidth * rows * 4); handles.push(d);
+      const p = this.allocate(1, 7); handles.push(p);
+      const result = new Uint8ClampedArray(targetWidth * targetHeight * 4);
+      for (let row = 0; row < targetHeight; row += rows) {
+        const first = Math.min(height - held, Math.floor(row * (height / targetHeight)));
+        const count = Math.min(rows, targetHeight - row);
+        this.view(2, s, held * stride).set(source.subarray(first * stride, (first + held) * stride));
+        this.view(1, p, 7).set([width, height, targetWidth, targetHeight, first, row, count]);
+        if (!this.exports.downscale(s, d, p)) throw new Error('Invalid preview kernel parameters.');
+        result.set(this.view(3, d, targetWidth * count * 4), row * targetWidth * 4);
+      }
+      return result;
     } finally { handles.forEach((handle) => this.exports.release(handle)); }
   }
   transform(source: Uint16Array, width: number, height: number, targetWidth: number, targetHeight: number, geometry: number[]) {

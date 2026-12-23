@@ -28,6 +28,29 @@ describe('decodeDesktopRawForWorker', () => {
   });
 });
 
+describe('previews from the desktop engine', () => {
+  const [width, height] = [600, 300];
+  const decodeWith = (previews: () => unknown) => {
+    invoke.mockReset();
+    invoke.mockImplementation(async (command: string) => {
+      if (command === 'decode_raw_binary') return rawIpcPayload({ width, height, data: new Array(width * height * 3).fill(9000) });
+      return command === 'make_previews' ? previews() : null;
+    });
+    return decodeDesktopRawForWorker(options);
+  };
+
+  it('asks for every size smaller than the scan and passes them on', async () => {
+    const pixels = new Uint8Array(512 * 256 * 4).fill(7).buffer;
+    const { decodeRequest } = await decodeWith(() => pixels);
+    expect(decodeRequest.rawPreviews).toEqual({ buffer: pixels, levels: [{ maxDimension: 512, width: 512, height: 256 }] });
+  });
+
+  it('leaves them to the worker when they are missing or incomplete', async () => {
+    expect((await decodeWith(() => { throw new Error('Another scan has been opened since.'); })).decodeRequest.rawPreviews).toBeUndefined();
+    expect((await decodeWith(() => new ArrayBuffer(12))).decodeRequest.rawPreviews).toBeUndefined();
+  });
+});
+
 describe('createWorkerDecodeRequestFromRaw', () => {
   const [width, height] = [120, 80];
   // A clear strip above a denser picture.

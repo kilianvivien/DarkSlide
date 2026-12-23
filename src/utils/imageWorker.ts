@@ -87,6 +87,7 @@ import { extractExifMetadata, extractRasterColorProfile } from './imageMetadata'
 import { baseDensity, DustSource, dustDensityTable, findDust } from './dustEvidence';
 import { findScannerDust, ScanTrace, traceScan } from './scannerDust';
 import { detectFrame } from './frameDetection';
+import { getPreviewSize, splitNativePreviews } from './previewLevels';
 import { estimateFlare } from './flareEstimation';
 import { estimateLegacyFilmBase, estimateLegacyFlare } from './legacyAnalysis';
 import { applyDustRemoval, applyDustRemoval16 } from './dustRemoval';
@@ -331,6 +332,16 @@ function estimateCanvasDensityBalance(canvas: OffscreenCanvas, filmBaseSample: F
   return computeDensityBalance(imageData, filmBaseSample, inputProfile);
 }
 
+function readCanvas(canvas: OffscreenCanvas) {
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  if (!context) throw new Error('Could not read the preview.');
+  return context.getImageData(0, 0, canvas.width, canvas.height);
+}
+
+function readSmallestPreview(previews: StoredPreview[]) {
+  return readCanvas(previews.reduce((min, preview) => (preview.level.maxDimension < min.level.maxDimension ? preview : min)).canvas);
+}
+
 // Catastrophic-base guard (diagnosis §"Clamp catastrophic base choices"). Run
 // the resolved base through the density inversion against the smallest preview
 // level; if it would crush most of the frame to black, demote the estimate to a
@@ -338,25 +349,15 @@ function estimateCanvasDensityBalance(canvas: OffscreenCanvas, filmBaseSample: F
 // a distrusted sample can never become the hard density zero point.
 function guardFilmBaseAgainstCrush(
   estimate: FilmBaseEstimate | null,
-  previews: StoredPreview[],
+  imageData: ImageData,
   priorDensityBalance: DensityBalance | null,
   inputProfile: InputProfileSpec = 'srgb',
 ): { estimate: FilmBaseEstimate | null; densityBalance: DensityBalance | null } {
-  if (!estimate || previews.length === 0) {
+  if (!estimate) {
     return { estimate, densityBalance: priorDensityBalance };
   }
 
-  const smallest = previews.reduce(
-    (min, preview) => (preview.level.maxDimension < min.level.maxDimension ? preview : min),
-    previews[0],
-  );
-  const ctx = smallest.canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) {
-    return { estimate, densityBalance: priorDensityBalance };
-  }
-
-  const imageData = ctx.getImageData(0, 0, smallest.canvas.width, smallest.canvas.height);
-  const conservative = computeBrightPercentileSample(imageData.data, smallest.canvas.width, smallest.canvas.height, 4);
+  const conservative = computeBrightPercentileSample(imageData.data, imageData.width, imageData.height, 4);
   return applyCrushGuard(estimate, imageData, conservative, priorDensityBalance, inputProfile);
 }
 
@@ -380,23 +381,40 @@ function decodeTiff(buffer: ArrayBuffer) {
   };
 }
 
-function buildPreviewCanvas(source: OffscreenCanvas, maxDimension: number) {
-  const scale = Math.min(1, maxDimension / Math.max(source.width, source.height));
-  const width = Math.max(1, Math.round(source.width * scale));
-  const height = Math.max(1, Math.round(source.height * scale));
+// A RAW's previews come from its 16-bit scan. `made` holds those the desktop
+// engine sent along; the kernels make the same ones.
+interface ScanForPreviews { scan: HighDepthSource; made?: Map<number, ImageData> }
+
+function getScanForPreviews({ metadata, highDepthSource }: StoredDocument): ScanForPreviews | undefined {
+  return highDepthSource && metadata.mime.startsWith('image/x-raw') ? { scan: highDepthSource } : undefined;
+}
+
+function reduceScan({ scan, made }: ScanForPreviews, maxDimension: number) {
+  const { width, height } = getPreviewSize(scan.width, scan.height, maxDimension);
+  if (width === scan.width && height === scan.height) return null;
+  const ready = made?.get(maxDimension);
+  if (ready) return ready;
+  const pixels = getImageKernels()?.downscale(scan.data, scan.width, scan.height, width, height);
+  return pixels ? new ImageData(pixels, width, height) : null;
+}
+
+function buildPreviewCanvas(source: OffscreenCanvas, maxDimension: number, fromScan?: ScanForPreviews) {
+  const { width, height } = getPreviewSize(source.width, source.height, maxDimension);
   const canvas = new OffscreenCanvas(width, height);
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Could not create preview canvas.');
-  ctx.drawImage(source, 0, 0, width, height);
+  const reduced = fromScan && reduceScan(fromScan, maxDimension);
+  if (reduced) ctx.putImageData(reduced, 0, 0);
+  else ctx.drawImage(source, 0, 0, width, height);
   return canvas;
 }
 
-function buildPreviewLevels(sourceCanvas: OffscreenCanvas, displayScaleFactor = 1): StoredPreview[] {
+function buildPreviewLevels(sourceCanvas: OffscreenCanvas, displayScaleFactor = 1, fromScan?: ScanForPreviews): StoredPreview[] {
   const shouldInclude4096 = displayScaleFactor > 1 || Math.max(sourceCanvas.width, sourceCanvas.height) > 4096;
   const previews = PREVIEW_LEVELS
     .filter((maxDimension) => maxDimension < 4096 || shouldInclude4096)
     .map((maxDimension) => {
-      const canvas = buildPreviewCanvas(sourceCanvas, maxDimension);
+      const canvas = buildPreviewCanvas(sourceCanvas, maxDimension, fromScan);
       return {
         level: {
           id: `preview-${maxDimension}`,
@@ -431,7 +449,7 @@ function getOrCreatePreviewByMaxDimension(document: StoredDocument, maxDimension
     return existing;
   }
 
-  const canvas = buildPreviewCanvas(document.sourceCanvas, maxDimension);
+  const canvas = buildPreviewCanvas(document.sourceCanvas, maxDimension, getScanForPreviews(document));
   const preview = {
     level: {
       id: `preview-${maxDimension}`,
@@ -1425,7 +1443,7 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
     const flatFieldMs = performance.now() - startedAt;
     const prepared = createWorkerDecodeRequestFromRaw(payload.documentId, payload.fileName, payload.size, raw, true, payload.rawFilmBase);
     const preparedAt = performance.now();
-    const decoded = await handleDecode({ ...prepared, displayScaleFactor: payload.displayScaleFactor }, report);
+    const decoded = await handleDecode({ ...prepared, displayScaleFactor: payload.displayScaleFactor, rawPreviews: payload.rawPreviews }, report);
     if (payload.nativeRawPath) {
       getStoredDocument(payload.documentId).nativeSource = {
         path: payload.nativeRawPath,
@@ -1470,7 +1488,8 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
     assertSupportedDimensions(canvas.width, canvas.height);
 
     report('Building previews', 0.45);
-    const previewStore = buildPreviewLevels(canvas, payload.displayScaleFactor);
+    const previewStore = buildPreviewLevels(canvas, payload.displayScaleFactor, highDepthSource
+      && { scan: highDepthSource, made: payload.rawPreviews && splitNativePreviews(payload.rawPreviews) });
     report('Reading the negative', 0.7);
     const rawEstimate = payload.precomputedFilmBase
       ?? normalizeFilmBaseEstimate(payload.precomputedFilmBaseSample ?? estimateCanvasFilmBase(canvas));
@@ -1479,7 +1498,7 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
     const priorDensityBalance = highDepthSource && rawEstimate
       ? computeRawDensityBalance(highDepthSource.data, width, height, rawEstimate.sample, sourceProfile)
       : estimateCanvasDensityBalance(canvas, rawEstimate?.sample ?? null, sourceProfile);
-    const guarded = guardFilmBaseAgainstCrush(rawEstimate, previewStore, priorDensityBalance, sourceProfile);
+    const guarded = guardFilmBaseAgainstCrush(rawEstimate, readSmallestPreview(previewStore), priorDensityBalance, sourceProfile);
     const estimatedFilmBase = guarded.estimate;
     const estimatedFilmBaseSample = estimatedFilmBase?.sample ?? null;
     // Only a camera-native decode (it carries its camera matrix) is measured
@@ -1598,7 +1617,7 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
   report('Reading the negative', 0.7);
   const rasterEstimate = normalizeFilmBaseEstimate(estimateCanvasFilmBase(decodedCanvas));
   const rasterPriorDensityBalance = estimateCanvasDensityBalance(decodedCanvas, rasterEstimate?.sample ?? null, sourceProfile);
-  const rasterGuarded = guardFilmBaseAgainstCrush(rasterEstimate, previewStore, rasterPriorDensityBalance, sourceProfile);
+  const rasterGuarded = guardFilmBaseAgainstCrush(rasterEstimate, readSmallestPreview(previewStore), rasterPriorDensityBalance, sourceProfile);
   const estimatedFilmBase = rasterGuarded.estimate;
   const estimatedFilmBaseSample = estimatedFilmBase?.sample ?? null;
   const estimatedDensityBalance = rasterGuarded.densityBalance;
@@ -2103,9 +2122,16 @@ function handleLegacyAnalysis({ documentId, rawBuffer, rawFlatField }: LegacyAna
   const balance = raw && estimate
     ? computeRawDensityBalance(raw.data, raw.width, raw.height, estimate.sample, profile)
     : estimateCanvasDensityBalance(document.sourceCanvas, estimate?.sample ?? null, profile);
-  const guarded = guardFilmBaseAgainstCrush(estimate, document.previews, balance, profile);
+  // 1.3 read these from pictures the browser made smaller.
+  const readReduced = (maxDimension: number) => {
+    const canvas = buildPreviewCanvas(document.sourceCanvas, maxDimension);
+    const image = readCanvas(canvas);
+    releaseCanvas(canvas);
+    return image;
+  };
+  const guarded = guardFilmBaseAgainstCrush(estimate, readReduced(512), balance, profile);
   if (!guarded.estimate) return null;
-  const preview = readAnalysisPreview(documentId);
+  const preview = readReduced(1024);
   return {
     filmBase: guarded.estimate,
     densityBalance: document.cameraColorMatrix ? asCameraMeasuredBalance(guarded.densityBalance) : guarded.densityBalance,

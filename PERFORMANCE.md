@@ -236,3 +236,15 @@ Measured in a desktop build on an M4 Pro, 8 frames of 24 MP, second of two runs.
   compares every number of 8 searches on each bench scan.
 - The browser, TIFF scans and any failure in Rust use the TypeScript as before.
 - The other analysis steps take 50 ms or less each and stay in the worker.
+
+## Previews of a RAW in Rust
+
+- Rust makes the smaller pictures of a RAW (`image-kernels/src/preview.rs`), in
+  about 18 ms with the transfer. The worker runs the same code as WebAssembly
+  when Rust cannot, and gives the same pixels.
+- Up to 1024 px they equal WebKit's own on every pixel, so crop, flare, film
+  base and tone are unchanged on the 24 bench scans. Larger ones, for the
+  screen, are rounded instead of cut off: at most 1 in 255 apart for 93 to 99% of
+  values, depending on the scan.
+- Speed is unchanged. Peak memory is 0.1 to 0.3 GB higher while the full pixels
+  still go to the web view as well.

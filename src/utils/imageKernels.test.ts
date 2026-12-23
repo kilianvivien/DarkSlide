@@ -15,6 +15,22 @@ beforeAll(async () => {
 afterEach(() => setImageKernels(null));
 
 describe('Rust image kernel parity', () => {
+  it('takes the nearest pixel for small pictures and reads between pixels for large ones', () => {
+    for (const [width, height, targetWidth, targetHeight] of [[150, 101, 60, 40], [1500, 90, 1200, 72]]) {
+      const source = Uint16Array.from({ length: width * height * 3 }, (_, i) => (i * 7919) % 65536);
+      const expected = new Uint8ClampedArray(targetWidth * targetHeight * 4).fill(255);
+      const nearest = targetWidth <= 1024;
+      for (let y = 0; y < targetHeight; y += 1) for (let x = 0; x < targetWidth; x += 1) for (let c = 0; c < 3; c += 1) {
+        const [sx, sy] = [(x + 0.5) * (width / targetWidth), (y + 0.5) * (height / targetHeight)].map((v) => (nearest ? Math.floor(v) : v - 0.5));
+        const [x0, y0] = [Math.floor(sx), Math.floor(sy)];
+        const at = (dx: number, dy: number) => source[(Math.min(height - 1, y0 + dy) * width + Math.min(width - 1, x0 + dx)) * 3 + c];
+        const top = at(0, 0) + (at(1, 0) - at(0, 0)) * (sx - x0);
+        const bottom = at(0, 1) + (at(1, 1) - at(0, 1)) * (sx - x0);
+        expected[(y * targetWidth + x) * 4 + c] = (top + (bottom - top) * (sy - y0)) / 257;
+      }
+      expect(kernels.downscale(source, width, height, targetWidth, targetHeight)).toEqual(expected);
+    }
+  });
   it('matches every flat-field sample, including padded edges and the last partial batch', () => {
     const width = 73; const height = 45;
     const profile: FlatFieldProfile = { version: 1, name: 'parity', width, height,

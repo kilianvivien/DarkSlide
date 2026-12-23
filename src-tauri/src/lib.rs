@@ -461,7 +461,8 @@ pub fn benchmark_export(job: &Path, samples: &Path, output: &Path) -> Result<f64
 }
 
 /// Runs analysis requests on raw 16-bit samples, for `npm run bench:analysis`.
-/// Returns the reply to each as JSON, with the time in milliseconds.
+/// Returns the reply to each as JSON, with the time in milliseconds. Previews
+/// are written beside their request, as `.out`.
 pub fn benchmark_analysis(samples: &Path, jobs: &[PathBuf]) -> Result<Vec<(f64, String)>, String> {
     let read = |path: &Path| fs::read(path).map_err(|error| error.to_string());
     let data: Vec<u16> = read(samples)?.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
@@ -470,6 +471,12 @@ pub fn benchmark_analysis(samples: &Path, jobs: &[PathBuf]) -> Result<Vec<(f64, 
         let job = analysis::Job::parse(&read(path)?)?;
         (scan.width, scan.height) = (job.width, job.height);
         let start = std::time::Instant::now();
+        if job.wants_previews() {
+            let pictures = job.previews(&scan)?;
+            let took = start.elapsed().as_secs_f64() * 1000.0;
+            fs::write(path.with_extension("out"), pictures).map_err(|error| error.to_string())?;
+            return Ok((took, "null".to_string()));
+        }
         let reply = if job.wants_dust() { serde_json::to_string(&job.dust(&scan, &|_, _| {})?) } else { serde_json::to_string(&job.film_base(&scan)?) };
         Ok((start.elapsed().as_secs_f64() * 1000.0, reply.map_err(|error| error.to_string())?))
     }).collect()
@@ -612,6 +619,17 @@ async fn measure_film_base(app: tauri::AppHandle, request: tauri::ipc::Request<'
     let path = readable_raw(&app, &job.path).await?;
     let scan = app.state::<export::LastScan>().get(&path).ok_or("Another scan has been opened since.")?;
     tauri::async_runtime::spawn_blocking(move || job.film_base(&scan)).await.map_err(|error| error.to_string())?
+}
+
+/// Smaller pictures of the scan that was just decoded. Like the film base, it
+/// never decodes the file again.
+#[tauri::command]
+async fn make_previews(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Response, String> {
+    let job = analysis::Job::parse(&request_bytes(&request)?)?;
+    let path = readable_raw(&app, &job.path).await?;
+    let scan = app.state::<export::LastScan>().get(&path).ok_or("Another scan has been opened since.")?;
+    let pictures = tauri::async_runtime::spawn_blocking(move || job.previews(&scan)).await.map_err(|error| error.to_string())??;
+    Ok(tauri::ipc::Response::new(pictures))
 }
 
 /// Looks for dust and measures each mark. The interface judges them.
@@ -950,6 +968,7 @@ pub fn run() {
             save_file_binary,
             render_export,
             measure_film_base,
+            make_previews,
             search_dust,
             save_finished_export,
             save_finished_export_as,

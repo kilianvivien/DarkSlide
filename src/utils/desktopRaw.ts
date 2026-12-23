@@ -2,7 +2,7 @@ import type { DecodeRequest } from '../types';
 import { decodeRawIpcPayload, normalizeRawIpcBuffer } from './rawImport';
 import type { FlatFieldBuildResult } from './flatField';
 import { getActiveFlatFieldProfile } from './flatFieldStore';
-import { measureFilmBaseNatively } from './nativeEngine';
+import { makePreviewsNatively, measureFilmBaseNatively } from './nativeEngine';
 
 export interface DesktopRawDecodeForWorkerOptions {
   documentId: string;
@@ -46,13 +46,14 @@ export async function decodeDesktopRawForWorker(options: DesktopRawDecodeForWork
   const rawResult = decodeRawIpcPayload(buffer);
   const rawFlatField = getActiveFlatFieldProfile();
   const rawFilmBase = await measureFilmBaseNatively(options.path, rawResult.width, rawResult.height, rawFlatField);
+  const rawPreviews = await makePreviewsNatively(options.path, buffer, rawFlatField);
 
   return {
     rawResult,
     decodeRequest: {
       documentId: options.documentId, fileName: options.fileName, size: options.size,
       buffer, mime: 'image/x-raw-ipc', nativeRawPath: options.path, rawNativeMs,
-      rawFlatField, rawFilmBase,
+      rawFlatField, rawFilmBase, rawPreviews,
       cameraColorMatrix: rawResult.cameraColorMatrix,
     } satisfies DecodeRequest,
   };
