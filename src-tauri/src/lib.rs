@@ -207,16 +207,22 @@ async fn with_file_access<T: Send + 'static>(
 }
 
 #[tauri::command]
-async fn decode_raw_binary(app: tauri::AppHandle, path: String, classic: Option<bool>) -> Result<tauri::ipc::Response, String> {
+async fn decode_raw_binary(app: tauri::AppHandle, path: String, classic: Option<bool>, full: Option<bool>) -> Result<tauri::ipc::Response, String> {
     let path = with_file_access(app.clone(), move |access, granted| {
         let path = access.readable(Path::new(&path), RAW_EXTENSIONS, granted)?;
         access.remember_file(&path);
         path.into_os_string().into_string().map_err(|_| "The file path contains unsupported characters.".to_string())
     }).await?;
     let classic = classic.unwrap_or(false);
+    let full = classic || full.unwrap_or(false);
+    if !full {
+        if let Some((_, header)) = app.state::<export::ScanCache>().lookup(Path::new(&path)) {
+            return Ok(tauri::ipc::Response::new(header));
+        }
+    }
     app.state::<export::ScanCache>().reserve_decode();
     let bytes = run_raw_decode(path.clone(), classic, move |decoded| {
-        let bytes = encode_raw_ipc_payload(&decoded)?;
+        let bytes = if full { encode_raw_ipc_payload(&decoded)? } else { encode_raw_header(&decoded)? };
         // An export right after this does not have to read the file again.
         if !classic { app.state::<export::ScanCache>().keep(Path::new(&path), Arc::new(decoded.into_scan()), bytes[..RAW_IPC_HEADER_BYTES].to_vec()); }
         Ok(bytes)

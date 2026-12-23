@@ -67,3 +67,13 @@ describe('createWorkerDecodeRequestFromRaw', () => {
     expect(request(null)).toBeNull();
   });
 });
+
+it('accepts a native header without treating it as a complete fallback raster', async () => {
+  const { decodeRawIpcPayload } = await import('./rawImport');
+  const header = rawIpcPayload({ width: 2, height: 1, orientation: 7, data: [1, 2, 3, 4, 5, 6] }).slice(0, 68);
+  invoke.mockImplementation(async (command: string) => command === 'decode_raw_binary' ? header : null);
+  const { rawResult, decodeRequest } = await decodeDesktopRawForWorker(options);
+  expect(rawResult).toMatchObject({ width: 2, height: 1, orientation: 7, headerOnly: true });
+  expect(decodeRequest.buffer.byteLength).toBe(68);
+  expect(() => decodeRawIpcPayload(header)).toThrow(/length/);
+});

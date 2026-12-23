@@ -111,7 +111,7 @@ export function normalizeRawIpcBuffer(payload: unknown): ArrayBuffer {
  * Validates and unpacks a binary RAW payload. Every field is checked before
  * any allocation so a truncated or corrupted payload fails cleanly.
  */
-export function decodeRawIpcPayload(payload: unknown): RawDecodeResult {
+export function decodeRawHeader(payload: unknown) {
   const bytes = toRawIpcBytes(payload);
   if (bytes.byteLength < RAW_IPC_HEADER_BYTES) {
     throw new Error('RAW decode payload is truncated.');
@@ -144,7 +144,7 @@ export function decodeRawIpcPayload(payload: unknown): RawDecodeResult {
   if (sampleCount !== width * height * 3) {
     throw new Error(`RAW decode payload has ${sampleCount} samples for a ${width}x${height} image.`);
   }
-  if (bytes.byteLength !== RAW_IPC_HEADER_BYTES + sampleCount * 2) {
+  if (bytes.byteLength !== RAW_IPC_HEADER_BYTES && bytes.byteLength !== RAW_IPC_HEADER_BYTES + sampleCount * 2) {
     throw new Error('RAW decode payload length does not match its header.');
   }
 
@@ -157,6 +157,19 @@ export function decodeRawIpcPayload(payload: unknown): RawDecodeResult {
     cameraColorMatrix = matrix as ColorMatrix;
   }
 
+  return {
+    width, height, color_space: 'sRGB', bitDepth: 16 as const, transfer: 'srgb' as const,
+    orientation: orientation === 0 ? null : orientation, cameraColorMatrix,
+    headerOnly: bytes.byteLength === RAW_IPC_HEADER_BYTES,
+  };
+}
+
+export function decodeRawIpcPayload(payload: unknown): RawDecodeResult {
+  const { headerOnly, ...header } = decodeRawHeader(payload);
+  if (headerOnly) throw new Error('RAW decode payload length does not match its header.');
+  const bytes = toRawIpcBytes(payload);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const sampleCount = header.width * header.height * 3;
   const dataOffset = bytes.byteOffset + RAW_IPC_HEADER_BYTES;
   let data: Uint16Array;
   if (IS_LITTLE_ENDIAN && dataOffset % 2 === 0) {
@@ -168,16 +181,7 @@ export function decodeRawIpcPayload(payload: unknown): RawDecodeResult {
     }
   }
 
-  return {
-    width,
-    height,
-    data,
-    color_space: 'sRGB',
-    bitDepth: 16,
-    transfer: 'srgb',
-    orientation: orientation === 0 ? null : orientation,
-    cameraColorMatrix,
-  };
+  return { ...header, data };
 }
 
 function normalizeRawHighDepthBuffer(rawResult: RawDecodeResult, takeOwnership = false) {

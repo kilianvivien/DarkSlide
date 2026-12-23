@@ -1,5 +1,5 @@
 import type { DecodeRequest } from '../types';
-import { decodeRawIpcPayload, normalizeRawIpcBuffer } from './rawImport';
+import { decodeRawHeader, normalizeRawIpcBuffer } from './rawImport';
 import type { FlatFieldBuildResult } from './flatField';
 import { getActiveFlatFieldProfile } from './flatFieldStore';
 import { measureFilmBaseNatively, readOverviewNatively } from './nativeEngine';
@@ -15,7 +15,7 @@ export interface DesktopRawDecodeForWorkerOptions {
 // no gains) and turns it into a flat-field map.
 export async function buildFlatFieldFromRawPath(path: string, name: string): Promise<FlatFieldBuildResult> {
   const { invoke } = await import('@tauri-apps/api/core');
-  const buffer = normalizeRawIpcBuffer(await invoke<unknown>('decode_raw_binary', { path }));
+  const buffer = normalizeRawIpcBuffer(await invoke<unknown>('decode_raw_binary', { path, full: true }));
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL('./calibrationWorker.ts', import.meta.url), { type: 'module' });
     const timer = setTimeout(() => { worker.terminate(); reject(new Error('Flat-field calibration timed out.')); }, 30_000);
@@ -41,9 +41,8 @@ export async function decodeDesktopRawForWorker(options: DesktopRawDecodeForWork
   const startedAt = performance.now();
   const buffer = normalizeRawIpcBuffer(await invoke<unknown>('decode_raw_binary', { path: options.path }));
   const rawNativeMs = performance.now() - startedAt;
-  // Header validation and a typed view are cheap; every pixel operation runs
-  // in the image worker, which takes ownership of the original IPC buffer.
-  const rawResult = decodeRawIpcPayload(buffer);
+  // Ordinary imports leave the full scan in the desktop engine.
+  const rawResult = decodeRawHeader(buffer);
   const rawFlatField = getActiveFlatFieldProfile();
   const rawFilmBase = await measureFilmBaseNatively(options.path, rawResult.width, rawResult.height, rawFlatField);
   const rawOverview = await readOverviewNatively(options.path, buffer, rawFlatField);

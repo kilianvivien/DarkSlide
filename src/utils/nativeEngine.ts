@@ -8,7 +8,7 @@ import type { FilmBaseMeasure } from './filmBaseFinder';
 import type { FlatFieldProfile } from './flatField';
 import { nameFindings, type NativeDustFindings, type NativeDustPlan, packDustRequest, packFilmBaseRequest, packOverviewRequest } from './nativeAnalysis';
 import { getReducedPreviewSizes } from './previewLevels';
-import { decodeRawIpcPayload, mirrorFromExifOrientation, normalizeRawIpcBuffer } from './rawImport';
+import { decodeRawHeader, mirrorFromExifOrientation, normalizeRawIpcBuffer } from './rawImport';
 import { getOverviewBytes, type RawOverview } from './rawOverview';
 
 // Sends requests to the desktop engine. The analysis functions return
@@ -52,7 +52,7 @@ export async function measureFilmBaseNatively(path: string, width: number, heigh
 /** What the import needs of a RAW decoded just before, `payload` being that decode. */
 export async function readOverviewNatively(path: string, payload: ArrayBuffer, flatField: FlatFieldProfile | null): Promise<RawOverview | undefined> {
   try {
-    const raw = decodeRawIpcPayload(payload);
+    const raw = decodeRawHeader(payload);
     // Larger scans keep no 16-bit data in the worker, which then uses its canvas.
     if (raw.width * raw.height > MAX_HIGH_DEPTH_RAW_PIXELS) return undefined;
     const levels = getReducedPreviewSizes(raw.width, raw.height);

@@ -1,3 +1,4 @@
+import { toFilmBaseEstimate } from './filmBaseFinder';
 import { packRegion, readBands, readNative } from './nativeRegion';
 import type { PixelRect } from './highDepthGeometry';
 import { partOf, type ProgressReport } from './activityStore';
@@ -97,7 +98,7 @@ import { estimateFlare } from './flareEstimation';
 import { estimateLegacyFilmBase, estimateLegacyFlare } from './legacyAnalysis';
 import { applyDustRemoval, applyDustRemoval16 } from './dustRemoval';
 import { copyQuarterTurn, getHighDepthGeometry } from './highDepthGeometry';
-import { type FlatFieldProfile, getFlatFieldTables } from './flatField';
+import { flatFieldMatches, type FlatFieldProfile, getFlatFieldTables } from './flatField';
 import type { ConversionArguments } from './conversionBands';
 import type { NativeDustPlan } from './nativeAnalysis';
 import type { NativeExportPlan } from './nativeExport';
@@ -108,7 +109,7 @@ import {
 } from './workerGeometryCache';
 import { sampleCubeLut } from './cubeLut';
 import { clamp } from './math';
-import { rgb16ToRgba8, applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, measureTone, computeBrightPercentileSample, estimateFilmBase, mirrorFromExifOrientation } from './rawImport';
+import { decodeRawHeader, rgb16ToRgba8, applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, measureTone, computeBrightPercentileSample, estimateFilmBase, mirrorFromExifOrientation } from './rawImport';
 import { usesColorChannelPipeline } from './pipelineIntent';
 import { encodeExportRaster, encodeHighDepthHead, getTargetDimensions } from './exportEncoder';
 import {
@@ -1521,10 +1522,26 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
   await loadImageKernels();
   if (payload.mime === 'image/x-raw-ipc') {
     const startedAt = performance.now();
-    const raw = decodeRawIpcPayload(payload.buffer);
-    const flatField = applyFlatFieldToRawResult(raw, payload.rawFlatField ?? null);
+    const header = decodeRawHeader(payload.buffer);
+    const { width, height } = header;
+    assertSupportedDimensions(width, height);
+    const path = payload.nativeRawPath;
+    const field = payload.rawFlatField;
+    const native = header.headerOnly && path && payload.rawOverview && payload.rawFilmBase
+      && Math.max(width, height) > 2048;
+    const raw = native ? null : decodeRawIpcPayload(header.headerOnly && path ? await readNative(path) : payload.buffer);
+    const flatField = raw ? applyFlatFieldToRawResult(raw, field ?? null)
+      : !field ? 'off' : flatFieldMatches(field, width, height) ? 'applied' : 'camera-mismatch';
     const flatFieldMs = performance.now() - startedAt;
-    const prepared = createWorkerDecodeRequestFromRaw(payload.documentId, payload.fileName, payload.size, raw, true, payload.rawFilmBase);
+    const prepared: DecodeRequest = raw
+      ? createWorkerDecodeRequestFromRaw(payload.documentId, payload.fileName, payload.size, raw, true, payload.rawFilmBase)
+      : {
+        documentId: payload.documentId, fileName: payload.fileName, size: payload.size, mime: 'image/x-raw-rgba',
+        buffer: new ArrayBuffer(0), nativeRawPath: path, rawDimensions: { width, height },
+        precomputedFilmBase: toFilmBaseEstimate(payload.rawFilmBase ?? null),
+        declaredColorProfileName: header.color_space, cameraColorMatrix: header.cameraColorMatrix,
+        mirrorHorizontal: mirrorFromExifOrientation(header.orientation),
+      };
     const preparedAt = performance.now();
     const decoded = await handleDecode({ ...prepared, displayScaleFactor: payload.displayScaleFactor, rawOverview: payload.rawOverview }, report);
     if (payload.nativeRawPath) {
@@ -1543,11 +1560,10 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
     }
 
     const { width, height } = payload.rawDimensions;
-    let canvas = new OffscreenCanvas(width, height);
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) {
-      throw new Error('Could not create RAW decode canvas.');
-    }
+    assertSupportedDimensions(width, height);
+    const nativeOnly = Boolean(payload.nativeRawPath && payload.rawOverview && !payload.buffer.byteLength);
+    const imageData = nativeOnly ? undefined : new ImageData(new Uint8ClampedArray(payload.buffer), width, height);
+    let canvas = imageData && canvasOf(imageData);
 
     let highDepthSource: HighDepthSource | undefined = payload.highDepthRawBuffer
       ? {
@@ -1558,31 +1574,31 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
         transfer: payload.highDepthRawTransfer ?? 'srgb',
       }
       : undefined;
-    const imageData = new ImageData(new Uint8ClampedArray(payload.buffer), width, height);
-    ctx.putImageData(imageData, 0, 0);
 
-    if (payload.mirrorHorizontal) {
+    if (canvas && payload.mirrorHorizontal) {
       canvas = mirrorCanvasHorizontal(canvas);
       if (highDepthSource) {
         highDepthSource = mirrorHighDepthSource(highDepthSource);
       }
     }
 
-    assertSupportedDimensions(canvas.width, canvas.height);
-
     report('Building previews', 0.45);
-    const overview = highDepthSource && payload.rawOverview && readOverview(payload.rawOverview);
-    const previewStore = buildPreviewLevels(canvas, payload.displayScaleFactor, highDepthSource
-      && { scan: highDepthSource, made: overview?.previews });
+    const overview = payload.rawOverview && readOverview(payload.rawOverview);
+    const previewStore: StoredPreview[] = canvas
+      ? buildPreviewLevels(canvas, payload.displayScaleFactor, highDepthSource && { scan: highDepthSource, made: overview?.previews })
+      : Array.from(overview!.previews, ([maxDimension, image]) => ({
+        level: { id: `preview-${maxDimension}`, maxDimension, width: image.width, height: image.height },
+        canvas: canvasOf(image),
+      }));
     report('Reading the negative', 0.7);
     const rawEstimate = payload.precomputedFilmBase
-      ?? normalizeFilmBaseEstimate(payload.precomputedFilmBaseSample ?? estimateCanvasFilmBase(canvas));
+      ?? normalizeFilmBaseEstimate(payload.precomputedFilmBaseSample ?? (canvas ? estimateCanvasFilmBase(canvas) : null));
     const decoderColorProfileId = payload.declaredColorProfileId ?? getColorProfileIdFromName(payload.declaredColorProfileName);
     const sourceProfile = decoderColorProfileId ?? 'srgb';
     const samples = overview?.samples ?? (highDepthSource && sampleScan(highDepthSource.data, width, height, 3, 65535));
     const priorDensityBalance = samples && rawEstimate
       ? measureDensityBalance(samples, rawEstimate.sample, sourceProfile)
-      : estimateCanvasDensityBalance(canvas, rawEstimate?.sample ?? null, sourceProfile);
+      : canvas ? estimateCanvasDensityBalance(canvas, rawEstimate?.sample ?? null, sourceProfile) : null;
     const guarded = guardFilmBaseAgainstCrush(rawEstimate, readSmallestPreview(previewStore), priorDensityBalance, sourceProfile);
     const estimatedFilmBase = guarded.estimate;
     const estimatedFilmBaseSample = estimatedFilmBase?.sample ?? null;
@@ -1597,11 +1613,10 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
       mime: payload.mime,
       extension: getFileExtension(payload.fileName),
       size: payload.size,
-      width: canvas.width,
-      height: canvas.height,
+      width, height,
       decoderColorProfileName: payload.declaredColorProfileName ?? null,
       decoderColorProfileId,
-      ...(highDepthSource ? { sourceBitDepth: 16 as const } : {}),
+      ...(highDepthSource || nativeOnly ? { sourceBitDepth: 16 as const } : {}),
     };
 
     documents.set(payload.documentId, {
@@ -1625,8 +1640,8 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
 
     return {
       metadata,
-      ...measureTone(samples ?? sampleGrid(imageData.data, width, height, 4, 255), estimatedFilmBase, sourceProfile),
-      previewLevels: previewStore.map((preview) => preview.level),
+      ...measureTone(samples ?? sampleGrid(imageData!.data, width, height, 4, 255), estimatedFilmBase, sourceProfile),
+      previewLevels: [...previewStore.map((preview) => preview.level), ...(nativeOnly ? [sourceLevel(getStoredDocument(payload.documentId))] : [])],
       estimatedFlare,
       estimatedFilmBaseSample,
       estimatedFilmBase,
@@ -2618,9 +2633,11 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
         reply(request, handleComputeFlare(request.payload.documentId));
         return;
       case 'legacy-analysis':
+        await restoreSource(getStoredDocument(request.payload.documentId));
         reply(request, handleLegacyAnalysis(request.payload));
         return;
       case 'dust-detect':
+        await restoreSource(getStoredDocument(request.payload.documentId));
         reply(request, handleDustDetect(request.payload, reportTo(request)));
         return;
       case 'native-dust-plan':
