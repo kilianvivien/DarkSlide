@@ -1,5 +1,6 @@
 import piexif from 'piexifjs';
-import { ColorProfileId, ExifMetadata, ExportOptions, ExportResult, ParsedInputProfile } from '../types';
+import { ColorProfileId, ExifMetadata, ExportOptions, ParsedInputProfile } from '../types';
+import { readBlobBytes } from './binaryEncoding';
 import { getColorProfileDescription, getColorProfileIcc, identifyIccProfile, parseInputIccProfile } from './colorProfiles';
 import { embedIccInBlob } from './iccEmbed';
 
@@ -314,7 +315,7 @@ export async function injectExifIntoJpeg(blob: Blob, sourceExif?: ExifMetadata):
 }
 
 export async function injectPngTextChunk(blob: Blob, key: string, value: string): Promise<Blob> {
-  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const bytes = await readBlobBytes(blob);
   if (bytes.length < PNG_SIGNATURE.length || !PNG_SIGNATURE.every((byte, index) => bytes[index] === byte)) {
     return blob;
   }
@@ -377,11 +378,11 @@ async function splitAtPixels(blob: Blob, format: ExportOptions['format']): Promi
   return whole;
 }
 
-export async function finalizeExportBlob(
-  result: ExportResult,
+export async function finalizeExportBlob<T extends { blob: Blob; profileEmbedded?: boolean }>(
+  result: T,
   options: ExportOptions,
   sourceExif?: ExifMetadata,
-): Promise<ExportResult> {
+): Promise<T> {
   const { head, pixels } = await splitAtPixels(result.blob, options.format);
   let blob = head;
 

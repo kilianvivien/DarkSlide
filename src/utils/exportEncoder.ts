@@ -118,7 +118,7 @@ async function resizeImageData(raster: ImageData, targetWidth: number, targetHei
   return targetContext.getImageData(0, 0, targetWidth, targetHeight);
 }
 
-function getTargetDimensions(width: number, height: number, targetMaxDimension: number | null) {
+export function getTargetDimensions(width: number, height: number, targetMaxDimension: number | null) {
   const longestEdge = Math.max(width, height);
   const scale = targetMaxDimension && targetMaxDimension < longestEdge ? targetMaxDimension / longestEdge : 1;
   return {
@@ -298,15 +298,27 @@ function rgbStrip(raster: ExportRaster, firstRow: number, rows: number, bitDepth
   return new Uint8Array(samples.buffer);
 }
 
+function encodePngHead(size: Pick<ExportRaster, 'width' | 'height'>, bitDepth: ExportBitDepth, iccProfile?: Uint8Array | null, profileName?: string | null) {
+  const ihdr = new Uint8Array(13);
+  writeUint32Be(ihdr, 0, size.width); writeUint32Be(ihdr, 4, size.height);
+  ihdr[8] = bitDepth; ihdr[9] = 2;
+  return concatUint8Arrays([PNG_SIGNATURE, buildPngChunk('IHDR', ihdr), ...(iccProfile ? [createIccPngChunk(iccProfile, profileName ?? undefined)] : [])]);
+}
+
+/** A 16-bit file up to its first pixel, for an engine that writes the rest. */
+export function encodeHighDepthHead(size: { width: number; height: number }, options: ExportOptions) {
+  const iccProfile = options.embedOutputProfile ? getColorProfileIcc(options.outputProfileId) : null;
+  const head = options.format === 'image/png'
+    ? encodePngHead(size, 16, iccProfile, iccProfile && getColorProfileDescription(options.outputProfileId))
+    : encodeTiffHeader(size, 16, size.width * size.height * 6, iccProfile);
+  return { head, profileEmbedded: iccProfile !== null };
+}
+
 export async function encodePngBlob(raster: ExportRaster, bitDepth: ExportBitDepth, iccProfile?: Uint8Array | null, profileName?: string | null, onProgress?: EncodeProgress) {
   if (typeof CompressionStream === 'undefined') {
     return new Blob([encodePng(raster, bitDepth, iccProfile, profileName)], { type: 'image/png' });
   }
-  const ihdr = new Uint8Array(13);
-  writeUint32Be(ihdr, 0, raster.width); writeUint32Be(ihdr, 4, raster.height);
-  ihdr[8] = bitDepth; ihdr[9] = 2;
-  const parts: BlobPart[] = [PNG_SIGNATURE, buildPngChunk('IHDR', ihdr)];
-  if (iccProfile) parts.push(createIccPngChunk(iccProfile, profileName ?? undefined));
+  const parts: BlobPart[] = [encodePngHead(raster, bitDepth, iccProfile, profileName)];
   const rowBytes = raster.width * 3 * (bitDepth === 16 ? 2 : 1);
   const rowsPerStrip = Math.max(1, Math.floor(512 * 1024 / rowBytes));
   let y = 0;

@@ -1,5 +1,5 @@
 import { ExportFormat } from '../types';
-import { buildPngChunk, concatUint8Arrays, deflateStore, readUint32Le, writeUint32Le } from './binaryEncoding';
+import { buildPngChunk, concatUint8Arrays, deflateStore, readBlobBytes, readUint32Le, writeUint32Le } from './binaryEncoding';
 
 const JPEG_SOI_MARKER = 0xffd8;
 const PNG_SIGNATURE = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -102,7 +102,7 @@ function stripExistingPngIccChunks(bytes: Uint8Array) {
 }
 
 export async function embedIccInJpeg(jpegBlob: Blob, iccProfile: Uint8Array) {
-  const sourceBytes = stripExistingJpegIccSegments(new Uint8Array(await jpegBlob.arrayBuffer()));
+  const sourceBytes = stripExistingJpegIccSegments(await readBlobBytes(jpegBlob));
   if (sourceBytes.length < 2 || readUint16(sourceBytes, 0) !== JPEG_SOI_MARKER) {
     return jpegBlob;
   }
@@ -139,7 +139,7 @@ export async function embedIccInJpeg(jpegBlob: Blob, iccProfile: Uint8Array) {
 }
 
 export async function embedIccInPng(pngBlob: Blob, iccProfile: Uint8Array, profileName = 'ICC Profile') {
-  const sourceBytes = stripExistingPngIccChunks(new Uint8Array(await pngBlob.arrayBuffer()));
+  const sourceBytes = stripExistingPngIccChunks(await readBlobBytes(pngBlob));
   if (sourceBytes.length < PNG_SIGNATURE.length || !PNG_SIGNATURE.every((byte, index) => sourceBytes[index] === byte)) {
     return pngBlob;
   }
@@ -210,7 +210,7 @@ function writeTiffUint32(bytes: Uint8Array, offset: number, value: number, endia
 }
 
 export async function embedIccInTiff(tiffBlob: Blob, iccProfile: Uint8Array) {
-  const sourceBytes = new Uint8Array(await tiffBlob.arrayBuffer());
+  const sourceBytes = await readBlobBytes(tiffBlob);
   const endian = getTiffEndian(sourceBytes);
   if (!endian) {
     throw new IccEmbedValidationError('TIFF ICC embedding requires a valid TIFF byte-order marker.', 'image/tiff');
@@ -278,7 +278,7 @@ function createWebpChunk(type: string, payload: Uint8Array) {
 }
 
 export async function embedIccInWebp(webpBlob: Blob, iccProfile: Uint8Array) {
-  const sourceBytes = new Uint8Array(await webpBlob.arrayBuffer());
+  const sourceBytes = await readBlobBytes(webpBlob);
   if (
     sourceBytes.length < 12
     || readFourCc(sourceBytes, 0) !== 'RIFF'

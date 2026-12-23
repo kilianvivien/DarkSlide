@@ -54,6 +54,7 @@ vi.mock('@tauri-apps/api/path', () => ({
 }));
 
 import { confirmDeletePreset, confirmReplacePresetLibrary, getDesktopDownloadsDirectory, isDesktopShell, openDirectory, openImageFile, openImageFolder, openInExternalEditor, openMultipleImageFiles, openPresetBackupFile, openPresetFile, saveExportBlob, savePresetBackupFile, savePresetFile, saveToDirectory } from './fileBridge';
+import { NativeExportFile } from './nativeExport';
 
 describe('fileBridge', () => {
   beforeEach(() => {
@@ -247,6 +248,26 @@ describe('fileBridge', () => {
     await expect(saveToDirectory(new Blob(['b']), 'b.jpg', '/Old/Scans')).resolves.toBe('/Volumes/Archive/Scans/a.jpg');
     expect(dialogState.open).toHaveBeenCalledTimes(1);
     expect(dialogState.open).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: '/Old/Scans', directory: true }));
+  });
+
+  it('saves an export the desktop engine holds without reading it here, and lets go of it otherwise', async () => {
+    const file = new NativeExportFile('ticket');
+    coreState.isTauri.mockReturnValue(true);
+    coreState.invoke.mockResolvedValue({ savedPath: '/Out/a.tiff' });
+    await expect(saveToDirectory(file, 'a.tiff', '/Out')).resolves.toBe('/Out/a.tiff');
+    expect(coreState.invoke.mock.calls).toEqual([['save_finished_export', { id: 'ticket', directory: '/Out', filename: 'a.tiff' }]]);
+
+    dialogState.save.mockResolvedValue('/Else/b.tiff');
+    await expect(saveExportBlob(file, 'a.tiff', 'image/tiff')).resolves.toBe('saved');
+    expect(coreState.invoke).toHaveBeenLastCalledWith('save_finished_export_as', { id: 'ticket', path: '/Else/b.tiff' });
+
+    dialogState.save.mockResolvedValue(null);
+    await expect(saveExportBlob(file, 'a.tiff', 'image/tiff')).resolves.toBe('cancelled');
+    expect(coreState.invoke).toHaveBeenLastCalledWith('discard_finished_export', { id: 'ticket' });
+
+    coreState.invoke.mockRejectedValueOnce('No space left on device').mockResolvedValue(undefined);
+    await expect(saveToDirectory(file, 'a.tiff', '/Out')).rejects.toContain('No space left');
+    expect(coreState.invoke).toHaveBeenLastCalledWith('discard_finished_export', { id: 'ticket' });
   });
 
   it('does not ask for a folder when saving fails for another reason', async () => {

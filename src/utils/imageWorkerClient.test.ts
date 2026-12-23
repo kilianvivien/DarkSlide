@@ -20,8 +20,9 @@ const gpuState = vi.hoisted(() => ({
   },
 }));
 
-const nativeState = vi.hoisted(() => ({ invoke: vi.fn() }));
-vi.mock('@tauri-apps/api/core', () => ({ invoke: nativeState.invoke }));
+const nativeState = vi.hoisted(() => ({ invoke: vi.fn(), isTauri: vi.fn(() => false) }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: nativeState.invoke, isTauri: nativeState.isTauri }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => undefined) }));
 
 const diagnosticsState = vi.hoisted(() => ({
   appendDiagnostic: vi.fn(),
@@ -833,6 +834,51 @@ describe('ImageWorkerClient', () => {
     };
     expect(await open('deep', 16)).toBe('export');
     expect(await open('shallow')).toBe('prepare-tile-job');
+  });
+
+  it('lets the desktop engine make a 16-bit RAW export, and the worker when that fails', async () => {
+    nativeState.isTauri.mockReturnValue(true);
+    const { ImageWorkerClient } = await import('./imageWorkerClient');
+    const { NativeExportFile } = await import('./nativeExport');
+    const client = new ImageWorkerClient();
+    const worker = MockWorker.instances[0];
+    const answer = (index: number, payload: unknown) => worker.onmessage?.({ data: { id: worker.postedMessages[index].id, ok: true, payload } } as MessageEvent);
+    const decoded = client.decode({
+      documentId: 'raw', buffer: new ArrayBuffer(4), fileName: 'scan.nef', mime: 'image/x-raw-ipc', size: 1, nativeRawPath: '/scan.nef',
+    });
+    await flushAsyncWork();
+    answer(0, { metadata: { id: 'raw', name: 'scan.nef', mime: 'image/x-raw-ipc', extension: '.nef', size: 1, width: 1, height: 1 }, previewLevels: [] });
+    await decoded;
+
+    const plan = {
+      description: { path: '/scan.nef' }, recipe: { parameters: new Float64Array([1.5]), curves: new Float32Array([1]), spatial: {} },
+      flatFieldTables: null, head: new Uint8Array([7, 8, 9]), profileEmbedded: false, filename: 'scan.tiff',
+    };
+    const options = { format: 'image/tiff', bitDepth: 16, quality: 1, filenameBase: 'scan', embedMetadata: false, outputProfileId: 'srgb', embedOutputProfile: false, saveSidecar: false, targetMaxDimension: null } as const;
+    nativeState.invoke.mockResolvedValue(undefined);
+    const native = client.export({ ...createRenderPayload(), documentId: 'raw', options });
+    await flushAsyncWork();
+    expect(worker.postedMessages[1].type).toBe('native-export-plan');
+    answer(1, plan);
+    const result = await native;
+    expect(result.blob).toBeInstanceOf(NativeExportFile);
+    const [command, body] = nativeState.invoke.mock.calls.at(-1) as [string, Uint8Array];
+    expect(command).toBe('render_export');
+    const length = new DataView(body.buffer).getUint32(0, true);
+    expect(JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)))).toMatchObject({
+      path: '/scan.nef', id: (result.blob as InstanceType<typeof NativeExportFile>).id, lengths: { parameters: 1, curves: 1, head: 3, gains: 0, decode: 0, encode: 0 },
+    });
+    expect(Array.from(body.subarray(4 + length + 12))).toEqual([7, 8, 9]);
+
+    nativeState.invoke.mockRejectedValue('The scan on disk is not the one that was opened.');
+    const fallback = client.export({ ...createRenderPayload(), documentId: 'raw', options });
+    await flushAsyncWork();
+    answer(2, plan);
+    await vi.waitFor(() => expect(worker.postedMessages[3]?.type).toBe('export'));
+    answer(3, { blob: new Blob(['x']), filename: 'scan.tiff', bitDepthDowngraded: false, profileEmbedded: false });
+    expect((await fallback).blob).toBeInstanceOf(Blob);
+    nativeState.isTauri.mockReturnValue(false);
+    nativeState.invoke.mockReset();
   });
 
   it('routes RAW 16-bit exports directly to the worker without retaining the high-depth buffer in the recovery cache', async () => {

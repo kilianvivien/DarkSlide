@@ -53,6 +53,9 @@ import { getBlobUrlDiagnostics } from './blobUrlTracker';
 import { convertImageDataColorProfile, getInputProfileLabel, getPreferredPreviewDisplayProfile } from './colorProfiles';
 import { WebGPUPipeline } from './gpu/WebGPUPipeline';
 import { finalizeExportBlob } from './imageMetadata';
+import { isDesktopShell } from './fileBridge';
+import { readBlobBytes } from './binaryEncoding';
+import { NativeExportFile, type NativeExportPlan, packNativeExport } from './nativeExport';
 import { partOf, type ProgressReport, withActivity } from './activityStore';
 import { ContactSheetCellRequest, ContactSheetCellResult, WorkerMessage, WorkerProgress, WorkerRequest, WorkerResponse } from './workerProtocol';
 import type { EncodedExport } from './exportEncoder';
@@ -133,6 +136,7 @@ const WORKER_REQUEST_TIMEOUT_MS: Record<WorkerRequest['type'], number> = {
   'legacy-analysis': 10_000,
   'dust-detect': 10_000,
   'dust-crops': 10_000,
+  'native-export-plan': 10_000,
   export: 30_000,
   'encode-image': 30_000,
   'contact-sheet': 30_000,
@@ -1997,7 +2001,9 @@ export class ImageWorkerClient {
           { onProgress: (step) => report(step) },
         );
         report('Finishing the file', 0.98);
-        return finalizeExportBlob(result, payload.options, payload.sourceExif);
+        const { blob } = result;
+        if (blob instanceof NativeExportFile) return result;
+        return finalizeExportBlob({ ...result, blob }, payload.options, payload.sourceExif);
       });
     } finally {
       this.noteExportStateChange(-1);
@@ -2040,6 +2046,52 @@ export class ImageWorkerClient {
     }
   }
 
+  /**
+   * Lets the desktop engine make a 16-bit export from the RAW it decoded, on
+   * every core and without sending the pixels here. Null when it cannot; the
+   * worker then makes the same file.
+   */
+  private async exportNatively(payload: ExportRequest, allowRecovery: boolean, report: ProgressReport): Promise<ExportResult | null> {
+    const startedAt = performance.now();
+    const plan = await this.requestWithDocumentRecovery(
+      payload.documentId,
+      () => this.request<NativeExportPlan | null>('native-export-plan', payload),
+      allowRecovery,
+    );
+    if (!plan) return null;
+    let stopListening: (() => void) | undefined;
+    try {
+      const [{ invoke }, { listen }] = await Promise.all([import('@tauri-apps/api/core'), import('@tauri-apps/api/event')]);
+      const id = crypto.randomUUID();
+      stopListening = await listen<{ id: string; step: string; fraction: number }>('export-progress', ({ payload: progress }) => {
+        if (progress.id === id) report(progress.step, progress.fraction * 0.98);
+      });
+      const head = await finalizeExportBlob(
+        { blob: new Blob([plan.head], { type: payload.options.format }), profileEmbedded: plan.profileEmbedded },
+        payload.options,
+        payload.sourceExif,
+      );
+      await invoke('render_export', packNativeExport(id, plan, await readBlobBytes(head.blob)));
+      appendDiagnostic({
+        level: 'info',
+        code: 'NATIVE_EXPORT_COMPLETED',
+        message: payload.documentId,
+        context: { documentId: payload.documentId, jobDurationMs: Math.round(performance.now() - startedAt) },
+      });
+      return { blob: new NativeExportFile(id), filename: plan.filename, bitDepthDowngraded: false, profileEmbedded: plan.profileEmbedded };
+    } catch (error) {
+      appendDiagnostic({
+        level: 'info',
+        code: 'NATIVE_EXPORT_FALLBACK',
+        message: payload.documentId,
+        context: { documentId: payload.documentId, reason: error instanceof Error ? error.message : String(error) },
+      });
+      return null;
+    } finally {
+      stopListening?.();
+    }
+  }
+
   private async exportInternal(payload: ExportRequest, allowRecovery: boolean, report: ProgressReport): Promise<ExportResult> {
     const cachedDecode = this.decodeCache.get(payload.documentId);
     const calibration = this.documentCalibration.get(payload.documentId);
@@ -2052,10 +2104,12 @@ export class ImageWorkerClient {
       && payload.options.bitDepth === 16
       && (payload.options.format === 'image/tiff' || payload.options.format === 'image/png');
     if (wantsHighDepthExport) {
+      const native = isDesktopShell() ? await this.exportNatively(payload, allowRecovery, report) : null;
+      if (native) return native;
       this.markCpuWorkerBackend('source');
       return this.requestWithDocumentRecovery(
         payload.documentId,
-        () => this.request<ExportResult>('export', payload, [], report),
+        () => this.request<ExportResult<Blob>>('export', payload, [], report),
         allowRecovery,
       );
     }
@@ -2064,7 +2118,7 @@ export class ImageWorkerClient {
       this.markCpuWorkerBackend('source');
       return this.requestWithDocumentRecovery(
         payload.documentId,
-        () => this.request<ExportResult>('export', payload, [], report),
+        () => this.request<ExportResult<Blob>>('export', payload, [], report),
         allowRecovery,
       );
     }
@@ -2084,7 +2138,7 @@ export class ImageWorkerClient {
       });
       return this.requestWithDocumentRecovery(
         payload.documentId,
-        () => this.request<ExportResult>('export', payload, [], report),
+        () => this.request<ExportResult<Blob>>('export', payload, [], report),
         allowRecovery,
       );
     }
@@ -2245,7 +2299,7 @@ export class ImageWorkerClient {
       });
       return this.requestWithDocumentRecovery(
         payload.documentId,
-        () => this.request<ExportResult>('export', payload, [], report),
+        () => this.request<ExportResult<Blob>>('export', payload, [], report),
         false,
       );
     }

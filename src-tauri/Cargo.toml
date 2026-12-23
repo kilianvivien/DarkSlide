@@ -26,6 +26,8 @@ tauri-plugin-updater = "2.14.1"
 tauri-plugin-process = "2.4.0"
 rawler = "0.8"
 rayon = "1.12"
+darkslide-image-kernels = { path = "../image-kernels" }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 bytemuck = "1.25"
 percent-encoding = "2"
 serde = { version = "1.0", features = ["derive"] }

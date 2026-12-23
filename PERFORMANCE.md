@@ -122,6 +122,13 @@ saved a 6048 × 4032 TIFF with 16 bits per channel and a 516-byte ICC profile.
 Automatic native folder saving has unit coverage; its separate desktop UI
 smoke check was not completed before the requested wrap-up.
 
+## Native 16-bit exports
+
+In the desktop app, 16-bit TIFF and PNG exports of RAWs are made in Rust. A
+24 MP TIFF takes 0.25 to 0.31 s instead of 0.84 s, a PNG 0.45 s instead of
+4.5 s (M4 Pro, saving not included). `npm run bench:export` compares both ways
+sample by sample on the bench scans.
+
 ## Second pass
 
 Run `npm run bench:speed` to time the heavy stages on a synthetic 24 MP

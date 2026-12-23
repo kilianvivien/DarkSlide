@@ -106,7 +106,7 @@ describe('worker conversion analysis consistency', () => {
     expect(decoded.metadata.sourceBitDepth).toBe(16);
 
     const exportWith = async (marks: DustMark[]) => {
-      const result = await request<ExportResult>({ type: 'export', payload: {
+      const result = await request<ExportResult<Blob>>({ type: 'export', payload: {
         documentId: 'tiff16', isColor: true, skipProcessing: true,
         settings: createDefaultSettings({ crop: { x: 0, y: 0, width: 1, height: 1, aspectRatio: null }, dustRemoval: { ...DEFAULT_DUST_REMOVAL, marks } }),
         options: { format: 'image/tiff', bitDepth: 16, quality: 1, filenameBase: 'lab', embedMetadata: false, outputProfileId: 'srgb', embedOutputProfile: false, saveSidecar: false, targetMaxDimension: null },

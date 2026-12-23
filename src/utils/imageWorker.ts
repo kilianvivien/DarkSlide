@@ -54,6 +54,7 @@ import {
 } from '../types';
 import {
   applyCrushGuard,
+  buildKernelRecipe,
   applyInversionStage,
   assertSupportedDimensions,
   buildEmptyHistogram,
@@ -89,7 +90,10 @@ import { detectFrame } from './frameDetection';
 import { estimateFlare } from './flareEstimation';
 import { estimateLegacyFilmBase, estimateLegacyFlare } from './legacyAnalysis';
 import { applyDustRemoval, applyDustRemoval16 } from './dustRemoval';
-import { copyQuarterTurn } from './highDepthGeometry';
+import { copyQuarterTurn, getHighDepthGeometry } from './highDepthGeometry';
+import { type FlatFieldProfile, getFlatFieldTables } from './flatField';
+import type { ConversionArguments } from './conversionBands';
+import type { NativeExportPlan } from './nativeExport';
 import { getSourceBounds, moveMarkToSquare, projectDustMarksToTransformedSpace, squareAround } from './dustGeometry';
 import { getRepairMarks } from './dustReview';
 import {
@@ -99,7 +103,7 @@ import { sampleCubeLut } from './cubeLut';
 import { clamp } from './math';
 import { applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, estimateStartupTone, measureToneRange, computeBrightPercentileSample, estimateFilmBase, mirrorFromExifOrientation } from './rawImport';
 import { usesColorChannelPipeline } from './pipelineIntent';
-import { encodeExportRaster } from './exportEncoder';
+import { encodeExportRaster, encodeHighDepthHead, getTargetDimensions } from './exportEncoder';
 import {
   WorkerError,
   ContactSheetCellRequest,
@@ -139,6 +143,9 @@ interface StoredDocument {
   estimatedDensityBalance: DensityBalance | null;
   // Camera -> sRGB for a camera-native RAW, applied after inversion.
   cameraColorMatrix: ColorMatrix | null;
+  // For a RAW opened in the desktop app: the file, and what was done to its
+  // samples since, so the desktop engine can start from the same picture.
+  nativeSource?: { path: string; mirror: boolean; flatField: FlatFieldProfile | null };
   // Pinned conversion analysis (audit Phase C): memoized so preview, tiles,
   // dust detection, and export all consume identical numbers.
   residualBaseCache: Map<string, [number, number, number] | null>;
@@ -772,22 +779,11 @@ function sampleHighDepth(source: HighDepthSource, x: number, y: number, channel:
 }
 
 function transformHighDepthSource(source: HighDepthSource, settings: ConversionSettings) {
-  const rotation = settings.rotation + settings.levelAngle;
-  const { width: rotatedWidth, height: rotatedHeight } = getTransformedDimensions(
-    source.width,
-    source.height,
-    rotation,
-  );
-  const cropBounds = getCropPixelBounds(normalizeCrop(settings), rotatedWidth, rotatedHeight);
-
+  const { rotation, rotatedWidth, rotatedHeight, crop: cropBounds, cosine, sine } = getHighDepthGeometry(source.width, source.height, settings);
   const copied = copyQuarterTurn(source.data, source.width, source.height, rotation, cropBounds);
   if (copied) {
     return { width: cropBounds.width, height: cropBounds.height, data: copied, channels: 3 as const };
   }
-
-  const radians = (rotation * Math.PI) / 180;
-  const cosine = Math.cos(radians);
-  const sine = Math.sin(radians);
 
   const kernels = getImageKernels();
   const data = kernels
@@ -1411,6 +1407,13 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
     const prepared = createWorkerDecodeRequestFromRaw(payload.documentId, payload.fileName, payload.size, raw, true);
     const preparedAt = performance.now();
     const decoded = await handleDecode({ ...prepared, displayScaleFactor: payload.displayScaleFactor }, report);
+    if (payload.nativeRawPath) {
+      getStoredDocument(payload.documentId).nativeSource = {
+        path: payload.nativeRawPath,
+        mirror: prepared.mirrorHorizontal ?? false,
+        flatField: flatField === 'applied' ? payload.rawFlatField ?? null : null,
+      };
+    }
     return { ...decoded, rawImport: { flatField, filmBase: prepared.precomputedFilmBase ?? null,
       timings: { nativeMs: payload.rawNativeMs ?? 0, flatFieldMs, preparationMs: preparedAt - startedAt - flatFieldMs, workerDecodeMs: performance.now() - preparedAt } } } satisfies DecodedImage;
   }
@@ -2107,6 +2110,79 @@ const FORMAT_NAMES: Record<ExportRequest['options']['format'], string> = {
   'image/webp': 'WebP',
 };
 
+/** Everything a full-size conversion needs besides the pixels, with the pinned analysis. */
+function getConversionArguments(document: StoredDocument, payload: ExportRequest): ConversionArguments {
+  const inputProfileId = payload.inputProfileId ?? 'srgb';
+  const outputProfileId = payload.outputProfileId ?? 'srgb';
+  const lightSourceBias = payload.lightSourceBias ?? [1, 1, 1];
+  const residualBaseOffset = getPinnedResidualBaseOffset(document, payload.settings, payload.isColor, payload.filmType ?? 'negative',
+    inputProfileId, outputProfileId, lightSourceBias, payload.flareFloor ?? null, payload.profileId ?? null);
+  return [
+    payload.settings,
+    payload.isColor,
+    'processed',
+    payload.maskTuning,
+    payload.colorMatrix,
+    payload.tonalCharacter,
+    payload.labStyleToneCurve,
+    payload.labStyleChannelCurves,
+    payload.labTonalCharacterOverride,
+    payload.labSaturationBias ?? 0,
+    payload.labTemperatureBias ?? 0,
+    getPinnedHighlightDensity(document, payload, residualBaseOffset),
+    inputProfileId,
+    outputProfileId,
+    payload.profileId ?? null,
+    payload.filmType ?? 'negative',
+    residualBaseOffset,
+    payload.flareFloor ?? null,
+    lightSourceBias,
+    document.estimatedFilmBase,
+    document.estimatedDensityBalance,
+    payload.cubeLut ?? null,
+  ];
+}
+
+/**
+ * What the desktop engine needs to make this export from the RAW on disk, or
+ * null when this worker has to make it.
+ */
+async function handleNativeExportPlan(payload: ExportRequest): Promise<NativeExportPlan | null> {
+  // The analysis must come from the same code as for an export made here.
+  await loadImageKernels();
+  const document = getStoredDocument(payload.documentId);
+  const { nativeSource } = document;
+  if (!nativeSource || !document.highDepthSource || !canUseHighDepthExport(document, payload) || payload.skipProcessing) return null;
+  const { width, height } = document.highDepthSource;
+  const { crop, turns, rotatedWidth, rotatedHeight, cosine, sine } = getHighDepthGeometry(width, height, payload.settings);
+  const target = getTargetDimensions(crop.width, crop.height, payload.options.targetMaxDimension);
+  if (target.width !== crop.width || target.height !== crop.height) return null;
+  const recipe = buildKernelRecipe(...getConversionArguments(document, payload));
+  if (!recipe) return null;
+  const { path, mirror, flatField } = nativeSource;
+  return {
+    description: {
+      path,
+      format: payload.options.format === 'image/png' ? 'png' : 'tiff',
+      width,
+      height,
+      mirror,
+      flatField: flatField && { gridWidth: flatField.gridWidth, gridHeight: flatField.gridHeight },
+      marks: getRepairMarks(payload.settings.dustRemoval),
+      geometry: { crop, turns, rotatedWidth, rotatedHeight, cosine, sine },
+      spatial: recipe.spatial,
+    },
+    recipe,
+    flatFieldTables: flatField && getFlatFieldTables(flatField),
+    ...encodeHighDepthHead(crop, payload.options),
+    filename: getExportFilename(payload.options),
+  };
+}
+
+function getExportFilename({ filenameBase, format }: ExportRequest['options']) {
+  return `${sanitizeFilenameBase(filenameBase)}.${getExtensionFromFormat(format)}`;
+}
+
 async function handleExport(payload: ExportRequest, report: ProgressReport) {
   // Where conversion and writing start on the bar. A 16-bit PNG spends most of
   // its time compressing.
@@ -2117,7 +2193,7 @@ async function handleExport(payload: ExportRequest, report: ProgressReport) {
   prepare('Preparing the scan', 0);
   await loadImageKernels();
   const document = getStoredDocument(payload.documentId);
-  const filename = `${sanitizeFilenameBase(payload.options.filenameBase)}.${getExtensionFromFormat(payload.options.format)}`;
+  const filename = getExportFilename(payload.options);
 
   if (canUseHighDepthExport(document, payload) && document.highDepthSource) {
     const source = document.highDepthSource;
@@ -2125,46 +2201,13 @@ async function handleExport(payload: ExportRequest, report: ProgressReport) {
       { ...source, data: applyDustRemoval16(source.data, source.width, source.height, payload.settings.dustRemoval, reportRepairs(prepare)) },
       payload.settings,
     );
-    const residualBaseOffset = getPinnedResidualBaseOffset(
-      document,
-      payload.settings,
-      payload.isColor,
-      payload.filmType ?? 'negative',
-      payload.inputProfileId ?? 'srgb',
-      payload.outputProfileId ?? 'srgb',
-      payload.lightSourceBias ?? [1, 1, 1],
-      payload.flareFloor ?? null,
-      payload.profileId ?? null,
-    );
-    const pinnedHighlightDensity = getPinnedHighlightDensity(document, payload, residualBaseOffset);
 
     if (!payload.skipProcessing) {
       converting(0);
       await convertInParallel(
         transformed,
         converting,
-        payload.settings,
-        payload.isColor,
-        'processed',
-        payload.maskTuning,
-        payload.colorMatrix,
-        payload.tonalCharacter,
-        payload.labStyleToneCurve,
-        payload.labStyleChannelCurves,
-        payload.labTonalCharacterOverride,
-        payload.labSaturationBias ?? 0,
-        payload.labTemperatureBias ?? 0,
-        pinnedHighlightDensity,
-        payload.inputProfileId ?? 'srgb',
-        payload.outputProfileId ?? 'srgb',
-        payload.profileId ?? null,
-        payload.filmType ?? 'negative',
-        residualBaseOffset,
-        payload.flareFloor ?? null,
-        payload.lightSourceBias ?? [1, 1, 1],
-        document.estimatedFilmBase,
-        document.estimatedDensityBalance,
-        payload.cubeLut ?? null,
+        ...getConversionArguments(document, payload),
       );
     }
 
@@ -2176,7 +2219,7 @@ async function handleExport(payload: ExportRequest, report: ProgressReport) {
       filename,
       bitDepthDowngraded: encoded.bitDepthDowngraded,
       profileEmbedded: encoded.profileEmbedded,
-    } satisfies ExportResult;
+    } satisfies ExportResult<Blob>;
   }
 
   const exportSource = createDustRemovedCanvas(document.sourceCanvas, payload.settings, prepare);
@@ -2188,18 +2231,6 @@ async function handleExport(payload: ExportRequest, report: ProgressReport) {
   if (!ctx) throw new Error('Could not create export canvas.');
 
   const imageData = ctx.getImageData(0, 0, transformed.width, transformed.height);
-  const residualBaseOffset = getPinnedResidualBaseOffset(
-    document,
-    payload.settings,
-    payload.isColor,
-    payload.filmType ?? 'negative',
-    payload.inputProfileId ?? 'srgb',
-    payload.outputProfileId ?? 'srgb',
-    payload.lightSourceBias ?? [1, 1, 1],
-    payload.flareFloor ?? null,
-    payload.profileId ?? null,
-  );
-  const pinnedHighlightDensity = getPinnedHighlightDensity(document, payload, residualBaseOffset);
 
   if (payload.skipProcessing) {
     return {
@@ -2216,28 +2247,7 @@ async function handleExport(payload: ExportRequest, report: ProgressReport) {
   await convertInParallel(
     imageData,
     converting,
-    payload.settings,
-    payload.isColor,
-    'processed',
-    payload.maskTuning,
-    payload.colorMatrix,
-    payload.tonalCharacter,
-    payload.labStyleToneCurve,
-    payload.labStyleChannelCurves,
-    payload.labTonalCharacterOverride,
-    payload.labSaturationBias ?? 0,
-    payload.labTemperatureBias ?? 0,
-    pinnedHighlightDensity,
-    payload.inputProfileId ?? 'srgb',
-    payload.outputProfileId ?? 'srgb',
-    payload.profileId ?? null,
-    payload.filmType ?? 'negative',
-    residualBaseOffset,
-    payload.flareFloor ?? null,
-    payload.lightSourceBias ?? [1, 1, 1],
-    document.estimatedFilmBase,
-    document.estimatedDensityBalance,
-    payload.cubeLut ?? null,
+    ...getConversionArguments(document, payload),
   );
 
   writing(0);
@@ -2248,7 +2258,7 @@ async function handleExport(payload: ExportRequest, report: ProgressReport) {
     filename,
     bitDepthDowngraded: encoded.bitDepthDowngraded,
     profileEmbedded: encoded.profileEmbedded,
-  } satisfies ExportResult;
+  } satisfies ExportResult<Blob>;
 }
 
 /** One frame of the sheet. Separate requests let a roll load frame by frame. */
@@ -2461,6 +2471,9 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
       }
       case 'encode-image':
         reply(request, await encodeExportRaster(request.payload.imageData, request.payload.options));
+        return;
+      case 'native-export-plan':
+        reply(request, await handleNativeExportPlan(request.payload));
         return;
       case 'export':
         try { reply(request, await handleExport(request.payload, reportTo(request))); }

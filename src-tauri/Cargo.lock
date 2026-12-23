@@ -726,6 +726,8 @@ name = "darkslide"
 version = "1.4.0"
 dependencies = [
  "bytemuck",
+ "darkslide-image-kernels",
+ "flate2",
  "libc",
  "percent-encoding",
  "rawler",
@@ -740,6 +742,10 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-updater",
 ]
+
+[[package]]
+name = "darkslide-image-kernels"
+version = "0.1.0"
 
 [[package]]
 name = "darling"

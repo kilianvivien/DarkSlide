@@ -1,4 +1,5 @@
 import type { EncodedExport } from './exportEncoder';
+import type { NativeExportPlan } from './nativeExport';
 import type {
   AutoAnalyzeRequest,
   AutoAnalyzeResult,
@@ -112,6 +113,7 @@ export type WorkerRequest =
   | { type: 'dust-detect'; payload: DustDetectRequest }
   | { type: 'dust-crops'; payload: DustCropsRequest }
   | { type: 'export'; payload: ExportRequest }
+  | { type: 'native-export-plan'; payload: ExportRequest }
   | { type: 'encode-image'; payload: EncodeImageRequest }
   | { type: 'contact-sheet-cell'; payload: ContactSheetCellRequest }
   | { type: 'contact-sheet'; payload: ContactSheetLayoutRequest }
@@ -131,6 +133,7 @@ export type WorkerSuccessPayload =
   | ReadTileResult
   | ExportResult
   | EncodedExport
+  | NativeExportPlan
   | RawExportResult
   | ContactSheetResult
   | ContactSheetCellResult

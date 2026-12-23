@@ -341,6 +341,15 @@ function buildAxisWeights(size: number, cells: number) {
   return { lower, weight };
 }
 
+/** The tables the Rust kernels need to apply this map. */
+export function getFlatFieldTables(profile: FlatFieldProfile) {
+  return {
+    gains: padGains(profile.gains, profile.gridWidth, profile.gridHeight).padded,
+    decode: getDecodeLut(),
+    encode: getEncodeLut(),
+  };
+}
+
 /**
  * Divides a decoded scan (16-bit, sRGB-encoded RGB) by the flat-field map in
  * linear light, in place. Returns false, leaving the data untouched, when the

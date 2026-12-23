@@ -1,6 +1,12 @@
 //! Worker-side image kernels. All color calculations use f64, matching JS;
 //! only the existing Float32 raster/table boundaries round to f32.
 
+// Used by the desktop engine only. The browser keeps the TypeScript versions.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod repair;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod spatial;
+
 fn clamp(v: f64) -> f64 { v.clamp(0.0, 1.0) }
 fn decode(v: f64, gamma: f64) -> f64 {
     if gamma > 0.0 { v.powf(gamma) }
@@ -239,6 +245,25 @@ pub fn transform(source: &[u16], width: usize, height: usize, output: &mut [f32]
         }
     }
     true
+}
+
+/// Rows of a crop from a scan turned by a multiple of 90 degrees, copied as
+/// they are. `crop` is x, y and width in the turned picture.
+pub fn quarter_turn(source: &[u16], width: usize, height: usize, turns: u8, crop: [usize; 3], first_row: usize, output: &mut [f32]) {
+    let (w, h) = (width as isize, height as isize);
+    let (first, right, down) = match turns % 4 {
+        0 => (0, 1, w),
+        1 => ((h - 1) * w, -w, 1),
+        2 => (w * h - 1, -1, -w),
+        _ => (w - 1, w, -1),
+    };
+    for (row, pixels) in output.chunks_exact_mut(crop[2] * 3).enumerate() {
+        let start = first + (crop[1] + first_row + row) as isize * down + crop[0] as isize * right;
+        for (x, pixel) in pixels.chunks_exact_mut(3).enumerate() {
+            let index = (start + x as isize * right) as usize * 3;
+            for c in 0..3 { pixel[c] = (source[index + c] as f64 / 65535.0) as f32; }
+        }
+    }
 }
 
 pub fn flat_field(data: &mut [u16], p: &[f64], gains: &[f32], decode: &[f32], encode: &[u16]) -> bool {

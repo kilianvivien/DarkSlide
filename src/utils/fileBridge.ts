@@ -2,6 +2,8 @@ import { withActivity } from './activityStore';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { RAW_EXTENSIONS, SUPPORTED_EXTENSIONS } from '../constants';
 import type { ExportFormat } from '../types';
+import { readBlobBytes } from './binaryEncoding';
+import { type ExportFile, NativeExportFile } from './nativeExport';
 import { getFileExtension } from './imagePipeline';
 import { trackCreateObjectURL, trackRevokeObjectURL } from './blobUrlTracker';
 import { isRawExtension } from './rawImport';
@@ -254,7 +256,17 @@ export async function openImageFileByPath(path: string): Promise<NativeOpenFileR
   };
 }
 
-export async function saveExportBlobDetailed(blob: Blob, filename: string, format: ExportFormat): Promise<SaveExportResult> {
+/** Frees an export the desktop engine still holds and nobody will save. */
+async function discardNativeExport(file: ExportFile) {
+  if (file instanceof NativeExportFile) await invoke('discard_finished_export', { id: file.id }).catch(() => undefined);
+}
+
+function requireBlob(file: ExportFile) {
+  if (file instanceof NativeExportFile) throw new Error('This export can only be saved by the desktop app.');
+  return file;
+}
+
+export async function saveExportBlobDetailed(blob: ExportFile, filename: string, format: ExportFormat): Promise<SaveExportResult> {
   if (isDesktopShell()) {
     const { save } = await import('@tauri-apps/plugin-dialog');
 
@@ -265,22 +277,27 @@ export async function saveExportBlobDetailed(blob: Blob, filename: string, forma
     });
 
     if (!selected) {
+      await discardNativeExport(blob);
       return { status: 'cancelled', path: null };
     }
 
     await withActivity('save', `Saving ${filename}`, 'Writing to disk', async () => {
-      await invoke('save_file_binary', new Uint8Array(await blob.arrayBuffer()), {
+      if (blob instanceof NativeExportFile) {
+        await invoke('save_finished_export_as', { id: blob.id, path: selected }).catch((error) => discardNativeExport(blob).then(() => { throw error; }));
+        return;
+      }
+      await invoke('save_file_binary', await readBlobBytes(blob), {
         headers: { 'x-darkslide-path': encodeURIComponent(selected) },
       });
     });
     return { status: 'saved', path: selected };
   }
 
-  triggerBrowserDownload(blob, filename);
+  triggerBrowserDownload(requireBlob(blob), filename);
   return { status: 'saved', path: filename };
 }
 
-export async function saveExportBlob(blob: Blob, filename: string, format: ExportFormat) {
+export async function saveExportBlob(blob: ExportFile, filename: string, format: ExportFormat) {
   const result = await saveExportBlobDetailed(blob, filename, format);
   return result.status;
 }
@@ -316,15 +333,18 @@ async function chooseDesktopFolder(title: string, defaultPath?: string): Promise
 // first export to one asks to confirm it. Later files follow the same answer.
 const confirmedFolders = new Map<string, string>();
 
-async function saveToDesktopFolder(bytes: Uint8Array, filename: string, dirPath: string): Promise<string> {
+async function saveToDesktopFolder(file: ExportFile, filename: string, dirPath: string): Promise<string> {
+  const bytes = file instanceof NativeExportFile ? null : await readBlobBytes(file);
   const write = async (directory: string) => {
     const result = await withActivity('save', `Saving ${filename}`, 'Writing to disk', () => (
-      invoke<SaveBlobToDirectoryResult>('save_blob_to_directory_binary', bytes, {
-        headers: {
-          'x-darkslide-filename': encodeURIComponent(filename),
-          'x-darkslide-directory': encodeURIComponent(directory),
-        },
-      })
+      file instanceof NativeExportFile
+        ? invoke<SaveBlobToDirectoryResult>('save_finished_export', { id: file.id, directory, filename })
+        : invoke<SaveBlobToDirectoryResult>('save_blob_to_directory_binary', bytes!, {
+          headers: {
+            'x-darkslide-filename': encodeURIComponent(filename),
+            'x-darkslide-directory': encodeURIComponent(directory),
+          },
+        })
     ));
     return result.savedPath;
   };
@@ -349,9 +369,10 @@ export async function getDesktopDownloadsDirectory(): Promise<string | null> {
   return downloadDir();
 }
 
-export async function saveToDirectory(blob: Blob, filename: string, dirPath: string): Promise<string> {
+export async function saveToDirectory(blob: ExportFile, filename: string, dirPath: string): Promise<string> {
   if (isDesktopShell()) {
-    return saveToDesktopFolder(new Uint8Array(await blob.arrayBuffer()), filename, dirPath);
+    return saveToDesktopFolder(blob, filename, dirPath)
+      .catch((error) => discardNativeExport(blob).then(() => { throw error; }));
   }
 
   const picker = (window as Window & {
@@ -375,7 +396,7 @@ export async function saveToDirectory(blob: Blob, filename: string, dirPath: str
       } catch {
         const handle = await directory.getFileHandle(candidateName, { create: true });
         const writable = await handle.createWritable();
-        await writable.write(blob);
+        await writable.write(requireBlob(blob));
         await writable.close();
         return `${BROWSER_DIRECTORY_PREFIX}${directory.name}/${candidateName}`;
       }
@@ -384,7 +405,7 @@ export async function saveToDirectory(blob: Blob, filename: string, dirPath: str
     throw new Error('Could not determine a unique filename for the batch export.');
   }
 
-  triggerBrowserDownload(blob, filename);
+  triggerBrowserDownload(requireBlob(blob), filename);
   return filename;
 }
 
@@ -523,7 +544,7 @@ export async function forgetOpenedFiles(keep: string[]): Promise<void> {
 }
 
 export async function openInExternalEditor(
-  blob: Blob,
+  blob: ExportFile,
   filename: string,
   editorPath: string | null,
   outputDirectoryPath: string | null,

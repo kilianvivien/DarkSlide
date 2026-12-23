@@ -1,3 +1,5 @@
+import type { ExportFile } from './utils/nativeExport';
+
 export type FilmType = 'color' | 'bw';
 export type CropTab = 'Film' | 'Print' | 'Social' | 'Digital';
 export type ScannerType = 'flatbed' | 'camera' | 'dedicated' | 'smartphone';
@@ -692,8 +694,8 @@ export interface ExportRequest {
   skipProcessing?: boolean;
 }
 
-export interface ExportResult {
-  blob: Blob;
+export interface ExportResult<File extends ExportFile = ExportFile> {
+  blob: File;
   filename: string;
   /** The encoder already wrote the output profile, so it need not be added. */
   profileEmbedded?: boolean;

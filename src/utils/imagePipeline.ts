@@ -1914,6 +1914,57 @@ export interface FloatRgbRaster {
   channels?: 3 | 4;
 }
 
+/** A conversion as the Rust kernels take it. */
+export interface KernelRecipe {
+  parameters: Float64Array;
+  curves: Float32Array;
+  /** Strengths in percent; zero leaves a step out. */
+  spatial: { noiseReduction: number; sharpenRadius: number; sharpenAmount: number };
+}
+
+/** Null when only the TypeScript path can convert: parsed ICC inputs and LUTs. */
+export function buildKernelRecipe(
+  settings: ConversionSettings,
+  isColor: boolean,
+  comparisonMode: 'processed' | 'original',
+  maskTuning?: MaskTuning,
+  colorMatrix?: ColorMatrix,
+  tonalCharacter?: TonalCharacter,
+  labStyleToneCurve?: CurvePoint[],
+  labStyleChannelCurves?: CurveChannelOverrides,
+  labTonalCharacterOverride?: Partial<TonalCharacter>,
+  labSaturationBias = 0,
+  labTemperatureBias = 0,
+  highlightDensityEstimate = 0,
+  inputProfileId: InputProfileSpec = 'srgb',
+  outputProfileId: ColorProfileId = 'srgb',
+  profileId: string | null = null,
+  filmType: FilmProfileType = 'negative',
+  residualBaseOffset: ResidualBaseOffset | null = null,
+  flareFloor: [number, number, number] | null = null,
+  lightSourceBias: [number, number, number] = [1, 1, 1],
+  estimatedFilmBaseSample: FilmBaseSample | FilmBaseEstimate | null = null,
+  estimatedDensityBalance: DensityBalance | null = null,
+  cubeLut: CubeLut | null = null,
+): KernelRecipe | null {
+  if (typeof inputProfileId !== 'string' || cubeLut) return null;
+  const effective = resolveEffectiveSettings(settings, maskTuning);
+  const { noiseReduction, sharpen } = effective;
+  return {
+    parameters: new Float64Array([...buildProcessingParameters(settings, isColor, comparisonMode,
+      maskTuning, colorMatrix, tonalCharacter, labTonalCharacterOverride, labSaturationBias, labTemperatureBias,
+      highlightDensityEstimate, inputProfileId, outputProfileId, profileId, filmType, residualBaseOffset,
+      flareFloor, lightSourceBias, estimatedFilmBaseSample, estimatedDensityBalance, null),
+      inputProfileId === outputProfileId ? 0 : 1]),
+    curves: joinCurveTables(buildFloatCurveTables(effective, labStyleToneCurve, labStyleChannelCurves)),
+    spatial: {
+      noiseReduction: noiseReduction.enabled ? Math.max(0, noiseReduction.luminanceStrength) : 0,
+      sharpenRadius: sharpen.radius,
+      sharpenAmount: sharpen.enabled ? Math.max(0, sharpen.amount) : 0,
+    },
+  };
+}
+
 // Quantization audit (16-bit export path): pixel data stays floating-point
 // end-to-end — Uint16 source → transformHighDepthSource (float bilinear) →
 // this function (float math, 4096-entry float curve tables, unrounded float
@@ -1985,17 +2036,13 @@ export function processFloatRaster(
   );
 
   const kernels = getImageKernels();
-  const useRust = kernels && typeof inputProfileId === 'string' && !cubeLut;
-  if (useRust) {
-    const parameters = new Float64Array([...buildProcessingParameters(settings, isColor, comparisonMode,
-      maskTuning, colorMatrix, tonalCharacter, labTonalCharacterOverride, labSaturationBias, labTemperatureBias,
-      highlightDensityEstimate, inputProfileId, outputProfileId, profileId, filmType, residualBaseOffset,
-      flareFloor, lightSourceBias, estimatedFilmBaseSample, estimatedDensityBalance, null),
-      inputProfileId === outputProfileId ? 0 : 1]);
-    kernels.process(data, channels, parameters, joinCurveTables(curveTables));
-  }
+  const recipe = kernels && buildKernelRecipe(settings, isColor, comparisonMode, maskTuning, colorMatrix, tonalCharacter,
+    labStyleToneCurve, labStyleChannelCurves, labTonalCharacterOverride, labSaturationBias, labTemperatureBias,
+    highlightDensityEstimate, inputProfileId, outputProfileId, profileId, filmType, residualBaseOffset, flareFloor,
+    lightSourceBias, estimatedFilmBaseSample, estimatedDensityBalance, cubeLut);
+  if (recipe) kernels.process(data, channels, recipe.parameters, recipe.curves);
 
-  for (let pixel = 0; !useRust && pixel < raster.width * raster.height; pixel += 1) {
+  for (let pixel = 0; !recipe && pixel < raster.width * raster.height; pixel += 1) {
     const index = pixel * channels;
     let r = data[index] ?? 0;
     let g = data[index + 1] ?? 0;

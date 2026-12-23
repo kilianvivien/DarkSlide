@@ -1,3 +1,4 @@
+import type { ExportFile } from './nativeExport';
 import { decodeDesktopRawForWorker } from './desktopRaw';
 import { BatchProgressEvent, ColorManagementSettings, ColorProfileId, ConversionSettings, ExportOptions, FilmProfile, HistogramData, InputProfileSpec, LabStyleProfile, SourceMetadata } from '../types';
 import { ImageWorkerClient } from './imageWorkerClient';
@@ -64,7 +65,7 @@ function applyNamingTemplate(filename: string, template: string, sequence: numbe
   return `${renderedBase}.${getExtensionFromFormat(format)}`;
 }
 
-async function saveBatchExport(blob: Blob, filename: string, format: ExportOptions['format'], outputPath: string | null) {
+async function saveBatchExport(blob: ExportFile, filename: string, format: ExportOptions['format'], outputPath: string | null) {
   if (outputPath) {
     await saveToDirectory(blob, filename, outputPath);
     return 'saved' as const;
