@@ -78,12 +78,14 @@ export async function findDustNatively(plan: NativeDustPlan, settings: DustDetec
   }
 }
 
-export async function answerNativeRead({ nativeRead, port }: { nativeRead: Uint8Array | string; port: MessagePort }) {
+export async function answerNativeRead({ nativeRead, port }: { nativeRead: Uint8Array | string | import('./nativeRegion').BandRequest; port: MessagePort }) {
   try {
     const { invoke } = await import('@tauri-apps/api/core');
     const data = typeof nativeRead === 'string'
       ? await invoke('decode_raw_binary', { path: nativeRead, full: true })
-      : await invoke('read_region', nativeRead);
+      : nativeRead instanceof Uint8Array ? await invoke('read_region', nativeRead)
+        : 'prepare' in nativeRead ? await invoke('prepare_bands', nativeRead.prepare).then(() => new ArrayBuffer(0))
+          : await invoke('read_band', nativeRead);
     const buffer = normalizeRawIpcBuffer(data);
     port.postMessage(buffer, [buffer]);
   } catch (error) {

@@ -1,4 +1,4 @@
-import { packRegion, readNative } from './nativeRegion';
+import { packRegion, readBands, readNative } from './nativeRegion';
 import type { PixelRect } from './highDepthGeometry';
 import { partOf, type ProgressReport } from './activityStore';
 import { convertInParallel } from './conversionPool';
@@ -2242,7 +2242,7 @@ function handleLegacyAnalysis({ documentId, rawBuffer, rawFlatField }: LegacyAna
 
 function canUseHighDepthExport(document: StoredDocument, payload: ExportRequest) {
   return Boolean(
-    document.highDepthSource
+    (document.highDepthSource || (document.nativeSource && document.metadata.sourceBitDepth === 16))
     && payload.options.bitDepth === 16
     && (payload.options.format === 'image/tiff' || payload.options.format === 'image/png'),
   );
@@ -2297,8 +2297,8 @@ async function handleNativeExportPlan(payload: ExportRequest): Promise<NativeExp
   await loadImageKernels();
   const document = getStoredDocument(payload.documentId);
   const { nativeSource } = document;
-  if (!nativeSource || !document.highDepthSource || !canUseHighDepthExport(document, payload) || payload.skipProcessing) return null;
-  const { width, height } = document.highDepthSource;
+  if (!nativeSource || !canUseHighDepthExport(document, payload) || payload.skipProcessing) return null;
+  const { width, height } = document.metadata;
   const { crop, turns, rotatedWidth, rotatedHeight, cosine, sine } = getHighDepthGeometry(width, height, payload.settings);
   const target = getTargetDimensions(crop.width, crop.height, payload.options.targetMaxDimension);
   if (target.width !== crop.width || target.height !== crop.height) return null;
@@ -2328,6 +2328,24 @@ function getExportFilename({ filenameBase, format }: ExportRequest['options']) {
   return `${sanitizeFilenameBase(filenameBase)}.${getExtensionFromFormat(format)}`;
 }
 
+async function readExportRaster(document: StoredDocument, payload: ExportRequest, prepare: ProgressReport) {
+  const { width, height } = document.metadata;
+  if (document.nativeSource && !document.highDepthSource) {
+    try {
+      return await readBands(document.nativeSource, width, height, getHighDepthGeometry(width, height, payload.settings),
+        getRepairMarks(payload.settings.dustRemoval));
+    } catch {
+      await restoreSource(document);
+    }
+  }
+  const source = document.highDepthSource;
+  if (!source) throw new Error('The original high-depth scan is unavailable.');
+  return transformHighDepthSource(
+    { ...source, data: applyDustRemoval16(source.data, width, height, payload.settings.dustRemoval, reportRepairs(prepare)) },
+    payload.settings,
+  );
+}
+
 async function handleExport(payload: ExportRequest, report: ProgressReport) {
   // Where conversion and writing start on the bar. A 16-bit PNG spends most of
   // its time compressing.
@@ -2340,12 +2358,8 @@ async function handleExport(payload: ExportRequest, report: ProgressReport) {
   const document = getStoredDocument(payload.documentId);
   const filename = getExportFilename(payload.options);
 
-  if (canUseHighDepthExport(document, payload) && document.highDepthSource) {
-    const source = document.highDepthSource;
-    const transformed = transformHighDepthSource(
-      { ...source, data: applyDustRemoval16(source.data, source.width, source.height, payload.settings.dustRemoval, reportRepairs(prepare)) },
-      payload.settings,
-    );
+  if (canUseHighDepthExport(document, payload)) {
+    const transformed = await readExportRaster(document, payload, prepare);
 
     if (!payload.skipProcessing) {
       converting(0);

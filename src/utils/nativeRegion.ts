@@ -18,7 +18,7 @@ export function packRegion(source: RegionSource, width: number, height: number, 
 
 // A one-shot reply port keeps concurrent reads independent, including across
 // worker restarts. Only the main window has access to the desktop bridge.
-export function readNative(body: Uint8Array<ArrayBuffer> | string): Promise<ArrayBuffer> {
+export function readNative(body: Uint8Array<ArrayBuffer> | string | BandRequest): Promise<ArrayBuffer> {
   const { port1, port2 } = new MessageChannel();
   return new Promise((resolve, reject) => {
     port1.onmessage = ({ data }) => {
@@ -26,6 +26,40 @@ export function readNative(body: Uint8Array<ArrayBuffer> | string): Promise<Arra
       if (data instanceof ArrayBuffer) resolve(data);
       else reject(new Error(String(data)));
     };
-    self.postMessage({ nativeRead: body, port: port2 }, { transfer: typeof body === 'string' ? [port2] : [port2, body.buffer] });
+    self.postMessage({ nativeRead: body, port: port2 }, { transfer: body instanceof Uint8Array ? [port2, body.buffer] : [port2] });
   });
+}
+
+export type BandRequest = { prepare: Uint8Array<ArrayBuffer> } | { id: string; first: number; count: number };
+
+export async function readBands(
+  source: RegionSource, width: number, height: number,
+  geometry: import('./nativeExport').NativeExportDescription['geometry'],
+  marks: import('../types').DustMark[],
+) {
+  const { path, mirror, flatField } = source;
+  const id = crypto.randomUUID();
+  const grid = flatField && { gridWidth: flatField.gridWidth, gridHeight: flatField.gridHeight };
+  const prepare = packNativeRequest({
+    id, path, width, height, geometry, marks, mirror, flatField: grid, format: 'tiff',
+    spatial: { noiseReduction: 0, sharpenRadius: 0, sharpenAmount: 0 },
+  }, {
+    parameters: new Float64Array(), curves: new Float32Array(), head: new Uint8Array(),
+    ...flatFieldParts(flatField && getFlatFieldTables(flatField)),
+  });
+  const { crop } = geometry;
+  const data = new Float32Array(crop.width * crop.height * 3);
+  await readNative({ prepare });
+  try {
+    for (let first = 0; first < crop.height; first += 256) {
+      const count = Math.min(256, crop.height - first);
+      const band = await readNative({ id, first, count });
+      if (band.byteLength !== count * crop.width * 12) throw new Error('Incomplete export band.');
+      data.set(new Float32Array(band), first * crop.width * 3);
+    }
+  } catch (error) {
+    await readNative({ id, first: 0, count: 0 }).catch(() => undefined);
+    throw error;
+  }
+  return { data, width: crop.width, height: crop.height, channels: 3 as const };
 }

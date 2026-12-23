@@ -606,6 +606,23 @@ async fn scan_of(app: &tauri::AppHandle, path: &Path, report: &(dyn Fn(&str, f64
     Ok(scan)
 }
 
+#[tauri::command]
+async fn prepare_bands(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let job = export::Job::parse(&request_bytes(&request)?)?;
+    let path = readable_raw(&app, &job.path).await?;
+    let report = progress_reporter(&app, &job.id);
+    let scan = scan_of(&app, &path, &report).await?;
+    tauri::async_runtime::spawn_blocking(move || app.state::<export::BandSource>().start(job, scan, &report))
+        .await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn read_band(app: tauri::AppHandle, id: String, first: usize, count: usize) -> Result<tauri::ipc::Response, String> {
+    let bytes = tauri::async_runtime::spawn_blocking(move || app.state::<export::BandSource>().read(&id, first, count))
+        .await.map_err(|error| error.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 /// Makes a full-size export and keeps the file until it is saved or discarded.
 #[tauri::command]
 async fn render_export(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
@@ -978,6 +995,7 @@ pub fn run() {
         // RunEvent::Opened handler queries unmanaged state it panics across the
         // FFI boundary and aborts the process.
         .manage(PendingOpenedFiles::default())
+        .manage(export::BandSource::default())
         .manage(export::ScanCache::default())
         .manage(export::FinishedExports::default())
         .invoke_handler(tauri::generate_handler![
@@ -988,6 +1006,8 @@ pub fn run() {
             measure_film_base,
             read_overview,
             read_region,
+            prepare_bands,
+            read_band,
             search_dust,
             save_finished_export,
             save_finished_export_as,

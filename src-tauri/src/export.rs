@@ -292,28 +292,63 @@ fn prepare<'a>(job: &Job, scan: &'a Scan, report: &(dyn Fn(&str, f64) + Sync)) -
 struct Renderer<'a> { job: &'a Job, data: &'a [u16], scan: &'a Scan }
 
 impl Renderer<'_> {
+    fn read_rows(&self, first: usize, band: &mut [f32]) {
+        let Geometry { crop, turns, rotated_width, rotated_height, cosine, sine } = &self.job.geometry;
+        match turns {
+            Some(turns) => quarter_turn(self.data, self.scan.width, self.scan.height, *turns, [crop.x, crop.y, crop.width], first, band),
+            None => {
+                let p = [crop.width as f64, crop.x as f64, crop.y as f64, *rotated_width, *rotated_height, *cosine, *sine, 0.0, (first) as f64];
+                transform(self.data, self.scan.width, self.scan.height, band, &p);
+            }
+        }
+    }
+
     /// Converted RGB for some rows. Like `planBands` in `conversionBands.ts`,
     /// it reads as many extra rows as sharpening and noise reduction need, so
     /// the result does not depend on where the bands are cut.
     fn rows(&self, conversion: &mut Conversion, first: usize, count: usize) -> Vec<f32> {
-        let Geometry { crop, turns, rotated_width, rotated_height, cosine, sine } = &self.job.geometry;
+        let crop = &self.job.geometry.crop;
         let stride = crop.width * 3;
         let reach = self.job.spatial.reach();
         let above = reach.min(first);
         let below = reach.min(crop.height - first - count);
         let mut band = vec![0f32; (above + count + below) * stride];
-        match turns {
-            Some(turns) => quarter_turn(self.data, self.scan.width, self.scan.height, *turns, [crop.x, crop.y, crop.width], first - above, &mut band),
-            None => {
-                let p = [crop.width as f64, crop.x as f64, crop.y as f64, *rotated_width, *rotated_height, *cosine, *sine, 0.0, (first - above) as f64];
-                transform(self.data, self.scan.width, self.scan.height, &mut band, &p);
-            }
-        }
+        self.read_rows(first - above, &mut band);
         conversion.run(&mut band, 3);
         self.job.spatial.apply(&mut band, crop.width);
         band.truncate((above + count) * stride);
         band.drain(..above * stride);
         band
+    }
+}
+
+/// A worker-only recipe (e.g. LUT) still needs the exact floating-point
+/// geometry of a native export. Keep one prepared negative between bands.
+#[derive(Default)]
+pub struct BandSource(Mutex<Option<(Job, Arc<Scan>)>>);
+
+impl BandSource {
+    pub fn start(&self, job: Job, scan: Arc<Scan>, report: &(dyn Fn(&str, f64) + Sync)) -> Result<(), String> {
+        job.check(&scan)?;
+        let prepared = match prepare(&job, &scan, report)? {
+            Cow::Borrowed(_) => Arc::clone(&scan),
+            Cow::Owned(data) => Arc::new(Scan { width: scan.width, height: scan.height, data }),
+        };
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((job, prepared));
+        Ok(())
+    }
+
+    pub fn read(&self, id: &str, first: usize, count: usize) -> Result<Vec<u8>, String> {
+        let mut current = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (job, scan) = current.as_ref().filter(|(job, _)| job.id == id).ok_or("The export was replaced.")?;
+        let crop = &job.geometry.crop;
+        if count == 0 { *current = None; return Ok(vec![]); }
+        if count > 256 || count > crop.height.saturating_sub(first) { return Err("Invalid band.".into()); }
+        let mut band = vec![0f32; count * crop.width * 3];
+        let renderer = Renderer { job, scan, data: &scan.data };
+        band.par_chunks_mut(crop.width * 3 * 16).enumerate().for_each(|(i, rows)| renderer.read_rows(first + i * 16, rows));
+        if first + count == crop.height { *current = None; }
+        Ok(bytemuck::cast_slice(&band).to_vec())
     }
 }
 
@@ -441,6 +476,21 @@ mod tests {
     }
     fn scan() -> Scan { Scan { width: 40, height: 30, data: (0..40 * 30 * 3).map(|v| (v * 18) as u16).collect() } }
     fn samples(file: &[u8]) -> Vec<u16> { file[4..].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect() }
+
+    #[test]
+    fn bands_keep_float_precision_and_release_on_last_read() {
+        let source = BandSource::default();
+        let job = job(Format::Tiff, Some(0), Crop { x: 1, y: 1, width: 4, height: 2 });
+        let id = job.id.clone();
+        let scan = Arc::new(scan());
+        source.start(job, scan.clone(), &|_, _| {}).unwrap();
+        assert!(source.read("wrong", 0, 1).is_err());
+        assert!(source.read(&id, 1, 2).is_err());
+        let bytes = source.read(&id, 0, 1).unwrap();
+        assert_eq!(floats(&bytes)[0], scan.data[41 * 3] as f32 / 65535.0);
+        assert!(source.read(&id, 1, 1).is_ok());
+        assert!(source.read(&id, 0, 1).is_err());
+    }
 
     #[test]
     fn tiff_keeps_every_sample() {
