@@ -98,7 +98,7 @@ export interface WorkerError {
 
 export type WorkerRequest =
   | { type: 'decode'; payload: DecodeRequest }
-  | { type: 'render'; payload: RenderRequest }
+  | { type: 'render'; payload: RenderRequest & { nativePreview?: boolean } }
   | { type: 'auto-analyze'; payload: AutoAnalyzeRequest }
   | { type: 'prepare-tile-job'; payload: PrepareTileJobRequest }
   | { type: 'prepare-preview-bitmap'; payload: PreparePreviewBitmapRequest }

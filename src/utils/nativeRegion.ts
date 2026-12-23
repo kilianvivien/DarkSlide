@@ -26,11 +26,13 @@ export function readNative(body: Uint8Array<ArrayBuffer> | string | BandRequest)
       if (data instanceof ArrayBuffer) resolve(data);
       else reject(new Error(String(data)));
     };
-    self.postMessage({ nativeRead: body, port: port2 }, { transfer: body instanceof Uint8Array ? [port2, body.buffer] : [port2] });
+    const binary = body instanceof Uint8Array ? body : typeof body === 'string' ? null
+      : 'preview' in body ? body.preview : 'prepare' in body ? body.prepare : null;
+    self.postMessage({ nativeRead: body, port: port2 }, { transfer: binary ? [port2, binary.buffer] : [port2] });
   });
 }
 
-export type BandRequest = { prepare: Uint8Array<ArrayBuffer> } | { id: string; first: number; count: number };
+export type BandRequest = { preview: Uint8Array<ArrayBuffer> } | { prepare: Uint8Array<ArrayBuffer> } | { id: string; first: number; count: number };
 
 export async function readBands(
   source: RegionSource, width: number, height: number,

@@ -1,3 +1,4 @@
+import { packNativeRequest } from './nativeExport';
 import { toFilmBaseEstimate } from './filmBaseFinder';
 import { packRegion, readBands, readNative } from './nativeRegion';
 import type { PixelRect } from './highDepthGeometry';
@@ -61,6 +62,7 @@ import {
   applyInversionStage,
   assertSupportedDimensions,
   buildEmptyHistogram,
+  finishBytePreview,
   computeResidualBaseOffset,
   asCameraMeasuredBalance,
   composeCameraColorMatrix,
@@ -2031,7 +2033,24 @@ function handleAutoAnalyze(payload: AutoAnalyzeRequest) {
   } satisfies AutoAnalyzeResult;
 }
 
-async function handleRender(payload: RenderRequest) {
+async function convertPreview(image: ImageData, args: ConversionArguments, native?: boolean) {
+  const recipe = native && buildKernelRecipe(...args);
+  if (recipe) {
+    const { parameters, curves } = recipe;
+    try {
+      const preview = packNativeRequest({}, { parameters, curves, pixels: image.data });
+      const pixels = await readNative({ preview });
+      if (pixels.byteLength !== image.data.byteLength) throw new Error('Incomplete preview.');
+      image.data.set(new Uint8Array(pixels));
+    } catch {
+      return processImageData(image, ...args);
+    }
+    return finishBytePreview(image, resolveEffectiveSettings(args[0], args[3]), args[2]);
+  }
+  return processImageData(image, ...args);
+}
+
+async function handleRender(payload: RenderRequest & { nativePreview?: boolean }) {
   const document = getStoredDocument(payload.documentId);
   const full = needsNativeLevel(document, payload.targetMaxDimension);
   const level = full ? sourceLevel(document) : selectPreviewLevel(document.previews.map((preview) => preview.level), payload.targetMaxDimension);
@@ -2067,8 +2086,7 @@ async function handleRender(payload: RenderRequest) {
     : 0;
   const histogram = payload.skipProcessing
     ? buildEmptyHistogram()
-    : processImageData(
-      imageData,
+    : await convertPreview(imageData, [
       payload.settings,
       payload.isColor,
       payload.comparisonMode,
@@ -2091,12 +2109,9 @@ async function handleRender(payload: RenderRequest) {
       document.estimatedFilmBase,
       document.estimatedDensityBalance,
       payload.cubeLut ?? null,
-    );
+    ], payload.nativePreview);
   const highlightDensity = usesProcessedPipeline ? pinnedHighlightDensity : computeHighlightDensity(histogram);
 
-  if (!payload.skipProcessing) {
-    ctx.putImageData(imageData, 0, 0);
-  }
 
   // Resolve the base provenance/confidence the render actually used so the main
   // thread can raise a one-time low-confidence notice without recomputing.

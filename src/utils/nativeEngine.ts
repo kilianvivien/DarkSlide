@@ -84,6 +84,7 @@ export async function answerNativeRead({ nativeRead, port }: { nativeRead: Uint8
     const data = typeof nativeRead === 'string'
       ? await invoke('decode_raw_binary', { path: nativeRead, full: true })
       : nativeRead instanceof Uint8Array ? await invoke('read_region', nativeRead)
+        : 'preview' in nativeRead ? await invoke('convert_preview', nativeRead.preview)
         : 'prepare' in nativeRead ? await invoke('prepare_bands', nativeRead.prepare).then(() => new ArrayBuffer(0))
           : await invoke('read_band', nativeRead);
     const buffer = normalizeRawIpcBuffer(data);

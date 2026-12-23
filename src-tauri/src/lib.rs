@@ -8,6 +8,7 @@ mod film_demosaic;
 #[cfg(target_os = "macos")]
 mod large_buffers;
 mod scan_trace;
+mod preview_conversion;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -613,6 +614,14 @@ async fn scan_of(app: &tauri::AppHandle, path: &Path, report: &(dyn Fn(&str, f64
 }
 
 #[tauri::command]
+async fn convert_preview(request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Response, String> {
+    let bytes = request_bytes(&request)?;
+    let pixels = tauri::async_runtime::spawn_blocking(move || preview_conversion::convert(&bytes))
+        .await.map_err(|error| error.to_string())??;
+    Ok(tauri::ipc::Response::new(pixels))
+}
+
+#[tauri::command]
 async fn prepare_bands(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
     let job = export::Job::parse(&request_bytes(&request)?)?;
     let path = readable_raw(&app, &job.path).await?;
@@ -1012,6 +1021,7 @@ pub fn run() {
             measure_film_base,
             read_overview,
             read_region,
+            convert_preview,
             prepare_bands,
             read_band,
             search_dust,

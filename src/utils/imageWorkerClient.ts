@@ -1539,7 +1539,7 @@ export class ImageWorkerClient {
     const startedAt = performance.now();
     const result = await this.requestWithDocumentRecovery(
       payload.documentId,
-      () => this.request<RenderResult>('render', payload),
+      () => this.request<RenderResult>('render', isDesktopShell() ? { ...payload, nativePreview: true } : payload),
       allowRecovery,
     );
     const phaseTimings = createEmptyPhaseTimings();

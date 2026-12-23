@@ -1885,6 +1885,12 @@ export function processImageData(
     data[index + 2] = finalB;
   }
 
+  return finishBytePreview(imageData, effectiveSettings, comparisonMode, histogram);
+}
+
+export function finishBytePreview(imageData: ImageData, effectiveSettings: ConversionSettings,
+  comparisonMode: 'processed' | 'original', histogram = buildEmptyHistogram()) {
+  const { data } = imageData;
   // Spatial operations (after per-pixel pipeline)
   if (comparisonMode === 'processed') {
     if (effectiveSettings.noiseReduction.enabled && effectiveSettings.noiseReduction.luminanceStrength > 0) {
