@@ -88,7 +88,13 @@ export async function answerNativeRead({ nativeRead, port }: { nativeRead: Uint8
         : 'prepare' in nativeRead ? await invoke('prepare_bands', nativeRead.prepare).then(() => new ArrayBuffer(0))
           : await invoke('read_band', nativeRead);
     const buffer = normalizeRawIpcBuffer(data);
-    port.postMessage(buffer, [buffer]);
+    try {
+      port.postMessage(buffer, [buffer]);
+    } catch (error) {
+      // WebKit can expose a non-detachable IPC buffer.
+      if (!(error instanceof DOMException) || error.name !== 'DataCloneError') throw error;
+      port.postMessage(buffer);
+    }
   } catch (error) {
     noteFallback('read-region', error);
     port.postMessage(String(error));

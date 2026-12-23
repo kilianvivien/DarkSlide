@@ -190,6 +190,26 @@ describe('ImageWorkerClient', () => {
     Reflect.deleteProperty(navigator, 'gpu');
   });
 
+  it('only warms the decoder while the worker is idle and ignores speculative failures', async () => {
+    const { ImageWorkerClient } = await import('./imageWorkerClient');
+    const client = new ImageWorkerClient();
+    nativeState.isTauri.mockReturnValue(true);
+    try {
+      nativeState.invoke.mockRejectedValueOnce(new Error('File moved'));
+      await client.warmScan('/next.nef');
+      expect(nativeState.invoke).toHaveBeenCalledExactlyOnceWith('warm_scan', { path: '/next.nef' });
+      const pending = client.evictPreviews('a');
+      await client.warmScan('/busy.nef');
+      expect(nativeState.invoke).toHaveBeenCalledTimes(1);
+      const worker = MockWorker.instances[0];
+      worker.onmessage?.({ data: { id: worker.postedMessages[0].id, ok: true, payload: { evicted: true } } } as MessageEvent);
+      await pending;
+    } finally {
+      nativeState.isTauri.mockReturnValue(false);
+      client.terminate();
+    }
+  });
+
   it('falls back to cloning a native IPC buffer when WebKit cannot transfer it', async () => {
     const { ImageWorkerClient } = await import('./imageWorkerClient');
     const client = new ImageWorkerClient();

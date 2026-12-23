@@ -533,6 +533,8 @@ vi.mock('./utils/imageWorkerClient', () => ({
       return workerState.evictPreviews(...args);
     }
 
+    warmNeighbour = vi.fn();
+
     isAsleep() {
       return false;
     }

@@ -787,6 +787,21 @@ export class ImageWorkerClient {
   }
 
   /** Whether showing this document first has to read its file again. */
+  async warmScan(path: string) {
+    if (!isDesktopShell() || this.isTerminated || this.pending.size || this.exportDepth || this.documentRecovery.size) return;
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('warm_scan', { path });
+    } catch {
+      // A speculative read must never interrupt the current frame.
+    }
+  }
+
+  warmNeighbour(documentId: string) {
+    const path = this.decodeCache.get(documentId)?.payload.nativeRawPath;
+    if (path && this.isAsleep(documentId)) void this.warmScan(path);
+  }
+
   isAsleep(documentId: string) {
     const cached = this.decodeCache.get(documentId);
     return Boolean(cached && !this.isAwake(cached));

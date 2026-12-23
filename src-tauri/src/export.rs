@@ -71,6 +71,13 @@ impl ScanCache {
         }
     }
 
+    pub fn has_room_for_neighbour(&self) -> bool {
+        let mut entries = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if entries.last().is_none_or(|(_, scan, _)| scan.data.capacity() * 2 > CACHE_BYTES / 2) { return false; }
+        Self::trim(&mut entries, CACHE_BYTES / 2);
+        true
+    }
+
     pub fn reserve_decode(&self) { Self::trim(&mut self.0.lock().unwrap_or_else(|error| error.into_inner()), CACHE_BYTES / 2); }
 
     pub fn keep(&self, path: &Path, scan: Arc<Scan>, header: Vec<u8>) {

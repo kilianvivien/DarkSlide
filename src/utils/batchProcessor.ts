@@ -385,6 +385,14 @@ export async function* runBatch(
         highlightDensityEstimate = postAutoHighlightAnalysis.highlightDensityEstimate;
       }
 
+      // Overlap one decode with writing the current frame. The engine
+      // declines when there is no room for a neighbour in its scan cache.
+      const next = entries[index + 1];
+      if (!cancelToken.cancelled && entry.kind === 'file' && next?.kind === 'file' && next.nativePath
+        && isRawExtension(getFileExtension(entry.filename)) && isRawExtension(getFileExtension(next.filename))) {
+        void workerClient.warmScan?.(next.nativePath);
+      }
+
       const result = await workerClient.export({
         documentId,
         settings: entrySettings,

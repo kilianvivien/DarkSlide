@@ -2926,6 +2926,15 @@ export default function App() {
     setFilmstripSelection((current) => reconcileSelection(current, tabIdsInOrder, activeTabId));
   }, [activeTabId, tabIdsInOrder]);
 
+  useEffect(() => {
+    if (!activeTabId || documentState?.status !== 'ready' || isRunningSelectionAction) return;
+    const index = tabIdsInOrder.indexOf(activeTabId);
+    const next = index >= 0 && tabIdsInOrder[index + 1];
+    if (!next) return;
+    const timer = window.setTimeout(() => workerClientRef.current?.warmNeighbour(next), 350);
+    return () => window.clearTimeout(timer);
+  }, [activeTabId, documentState?.status, isRunningSelectionAction, tabIdsInOrder]);
+
   // Drop thumbnails of closed frames.
   useEffect(() => {
     for (const id of framePicturesRef.current.keys()) {

@@ -119,6 +119,13 @@ impl DecodeLimiter {
 }
 
 impl DecodeLimiter {
+    fn try_acquire(&self) -> Option<DecodePermit<'_>> {
+        let mut available = self.available.lock().ok()?;
+        if *available == 0 { return None; }
+        *available -= 1;
+        Some(DecodePermit { limiter: self })
+    }
+
     fn is_busy(&self) -> bool { self.available.lock().map(|available| *available == 0).unwrap_or(true) }
 }
 
@@ -207,6 +214,22 @@ async fn with_file_access<T: Send + 'static>(
     }).await.map_err(|error| error.to_string())?
 }
 
+/// Speculative work must never queue behind an import. A foreground read
+/// waiting for this same scan rechecks the cache after acquiring its permit.
+#[tauri::command]
+async fn warm_scan(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let path = readable_raw(&app, &path).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let cache = app.state::<export::ScanCache>();
+        let Some(_permit) = raw_decode_limiter().try_acquire() else { return Ok(()) };
+        if cache.get(&path).is_some() || !cache.has_room_for_neighbour() { return Ok(()); }
+        let decoded = decode_raw_pixels(path.to_str().ok_or("Unsupported path.")?, false)?;
+        let header = encode_raw_header(&decoded)?;
+        cache.keep(&path, Arc::new(decoded.into_scan()), header);
+        Ok(())
+    }).await.map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 async fn decode_raw_binary(app: tauri::AppHandle, path: String, classic: Option<bool>, full: Option<bool>) -> Result<tauri::ipc::Response, String> {
     let path = with_file_access(app.clone(), move |access, granted| {
@@ -221,13 +244,18 @@ async fn decode_raw_binary(app: tauri::AppHandle, path: String, classic: Option<
             return Ok(tauri::ipc::Response::new(header));
         }
     }
-    app.state::<export::ScanCache>().reserve_decode();
-    let bytes = run_raw_decode(path.clone(), classic, move |decoded| {
+    let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let _permit = raw_decode_limiter().acquire()?;
+        let cache = app.state::<export::ScanCache>();
+        if !full {
+            if let Some((_, header)) = cache.lookup(Path::new(&path)) { return Ok(header); }
+        }
+        cache.reserve_decode();
+        let decoded = decode_raw_pixels(&path, classic)?;
         let bytes = if full { encode_raw_ipc_payload(&decoded)? } else { encode_raw_header(&decoded)? };
-        // An export right after this does not have to read the file again.
-        if !classic { app.state::<export::ScanCache>().keep(Path::new(&path), Arc::new(decoded.into_scan()), bytes[..RAW_IPC_HEADER_BYTES].to_vec()); }
+        if !classic { cache.keep(Path::new(&path), Arc::new(decoded.into_scan()), bytes[..RAW_IPC_HEADER_BYTES].to_vec()); }
         Ok(bytes)
-    }).await?;
+    }).await.map_err(|error| error.to_string())??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -1015,6 +1043,7 @@ pub fn run() {
         .manage(export::FinishedExports::default())
         .invoke_handler(tauri::generate_handler![
             decode_raw_binary,
+            warm_scan,
             save_blob_to_directory_binary,
             save_file_binary,
             render_export,
@@ -1322,6 +1351,15 @@ mod tests {
     fn rejects_raw_payloads_whose_sample_count_does_not_match() {
         let decoded = DecodedRaw { width: 2, height: 2, data: vec![0; 5], orientation: None, camera_to_srgb: None };
         assert!(encode_raw_ipc_payload(&decoded).is_err());
+    }
+
+    #[test]
+    fn prefetch_skips_a_busy_decoder() {
+        let limiter = DecodeLimiter::new(1);
+        let foreground = limiter.acquire().unwrap();
+        assert!(limiter.try_acquire().is_none());
+        drop(foreground);
+        assert!(limiter.try_acquire().is_some());
     }
 
     #[test]
