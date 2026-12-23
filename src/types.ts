@@ -607,8 +607,8 @@ export interface DecodeRequest {
   rawFlatField?: import('./utils/flatField').FlatFieldProfile | null;
   /** Measured by the desktop engine. Null when the scan shows none; missing when the worker has to measure it. */
   rawFilmBase?: import('./utils/filmBaseFinder').FilmBaseMeasure | null;
-  /** Made by the desktop engine. Missing when the worker has to make them. */
-  rawPreviews?: import('./utils/previewLevels').NativePreviews;
+  /** From the desktop engine. Missing when the worker has to read the scan itself. */
+  rawOverview?: import('./utils/rawOverview').RawOverview;
 }
 
 export interface RenderRequest {

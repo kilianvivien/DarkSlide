@@ -31,9 +31,18 @@ export interface ScanTrace {
   spread: Uint8Array;
 }
 
+const getBlock = (width: number, height: number) => Math.max(1, Math.round(Math.max(width, height) / GRID));
+
+export function getTraceSize(scanWidth: number, scanHeight: number) {
+  const block = getBlock(scanWidth, scanHeight);
+  const across = (size: number) => Math.floor(Math.floor(size / block) / STRIDE);
+  return { width: across(scanWidth), height: across(scanHeight), step: block * STRIDE };
+}
+
+// Copied in src-tauri/src/scan_trace.rs, which must give the same numbers.
 export function traceScan(source: DustSource, table: Float32Array): ScanTrace {
   const { data, channels } = source;
-  const block = Math.max(1, Math.round(Math.max(source.width, source.height) / GRID));
+  const block = getBlock(source.width, source.height);
   const columns = Math.floor(source.width / block);
   const rows = Math.floor(source.height / block);
   const line = columns + 1;
@@ -65,8 +74,7 @@ export function traceScan(source: DustSource, table: Float32Array): ScanTrace {
     - values[(y + reach + 1) * line + x - reach] + values[(y - reach) * line + x - reach]
   );
 
-  const width = Math.floor(columns / STRIDE);
-  const height = Math.floor(rows / STRIDE);
+  const { width, height, step } = getTraceSize(source.width, source.height);
   const detail = new Int8Array(width * height);
   // Out of reach near the rim: too uneven to say anything.
   const spread = new Uint8Array(width * height).fill(255);
@@ -84,7 +92,7 @@ export function traceScan(source: DustSource, table: Float32Array): ScanTrace {
       spread[y * width + x] = Math.min(255, Math.round(Math.sqrt(Math.max(0, variance)) / SPREAD_UNIT));
     }
   }
-  return { scanWidth: source.width, scanHeight: source.height, width, height, step: block * STRIDE, detail, spread };
+  return { scanWidth: source.width, scanHeight: source.height, width, height, step, detail, spread };
 }
 
 // Two pictures of the same scene, or one frame scanned twice, agree everywhere

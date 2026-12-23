@@ -235,7 +235,6 @@ Measured in a desktop build on an M4 Pro, 8 frames of 24 MP, second of two runs.
 - All 16 exported files are the same byte for byte. `npm run bench:analysis`
   compares every number of 8 searches on each bench scan.
 - The browser, TIFF scans and any failure in Rust use the TypeScript as before.
-- The other analysis steps take 50 ms or less each and stay in the worker.
 
 ## Previews of a RAW in Rust
 
@@ -246,5 +245,17 @@ Measured in a desktop build on an M4 Pro, 8 frames of 24 MP, second of two runs.
   base and tone are unchanged on the 24 bench scans. Larger ones, for the
   screen, are rounded instead of cut off: at most 1 in 255 apart for 93 to 99% of
   values, depending on the scan.
-- Speed is unchanged. Peak memory is 0.1 to 0.3 GB higher while the full pixels
-  still go to the web view as well.
+- Peak memory is 0.1 to 0.3 GB higher while the full pixels still go to the web
+  view as well.
+
+## Everything the import reads from a RAW, in one answer
+
+- `read_overview` returns the smaller pictures, about 110,000 sampled pixels and
+  the trace for scanner dust, in about 27 ms with the transfer. The import no
+  longer measures anything on the full pixels.
+- Channel balance and starting tone only ever read those samples
+  (`src/utils/scanSamples.ts`). Rust picks them; the measuring itself stays in
+  TypeScript, once, for every kind of file.
+- Opening a RAW in the worker takes 130 ms instead of 180, so about 0.63 s to the
+  first preview instead of 0.68.
+- Same results on the 24 bench scans, and 16 roll exports the same byte for byte.

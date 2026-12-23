@@ -63,6 +63,7 @@ import {
   composeCameraColorMatrix,
   computeDensityBalance,
   computeRawDensityBalance,
+  measureDensityBalance,
   computeHighlightDensity,
   getExtensionFromFormat,
   getFilmBaseBalance,
@@ -84,10 +85,12 @@ import { MAX_FILE_SIZE_BYTES, PREVIEW_LEVELS, RAW_EXTENSIONS, resolveDustRemoval
 import { decodeTiffRaster, TiffDecodeError } from './tiff';
 import { convertImageDataColorProfile, convertRgbBetweenProfiles, getColorProfileIdFromName, parseInputIccProfile } from './colorProfiles';
 import { extractExifMetadata, extractRasterColorProfile } from './imageMetadata';
-import { baseDensity, DustSource, dustDensityTable, findDust } from './dustEvidence';
+import { densityTableOf, DustSource, dustDensityTable, filmBaseDensity, findDust } from './dustEvidence';
 import { findScannerDust, ScanTrace, traceScan } from './scannerDust';
 import { detectFrame } from './frameDetection';
-import { getPreviewSize, splitNativePreviews } from './previewLevels';
+import { getPreviewSize } from './previewLevels';
+import { readOverview } from './rawOverview';
+import { sampleGrid, sampleScan } from './scanSamples';
 import { estimateFlare } from './flareEstimation';
 import { estimateLegacyFilmBase, estimateLegacyFlare } from './legacyAnalysis';
 import { applyDustRemoval, applyDustRemoval16 } from './dustRemoval';
@@ -103,7 +106,7 @@ import {
 } from './workerGeometryCache';
 import { sampleCubeLut } from './cubeLut';
 import { clamp } from './math';
-import { applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, estimateStartupTone, measureToneRange, computeBrightPercentileSample, estimateFilmBase, mirrorFromExifOrientation } from './rawImport';
+import { applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, measureTone, computeBrightPercentileSample, estimateFilmBase, mirrorFromExifOrientation } from './rawImport';
 import { usesColorChannelPipeline } from './pipelineIntent';
 import { encodeExportRaster, encodeHighDepthHead, getTargetDimensions } from './exportEncoder';
 import {
@@ -169,7 +172,11 @@ function getDustSource(document: StoredDocument): DustSource {
   return { data: context.getImageData(0, 0, width, height).data, width, height, channels: 4 };
 }
 
-function keepScanTrace(documentId: string) {
+function keepScanTrace(documentId: string, trace?: ScanTrace) {
+  if (trace) {
+    scanTraces.set(documentId, trace);
+    return;
+  }
   const source = getDustSource(getStoredDocument(documentId));
   scanTraces.set(documentId, traceScan(source, dustDensityTable(source.data)));
 }
@@ -1320,16 +1327,16 @@ function handleDustDetect(payload: DustDetectRequest, report: ProgressReport) {
 /** What the desktop engine needs to look for dust, or null when this worker has to. */
 function handleNativeDustPlan(payload: DustDetectRequest): NativeDustPlan | null {
   const { document, options, scannerDust } = prepareDustSearch(payload);
-  const { nativeSource, highDepthSource } = document;
-  if (!nativeSource || !highDepthSource) return null;
+  const { nativeSource, metadata } = document;
+  if (!nativeSource || metadata.sourceBitDepth !== 16) return null;
   const { path, mirror, flatField } = nativeSource;
-  const { width, height } = highDepthSource;
-  const density = dustDensityTable(highDepthSource.data);
+  const { width, height } = metadata;
+  const density = densityTableOf(65536);
   return {
     scan: { path, width, height, mirror, flatField: flatField && { gridWidth: flatField.gridWidth, gridHeight: flatField.gridHeight } },
     flatFieldTables: flatField && getFlatFieldTables(flatField),
     density,
-    base: baseDensity({ ...highDepthSource, channels: 3 }, density, options.filmBase),
+    base: options.filmBase && filmBaseDensity(density, options.filmBase),
     options,
     scannerDust,
   };
@@ -1443,7 +1450,7 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
     const flatFieldMs = performance.now() - startedAt;
     const prepared = createWorkerDecodeRequestFromRaw(payload.documentId, payload.fileName, payload.size, raw, true, payload.rawFilmBase);
     const preparedAt = performance.now();
-    const decoded = await handleDecode({ ...prepared, displayScaleFactor: payload.displayScaleFactor, rawPreviews: payload.rawPreviews }, report);
+    const decoded = await handleDecode({ ...prepared, displayScaleFactor: payload.displayScaleFactor, rawOverview: payload.rawOverview }, report);
     if (payload.nativeRawPath) {
       getStoredDocument(payload.documentId).nativeSource = {
         path: payload.nativeRawPath,
@@ -1488,15 +1495,17 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
     assertSupportedDimensions(canvas.width, canvas.height);
 
     report('Building previews', 0.45);
+    const overview = highDepthSource && payload.rawOverview && readOverview(payload.rawOverview);
     const previewStore = buildPreviewLevels(canvas, payload.displayScaleFactor, highDepthSource
-      && { scan: highDepthSource, made: payload.rawPreviews && splitNativePreviews(payload.rawPreviews) });
+      && { scan: highDepthSource, made: overview?.previews });
     report('Reading the negative', 0.7);
     const rawEstimate = payload.precomputedFilmBase
       ?? normalizeFilmBaseEstimate(payload.precomputedFilmBaseSample ?? estimateCanvasFilmBase(canvas));
     const decoderColorProfileId = payload.declaredColorProfileId ?? getColorProfileIdFromName(payload.declaredColorProfileName);
     const sourceProfile = decoderColorProfileId ?? 'srgb';
-    const priorDensityBalance = highDepthSource && rawEstimate
-      ? computeRawDensityBalance(highDepthSource.data, width, height, rawEstimate.sample, sourceProfile)
+    const samples = overview?.samples ?? (highDepthSource && sampleScan(highDepthSource.data, width, height, 3, 65535));
+    const priorDensityBalance = samples && rawEstimate
+      ? measureDensityBalance(samples, rawEstimate.sample, sourceProfile)
       : estimateCanvasDensityBalance(canvas, rawEstimate?.sample ?? null, sourceProfile);
     const guarded = guardFilmBaseAgainstCrush(rawEstimate, readSmallestPreview(previewStore), priorDensityBalance, sourceProfile);
     const estimatedFilmBase = guarded.estimate;
@@ -1535,17 +1544,12 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
       lastAccessedAt: Date.now(),
     });
 
-    keepScanTrace(payload.documentId);
+    keepScanTrace(payload.documentId, overview?.trace);
     const estimatedFlare = handleComputeFlare(payload.documentId);
 
     return {
       metadata,
-      toneRange: !estimatedFilmBase ? null : highDepthSource
-        ? measureToneRange(highDepthSource.data, width, height, 3, 65535, estimatedFilmBase.sample.g, sourceProfile)
-        : measureToneRange(imageData.data, width, height, 4, 255, estimatedFilmBase.sample.g, sourceProfile),
-      startupTone: highDepthSource
-        ? estimateStartupTone(highDepthSource.data, width, height, 3, 65535, estimatedFilmBase, sourceProfile)
-        : estimateStartupTone(imageData.data, width, height, 4, 255, estimatedFilmBase, sourceProfile),
+      ...measureTone(samples ?? sampleGrid(imageData.data, width, height, 4, 255), estimatedFilmBase, sourceProfile),
       previewLevels: previewStore.map((preview) => preview.level),
       estimatedFlare,
       estimatedFilmBaseSample,
@@ -1664,10 +1668,7 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
 
   return {
     metadata,
-    toneRange: estimatedFilmBase
-      ? measureToneRange(tonePreview.data, tonePreview.width, tonePreview.height, 4, 255, estimatedFilmBase.sample.g, sourceProfile)
-      : null,
-    startupTone: estimateStartupTone(tonePreview.data, tonePreview.width, tonePreview.height, 4, 255, estimatedFilmBase, sourceProfile),
+    ...measureTone(sampleGrid(tonePreview.data, tonePreview.width, tonePreview.height, 4, 255), estimatedFilmBase, sourceProfile),
     previewLevels: previewStore.map((preview) => preview.level),
     estimatedFlare,
     estimatedFilmBaseSample,

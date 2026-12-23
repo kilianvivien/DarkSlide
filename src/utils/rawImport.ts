@@ -5,6 +5,7 @@ import { decodeProfileChannel, encodeProfileChannel, getColorProfileIdFromName }
 import { applyFlatField, type FlatFieldProfile } from './flatField';
 import { clamp } from './math';
 import { HOLDER_STEP, measurePictureArea } from './pictureArea';
+import { type SampleGrid, sampleGrid } from './scanSamples';
 import { type FilmBaseMeasure, findFilmBase, type PixelBox, toFilmBaseEstimate } from './filmBaseFinder';
 import { preserveProfileCalibration } from './presetRecipe';
 import { EXPOSURE_UNITS_PER_STOP } from './whiteBalance';
@@ -421,8 +422,13 @@ export function estimateStartupTone(
   estimatedFilmBase: FilmBaseEstimate | null,
   profileId: InputProfileSpec = 'srgb',
 ): StartupTone {
-  if (!isTrustedForTone(estimatedFilmBase)) return NEUTRAL_STARTUP_TONE;
-  return fitStartupTone(measureToneRange(pixels, width, height, stride, channelMax, estimatedFilmBase.sample.g, profileId));
+  return measureTone(sampleGrid(pixels, width, height, stride, channelMax), estimatedFilmBase, profileId).startupTone;
+}
+
+/** The density range of the picture, and the starting tone fitted to it. */
+export function measureTone(samples: SampleGrid, filmBase: FilmBaseEstimate | null, profileId: InputProfileSpec = 'srgb'): { toneRange: ToneRange | null; startupTone: StartupTone } {
+  const toneRange = filmBase && measureToneRange(samples, filmBase.sample.g, profileId);
+  return { toneRange, startupTone: isTrustedForTone(filmBase) ? fitStartupTone(toneRange) : NEUTRAL_STARTUP_TONE };
 }
 
 function isTrustedForTone(estimate: FilmBaseEstimate | null): estimate is FilmBaseEstimate {
@@ -430,17 +436,13 @@ function isTrustedForTone(estimate: FilmBaseEstimate | null): estimate is FilmBa
 }
 
 /** Green densities above the film base between which the picture lies. */
-export function measureToneRange(
-  pixels: ArrayLike<number>,
-  width: number,
-  height: number,
-  stride: 3 | 4,
-  channelMax: number,
+function measureToneRange(
+  samples: SampleGrid,
   filmBaseGreen: number,
   profileId: InputProfileSpec = 'srgb',
 ): ToneRange | null {
-  if (width <= 0 || height <= 0) return null;
-  const { densities, columns, left, right, top, bottom } = measurePictureArea(pixels, width, height, stride, channelMax, filmBaseGreen, profileId);
+  const { columns } = samples;
+  const { densities, left, right, top, bottom } = measurePictureArea(samples, filmBaseGreen, profileId);
   const picture: number[] = [];
   for (let row = top; row <= bottom; row += 1) {
     for (let column = left; column <= right; column += 1) {

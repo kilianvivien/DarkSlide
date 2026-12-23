@@ -23,6 +23,7 @@ import { convertRgbBetweenProfiles, decodeProfileChannel, encodeProfileChannel, 
 import { sampleCubeLut } from './cubeLut';
 import { clamp } from './math';
 import { HOLDER_STEP, measurePictureArea } from './pictureArea';
+import { sampleScan, type ScanSamples } from './scanSamples';
 import { createLinearGainApplier, isIdentityGains, resolveExposureGain, resolveWhiteBalanceGains, type RgbGains } from './whiteBalance';
 
 const LUMA_R = 0.299;
@@ -856,7 +857,7 @@ export function computeDensityBalance(
   profileId: InputProfileSpec = 'srgb',
 ): DensityBalance {
   const { data, width, height } = imageData;
-  return computeRasterDensityBalance(data, width, height, 4, 255, filmBaseSample, profileId);
+  return measureDensityBalance(sampleScan(data, width, height, 4, 255), filmBaseSample, profileId);
 }
 
 export function computeRawDensityBalance(
@@ -866,43 +867,37 @@ export function computeRawDensityBalance(
   filmBaseSample: FilmBaseSample,
   profileId: InputProfileSpec = 'srgb',
 ): DensityBalance {
-  return computeRasterDensityBalance(rgb, width, height, 3, 65535, filmBaseSample, profileId);
+  return measureDensityBalance(sampleScan(rgb, width, height, 3, 65535), filmBaseSample, profileId);
 }
 
 // Density above the film base that the brightest 1% of the picture reaches.
 function measureHighlightDensity(
-  data: ArrayLike<number>,
-  width: number,
-  height: number,
-  channels: 3 | 4,
-  channelMax: number,
+  samples: ScanSamples,
   filmBaseGreen: number,
   base: [number, number, number],
   profileId: InputProfileSpec,
 ) {
-  const area = measurePictureArea(data, width, height, channels, channelMax, filmBaseGreen, profileId);
+  const { grid, columns, channelMax } = samples;
+  const area = measurePictureArea(samples, filmBaseGreen, profileId);
   const picture: [number[], number[], number[]] = [[], [], []];
   for (let row = area.top; row <= area.bottom; row += 1) {
     for (let column = area.left; column <= area.right; column += 1) {
-      if (area.densities[row * area.columns + column] >= HOLDER_STEP) continue;
-      const index = (row * area.step * width + column * area.step) * channels;
+      if (area.densities[row * columns + column] >= HOLDER_STEP) continue;
+      const index = (row * columns + column) * 3;
       picture.forEach((list, channel) => {
-        list.push(-Math.log10(Math.max(decodeProfileChannel(profileId, data[index + channel] / channelMax), DENSITY_EPSILON) / base[channel]));
+        list.push(-Math.log10(Math.max(decodeProfileChannel(profileId, grid[index + channel] / channelMax), DENSITY_EPSILON) / base[channel]));
       });
     }
   }
   return picture.map((list) => list.sort((first, second) => first - second)[Math.floor((list.length - 1) * 0.99)] ?? 0);
 }
 
-function computeRasterDensityBalance(
-  data: ArrayLike<number>,
-  width: number,
-  height: number,
-  channels: 3 | 4,
-  channelMax: number,
+export function measureDensityBalance(
+  samples: ScanSamples,
   filmBaseSample: FilmBaseSample,
-  profileId: InputProfileSpec,
+  profileId: InputProfileSpec = 'srgb',
 ): DensityBalance {
+  const { even, channelMax } = samples;
   const baseR = clamp(decodeProfileChannel(profileId, filmBaseSample.r / 255), DENSITY_EPSILON, 1);
   const baseG = clamp(decodeProfileChannel(profileId, filmBaseSample.g / 255), DENSITY_EPSILON, 1);
   const baseB = clamp(decodeProfileChannel(profileId, filmBaseSample.b / 255), DENSITY_EPSILON, 1);
@@ -912,13 +907,11 @@ function computeRasterDensityBalance(
   const densitiesR: number[] = [];
   const densitiesG: number[] = [];
   const densitiesB: number[] = [];
-  const totalPixels = width * height;
-  const sampleStride = Math.max(1, Math.floor(totalPixels / 50_000));
 
-  for (let index = 0; index < data.length; index += channels * sampleStride) {
-    const r = decodeProfileChannel(profileId, data[index] / channelMax);
-    const g = decodeProfileChannel(profileId, data[index + 1] / channelMax);
-    const b = decodeProfileChannel(profileId, data[index + 2] / channelMax);
+  for (let index = 0; index < even.length; index += 3) {
+    const r = decodeProfileChannel(profileId, even[index] / channelMax);
+    const g = decodeProfileChannel(profileId, even[index + 1] / channelMax);
+    const b = decodeProfileChannel(profileId, even[index + 2] / channelMax);
 
     // The noise floor is relative to the base: a camera scan through an
     // orange mask puts the whole blue channel below 2% linear, and an absolute
@@ -997,7 +990,7 @@ function computeRasterDensityBalance(
   // green after scaling; it is relative to `filmBaseSample` and only applied,
   // damped, to camera-measured balances (see resolveDensityInversionParams).
   const lowG = bandMean(densitiesG, 0.05, 0.25);
-  const [topR, topG, topB] = measureHighlightDensity(data, width, height, channels, channelMax, filmBaseSample.g, [baseR, baseG, baseB], profileId);
+  const [topR, topG, topB] = measureHighlightDensity(samples, filmBaseSample.g, [baseR, baseG, baseB], profileId);
   const [thin, normal] = THIN_HIGHLIGHT_DENSITY;
   const thinness = topG > 0 ? clamp((normal - topG) / (normal - thin), 0, 1) : 0;
   // The thin band of a thin negative is a large part of its whole range, so an

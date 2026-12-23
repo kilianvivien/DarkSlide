@@ -4,13 +4,16 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { baseDensity, type DustScanOptions, dustDensityTable, type DustSource, measureDust } from '../../src/utils/dustEvidence';
+import { type DustScanOptions, filmBaseDensity, dustDensityTable, type DustSource, measureDust } from '../../src/utils/dustEvidence';
 import { measureFilmBase, toFilmBaseEstimate } from '../../src/utils/filmBaseFinder';
 import { applyFlatField, type FlatFieldProfile, getFlatFieldTables } from '../../src/utils/flatField';
-import { type NativeDustPlan, packDustRequest, packFilmBaseRequest, packPreviewRequest } from '../../src/utils/nativeAnalysis';
+import { type NativeDustPlan, packDustRequest, packFilmBaseRequest, packOverviewRequest } from '../../src/utils/nativeAnalysis';
 import { ImageKernels } from '../../src/utils/imageKernels';
 import { getReducedPreviewSizes } from '../../src/utils/previewLevels';
 import { decodeRawIpcPayload } from '../../src/utils/rawImport';
+import { readOverview } from '../../src/utils/rawOverview';
+import { sampleScan } from '../../src/utils/scanSamples';
+import { traceScan } from '../../src/utils/scannerDust';
 
 class NodeImageData {
   constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
@@ -56,7 +59,7 @@ const dust = (name: string, options: Partial<DustScanOptions>, source: DustSourc
   const all = { ...normal, bounds: { x: 0, y: 0, width: source.width, height: source.height }, ...options };
   const plan: NativeDustPlan = {
     scan: { path: '', width: source.width, height: source.height, mirror: corrected, flatField: corrected ? { gridWidth: 24, gridHeight: 16 } : null },
-    flatFieldTables: corrected ? getFlatFieldTables(flatField) : null, density: table, base: baseDensity(source, table, all.filmBase), options: all, scannerDust: [],
+    flatFieldTables: corrected ? getFlatFieldTables(flatField) : null, density: table, base: all.filmBase && filmBaseDensity(table, all.filmBase), options: all, scannerDust: [],
   };
   return { name, samples: source.data === cut ? samples.cut : samples.plain, request: packDustRequest('x', plan), expected: () => measureDust(source, all) };
 };
@@ -71,24 +74,23 @@ const cases: Case[] = [
   dust('dust, halved', {}, { data: cut, width: cutWidth, height: cutHeight, channels: 3 }),
 ];
 
-// The previews of the desktop engine against those of the worker's kernels.
+// The previews, samples and dust trace of the desktop engine against the worker's.
 const { instance } = await WebAssembly.instantiate(readFileSync(kernelFile));
 const kernels = new ImageKernels(instance as WebAssembly.Instance);
 const sizes = getReducedPreviewSizes(width, height);
-function comparePreviews(name: string, source: Uint16Array, map: FlatFieldProfile | null, mirror: boolean) {
-  const request = write(`previews${Number(mirror)}`, packPreviewRequest('', width, height, map, mirror, sizes));
+function compareOverviews(name: string, source: Uint16Array, map: FlatFieldProfile | null, mirror: boolean) {
+  const request = write(`overview${Number(mirror)}`, packOverviewRequest('', width, height, map, mirror, sizes));
   const reply = execFileSync(engine, [samples.plain, request]).toString();
   const result = request.replace(/[^.]*$/, 'out');
   written.push(result);
-  const actual = new Uint8ClampedArray(readFileSync(result));
-  let offset = 0;
+  const actual = readOverview({ buffer: Uint8Array.from(readFileSync(result)).buffer, width, height, levels: sizes });
   for (const size of sizes) {
     const expected = kernels.downscale(source, width, height, size.width, size.height);
-    if (Buffer.compare(new Uint8Array(actual.buffer, offset, expected.length), new Uint8Array(expected.buffer)) !== 0) throw new Error(`${name}: the ${size.maxDimension} px picture differs`);
-    offset += expected.length;
+    if (Buffer.compare(new Uint8Array(actual.previews.get(size.maxDimension)!.data), new Uint8Array(expected)) !== 0) throw new Error(`${name}: the ${size.maxDimension} px picture differs`);
   }
-  if (offset !== actual.length) throw new Error(`${name}: wrong size`);
-  console.log(`${basename(temporary)} ${name}: same, ${sizes.length} sizes, ${reply.slice(0, reply.indexOf(' '))} ms`);
+  if (!isDeepStrictEqual(actual.samples, sampleScan(source, width, height, 3, 65535))) throw new Error(`${name}: the samples differ`);
+  if (!isDeepStrictEqual(actual.trace, traceScan({ data: source, width, height, channels: 3 }, table))) throw new Error(`${name}: the dust trace differs`);
+  console.log(`${basename(temporary)} ${name}: same, ${sizes.length} pictures, samples and trace, ${reply.slice(0, reply.indexOf(' '))} ms`);
 }
 
 // Without names, and with -0 as 0.
@@ -105,8 +107,8 @@ const firstDifference = (a: unknown, b: unknown, path = ''): string | null => {
 };
 try {
   const problems: string[] = [];
-  comparePreviews('previews', scan, null, false);
-  comparePreviews('previews, flat field, mirrored', mirrored, flatField, true);
+  compareOverviews('overview', scan, null, false);
+  compareOverviews('overview, flat field, mirrored', mirrored, flatField, true);
   for (const [index, item] of cases.entries()) {
     const reply = execFileSync(engine, [item.samples, write(`job${index}`, item.request)], { maxBuffer: 1 << 28 }).toString();
     const actual = JSON.parse(reply.slice(reply.indexOf(' ')));

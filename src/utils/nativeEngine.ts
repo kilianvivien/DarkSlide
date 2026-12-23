@@ -6,9 +6,10 @@ import { judgeDust } from './dustEvidence';
 import { getVisibleMarks } from './dustGeometry';
 import type { FilmBaseMeasure } from './filmBaseFinder';
 import type { FlatFieldProfile } from './flatField';
-import { nameFindings, type NativeDustFindings, type NativeDustPlan, packDustRequest, packFilmBaseRequest, packPreviewRequest } from './nativeAnalysis';
-import { getReducedPreviewSizes, type NativePreviews } from './previewLevels';
+import { nameFindings, type NativeDustFindings, type NativeDustPlan, packDustRequest, packFilmBaseRequest, packOverviewRequest } from './nativeAnalysis';
+import { getReducedPreviewSizes } from './previewLevels';
 import { decodeRawIpcPayload, mirrorFromExifOrientation, normalizeRawIpcBuffer } from './rawImport';
+import { getOverviewBytes, type RawOverview } from './rawOverview';
 
 // Sends requests to the desktop engine. The analysis functions return
 // `undefined` when it cannot do them; the worker then measures the same numbers.
@@ -48,21 +49,20 @@ export async function measureFilmBaseNatively(path: string, width: number, heigh
   }
 }
 
-/** The preview levels of a RAW decoded just before, `payload` being that decode. */
-export async function makePreviewsNatively(path: string, payload: ArrayBuffer, flatField: FlatFieldProfile | null): Promise<NativePreviews | undefined> {
+/** What the import needs of a RAW decoded just before, `payload` being that decode. */
+export async function readOverviewNatively(path: string, payload: ArrayBuffer, flatField: FlatFieldProfile | null): Promise<RawOverview | undefined> {
   try {
     const raw = decodeRawIpcPayload(payload);
     // Larger scans keep no 16-bit data in the worker, which then uses its canvas.
     if (raw.width * raw.height > MAX_HIGH_DEPTH_RAW_PIXELS) return undefined;
     const levels = getReducedPreviewSizes(raw.width, raw.height);
-    if (levels.length === 0) return undefined;
     const { invoke } = await import('@tauri-apps/api/core');
-    const request = packPreviewRequest(path, raw.width, raw.height, flatField, mirrorFromExifOrientation(raw.orientation), levels);
-    const buffer = normalizeRawIpcBuffer(await invoke<unknown>('make_previews', request));
-    if (buffer.byteLength !== levels.reduce((sum, level) => sum + level.width * level.height * 4, 0)) throw new Error('The previews have the wrong size.');
-    return { buffer, levels };
+    const request = packOverviewRequest(path, raw.width, raw.height, flatField, mirrorFromExifOrientation(raw.orientation), levels);
+    const buffer = normalizeRawIpcBuffer(await invoke<unknown>('read_overview', request));
+    if (buffer.byteLength !== getOverviewBytes(raw.width, raw.height, levels)) throw new Error('The overview has the wrong size.');
+    return { buffer, width: raw.width, height: raw.height, levels };
   } catch (error) {
-    noteFallback('previews', error);
+    noteFallback('overview', error);
     return undefined;
   }
 }

@@ -7,10 +7,21 @@ use rayon::prelude::*;
 use serde::Deserialize;
 
 use crate::export::{describe, floats, take, FlatField, FlatFieldGrid, Scan};
-use crate::{dust_search, film_base};
+use crate::{dust_search, film_base, scan_trace};
 
 #[derive(Deserialize)]
 struct Lengths { gains: usize, decode: usize, encode: usize, density: usize }
+
+/// What the import needs of the whole scan. The steps say which pixels
+/// `src/utils/scanSamples.ts` measures colour and tone on.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Overview {
+    /// Width and height of each smaller picture.
+    previews: Vec<[usize; 2]>,
+    even_step: usize,
+    grid_step: usize,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,9 +33,8 @@ struct Description {
     mirror: bool,
     flat_field: Option<FlatFieldGrid>,
     dust: Option<dust_search::Options>,
-    /// Width and height of each smaller picture wanted.
     #[serde(default)]
-    previews: Vec<[usize; 2]>,
+    overview: Option<Overview>,
     lengths: Lengths,
 }
 
@@ -36,7 +46,7 @@ pub struct Job {
     mirror: bool,
     flat_field: Option<FlatField>,
     dust: Option<dust_search::Options>,
-    previews: Vec<[usize; 2]>,
+    overview: Option<Overview>,
     /// The density of each 16-bit code, from the interface.
     density: Vec<f32>,
 }
@@ -50,7 +60,7 @@ impl Job {
         if density.len() != 65536 || density.iter().any(|value| !value.is_finite()) {
             return Err("The analysis request has no valid density table.".to_string());
         }
-        Ok(Job { id: d.id, path: d.path, width: d.width, height: d.height, mirror: d.mirror, flat_field, dust: d.dust, previews: d.previews, density })
+        Ok(Job { id: d.id, path: d.path, width: d.width, height: d.height, mirror: d.mirror, flat_field, dust: d.dust, overview: d.overview, density })
     }
 
     pub fn film_base(&self, scan: &Scan) -> Result<Option<film_base::Measure>, String> {
@@ -63,30 +73,41 @@ impl Job {
         scan.expect_size(self.width, self.height)?;
         let options = self.dust.as_ref().ok_or("The request does not say how to look for dust.")?;
         let data = scan.corrected(self.flat_field.as_ref(), self.mirror)?;
-        dust_search::find(&dust_search::Source { data: &data, width: scan.width, height: scan.height, table: &self.density }, options, report)
+        let mut source = dust_search::Source { data: &data, width: scan.width, height: scan.height, table: &self.density, base: [0.0; 3] };
+        source.base = options.base.unwrap_or_else(|| source.lightest());
+        dust_search::find(&source, options, report)
     }
 
-    /// The pictures one after the other, as RGBA.
-    pub fn previews(&self, scan: &Scan) -> Result<Vec<u8>, String> {
+    /// One after the other: the pictures as RGBA, every `even_step`th pixel, the
+    /// pixels of the grid, and the trace. Read by `src/utils/rawOverview.ts`.
+    pub fn overview(&self, scan: &Scan) -> Result<Vec<u8>, String> {
         scan.expect_size(self.width, self.height)?;
+        let wanted = self.overview.as_ref().ok_or("The request does not say what to read.")?;
         let size = [scan.width, scan.height];
-        if self.previews.iter().any(|target| (0..2).any(|i| target[i] == 0 || target[i] > size[i])) {
-            return Err("The preview sizes do not fit this scan.".to_string());
+        if wanted.even_step == 0 || wanted.grid_step == 0 || wanted.previews.iter().any(|target| (0..2).any(|i| target[i] == 0 || target[i] > size[i])) {
+            return Err("The overview request does not fit this scan.".to_string());
         }
         let data = scan.corrected(self.flat_field.as_ref(), self.mirror)?;
-        let mut pictures = vec![0u8; self.previews.iter().map(|[width, height]| width * height * 4).sum()];
-        let mut rest = pictures.as_mut_slice();
-        for target in &self.previews {
+        let mut bytes = vec![0u8; wanted.previews.iter().map(|[width, height]| width * height * 4).sum()];
+        let mut rest = bytes.as_mut_slice();
+        for target in &wanted.previews {
             let (picture, after) = rest.split_at_mut(target[0] * target[1] * 4);
             rest = after;
             let done = picture.par_chunks_mut(target[0] * 4 * 32).enumerate()
                 .all(|(index, rows)| downscale(&data, 0, size, *target, index * 32, rows));
             if !done { return Err("The previews could not be made.".to_string()); }
         }
-        Ok(pictures)
+        let even = data.chunks_exact(3).step_by(wanted.even_step);
+        let grid = data.chunks_exact(scan.width * 3).step_by(wanted.grid_step)
+            .flat_map(|row| row.chunks_exact(3).step_by(wanted.grid_step));
+        for code in even.chain(grid).flatten() { bytes.extend_from_slice(&code.to_le_bytes()); }
+        let (detail, spread) = scan_trace::trace(&data, scan.width, scan.height, &self.density);
+        bytes.extend(detail.iter().map(|value| *value as u8));
+        bytes.extend(spread);
+        Ok(bytes)
     }
 
-    pub fn wants_previews(&self) -> bool { !self.previews.is_empty() }
+    pub fn wants_overview(&self) -> bool { self.overview.is_some() }
 
     pub fn wants_dust(&self) -> bool { self.dust.is_some() }
 }

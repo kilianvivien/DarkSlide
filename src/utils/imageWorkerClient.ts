@@ -56,7 +56,7 @@ import { finalizeExportBlob } from './imageMetadata';
 import { isDesktopShell } from './fileBridge';
 import { readBlobBytes } from './binaryEncoding';
 import type { NativeDustPlan } from './nativeAnalysis';
-import { findDustNatively, invokeWithProgress, makePreviewsNatively } from './nativeEngine';
+import { findDustNatively, invokeWithProgress, readOverviewNatively } from './nativeEngine';
 import { NativeExportFile, type NativeExportPlan, packNativeExport } from './nativeExport';
 import { partOf, type ProgressReport, withActivity } from './activityStore';
 import { ContactSheetCellRequest, ContactSheetCellResult, WorkerMessage, WorkerProgress, WorkerRequest, WorkerResponse } from './workerProtocol';
@@ -70,8 +70,8 @@ type ImageWorkerClientOptions = {
 };
 
 // Everything large in a decode request moves to the worker instead of being copied.
-function decodeTransfer({ buffer, highDepthRawBuffer, rawPreviews }: DecodeRequest): Transferable[] {
-  return [buffer, highDepthRawBuffer, rawPreviews?.buffer].filter((part) => part !== undefined);
+function decodeTransfer({ buffer, highDepthRawBuffer, rawOverview }: DecodeRequest): Transferable[] {
+  return [buffer, highDepthRawBuffer, rawOverview?.buffer].filter((part) => part !== undefined);
 }
 
 type PendingResolver = {
@@ -683,7 +683,7 @@ export class ImageWorkerClient {
       // cache; after a worker restart the document can recover the preview path
       // and 16-bit export will gracefully fall back until the file is reopened.
       highDepthRawBuffer: undefined,
-      rawPreviews: undefined,
+      rawOverview: undefined,
       rawDimensions: payload.rawDimensions ? { ...payload.rawDimensions } : undefined,
       precomputedFilmBaseSample: payload.precomputedFilmBaseSample ? { ...payload.precomputedFilmBaseSample } : payload.precomputedFilmBaseSample,
       precomputedFilmBase: payload.precomputedFilmBase
@@ -714,7 +714,7 @@ export class ImageWorkerClient {
       if (payload.nativeRawPath) {
         const { invoke } = await import('@tauri-apps/api/core');
         payload.buffer = normalizeRawIpcBuffer(await invoke<unknown>('decode_raw_binary', { path: payload.nativeRawPath }));
-        payload.rawPreviews = await makePreviewsNatively(payload.nativeRawPath, payload.buffer, payload.rawFlatField ?? null);
+        payload.rawOverview = await readOverviewNatively(payload.nativeRawPath, payload.buffer, payload.rawFlatField ?? null);
       } else {
         payload.buffer = await cached.readAgain!();
       }

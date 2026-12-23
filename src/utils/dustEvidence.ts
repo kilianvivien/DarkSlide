@@ -43,13 +43,22 @@ const SLIDE_DENSITY_RANGE = 3;
 
 type Triple = [number, number, number];
 
+const tables = new Map<number, Float32Array>();
 function densityTable(data: DustSource['data']) {
-  const size = data instanceof Uint16Array ? 65536 : 256;
-  return Float32Array.from({ length: size }, (_, code) => {
+  return densityTableOf(data instanceof Uint16Array ? 65536 : 256);
+}
+
+/** The density of each code. Made once: do not change it, or transfer it away. */
+export function densityTableOf(size: 256 | 65536) {
+  const known = tables.get(size);
+  if (known) return known;
+  const table = Float32Array.from({ length: size }, (_, code) => {
     const value = code / (size - 1);
     const light = value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
     return -Math.log10(Math.max(1e-4, light));
   });
+  tables.set(size, table);
+  return table;
 }
 
 function quantile(values: number[], amount: number) {
@@ -60,11 +69,13 @@ function quantile(values: number[], amount: number) {
 
 const middle = (values: Triple) => values[0] + values[1] + values[2] - Math.max(...values) - Math.min(...values);
 
-export function baseDensity(source: DustSource, table: Float32Array, filmBase: FilmBaseSample | null): Triple {
-  if (filmBase) {
-    const scale = (table.length - 1) / 255;
-    return [filmBase.r, filmBase.g, filmBase.b].map((code) => table[Math.round(code * scale)]) as Triple;
-  }
+export function filmBaseDensity(table: Float32Array, { r, g, b }: FilmBaseSample): Triple {
+  const scale = (table.length - 1) / 255;
+  return [r, g, b].map((code) => table[Math.round(code * scale)]) as Triple;
+}
+
+function baseDensity(source: DustSource, table: Float32Array, filmBase: FilmBaseSample | null): Triple {
+  if (filmBase) return filmBaseDensity(table, filmBase);
   const step = Math.max(1, Math.floor(Math.sqrt((source.width * source.height) / 20000)));
   return [0, 1, 2].map((channel) => {
     const values: number[] = [];

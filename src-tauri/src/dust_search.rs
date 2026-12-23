@@ -45,9 +45,18 @@ fn upper_quantile(values: &mut [f64], amount: f64) -> f64 {
 }
 
 #[derive(Clone, Copy)]
-pub struct Source<'a> { pub data: &'a [u16], pub width: usize, pub height: usize, pub table: &'a [f32] }
+pub struct Source<'a> { pub data: &'a [u16], pub width: usize, pub height: usize, pub table: &'a [f32], /** Density of clear film. */ pub base: Triple }
 
 impl Source<'_> {
+    /// `baseDensity` in dustEvidence.ts, for when the film base is unknown.
+    pub fn lightest(&self) -> Triple {
+        let step = (((self.width * self.height) as f64 / 20000.0).sqrt() as usize).max(1);
+        [0, 1, 2].map(|c| {
+            let mut values: Vec<f64> = (0..self.height).step_by(step).flat_map(|y| (0..self.width).step_by(step).map(move |x| (y, x)))
+                .map(|(y, x)| self.table[self.data[(y * self.width + x) * 3 + c] as usize] as f64).collect();
+            quantile(&mut values, 0.01)
+        })
+    }
     #[inline]
     fn densities(&self, x: usize, y: usize) -> Triple {
         let pixel = &self.data[(y * self.width + x) * 3..][..3];
@@ -68,8 +77,8 @@ pub enum Mode { Spots, Scratches, Both }
 #[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Options {
-    /// Density of clear film.
-    pub base: Triple,
+    /// Density of clear film, when known.
+    pub base: Option<Triple>,
     pub is_slide: bool,
     pub max_radius: f64,
     pub mode: Mode,
@@ -604,7 +613,7 @@ const TEXTURE_BLOCK: usize = 6;
 
 fn density_picture(source: &Source, options: &Options, reduction: usize) -> Picture {
     let bounds = options.bounds;
-    let (base, range) = if options.is_slide { ([0.0; 3], SLIDE_DENSITY_RANGE) } else { (options.base, NEGATIVE_DENSITY_RANGE) };
+    let (base, range) = if options.is_slide { ([0.0; 3], SLIDE_DENSITY_RANGE) } else { (source.base, NEGATIVE_DENSITY_RANGE) };
     let (width, height) = ((bounds.width / reduction).max(1), (bounds.height / reduction).max(1));
     let count = (reduction * reduction) as f64;
     let mut data = vec![[0u8; 3]; width * height];
@@ -881,7 +890,7 @@ fn find_soft_spots(source: &Source, options: &Options) -> Vec<Mark> {
     let around = (-reach..=reach).flat_map(|row| (-reach..=reach).map(move |column| (row as f64, column as f64, hypot(row as f64, column as f64))))
         .filter(|(_, _, distance)| *distance <= SOFT_REACH as f64).collect();
     let search = SoftSearch {
-        source, options, block, width, height, layers, grey, around, base: middle(&options.base),
+        source, options, block, width, height, layers, grey, around, base: middle(&source.base),
         max_diameter: SOFT_MAX_DIAMETER.min((2.0 * options.max_radius * source_max) / RADIUS_REFERENCE_DIMENSION.min(source_max) / block as f64),
     };
     let edge = SOFT_REACH + 1;
@@ -944,12 +953,12 @@ mod tests {
         }).collect();
         (data, (0..65536).map(|code| -((code as f64 / 65535.0).max(1e-4).log10()) as f32).collect())
     }
-    fn options(bounds: Bounds) -> Options { Options { base: [0.1; 3], is_slide: false, max_radius: 8.0, mode: Mode::Both, soft: true, bounds } }
+    fn options(bounds: Bounds) -> Options { Options { base: None, is_slide: false, max_radius: 8.0, mode: Mode::Both, soft: true, bounds } }
 
     #[test]
     fn a_speck_is_proposed_where_it_is() {
         let (data, table) = scan();
-        let source = Source { data: &data, width: 400, height: 400, table: &table };
+        let source = Source { data: &data, width: 400, height: 400, table: &table, base: [0.1; 3] };
         let found = find(&source, &options(Bounds { x: 40, y: 20, width: 300, height: 340 }), &|_, _| {}).unwrap();
         assert!(found.proposals.iter().any(|item| matches!(item.mark, Mark::Spot { cx, cy, .. } if hypot(cx * 400.0 - 200.0, cy * 400.0 - 150.0) < 2.0)));
     }
@@ -957,7 +966,7 @@ mod tests {
     #[test]
     fn impossible_requests_are_refused() {
         let (data, table) = scan();
-        let source = Source { data: &data, width: 400, height: 400, table: &table };
+        let source = Source { data: &data, width: 400, height: 400, table: &table, base: [0.1; 3] };
         let refused = |options: Options| find(&source, &options, &|_, _| {}).is_err();
         assert!(refused(options(Bounds { x: 200, y: 0, width: 300, height: 400 })));
         assert!(refused(options(Bounds { x: usize::MAX, y: 0, width: 300, height: 400 })));

@@ -1,9 +1,10 @@
 import type { PathDustMark, SpotDustMark } from '../types';
-import { type DustFindings, type DustScanOptions, type LineEvidence, looksForSoftSpots, type SpotEvidence } from './dustEvidence';
+import { densityTableOf, type DustFindings, type DustScanOptions, type LineEvidence, looksForSoftSpots, type SpotEvidence } from './dustEvidence';
 import { FILM_DENSITY } from './filmBaseFinder';
 import { type FlatFieldProfile, flatFieldMatches, getFlatFieldTables } from './flatField';
 import { flatFieldParts, type FlatFieldTables, packNativeRequest } from './nativeExport';
 import type { PreviewSize } from './previewLevels';
+import { getSampleSteps } from './scanSamples';
 
 // What the desktop engine is asked to measure on a RAW, and its answers. Read by
 // `Description` in src-tauri/src/analysis.rs. `nativeEngine.ts` sends the requests.
@@ -23,13 +24,13 @@ export function packFilmBaseRequest(path: string, width: number, height: number,
   return packNativeRequest({ ...scan, id: 'film-base', dust: null }, { ...flatFieldParts(map && getFlatFieldTables(map)), density: FILM_DENSITY });
 }
 
-/** `mirror`: the previews show the scan as the worker keeps it. */
-export function packPreviewRequest(path: string, width: number, height: number, flatField: FlatFieldProfile | null, mirror: boolean, sizes: PreviewSize[]) {
+/** `mirror`: the scan is described as the worker keeps it. */
+export function packOverviewRequest(path: string, width: number, height: number, flatField: FlatFieldProfile | null, mirror: boolean, sizes: PreviewSize[]) {
   const map = flatField && flatFieldMatches(flatField, width, height) ? flatField : null;
   const scan: ScanDescription = { path, width, height, mirror, flatField: map && { gridWidth: map.gridWidth, gridHeight: map.gridHeight } };
   return packNativeRequest(
-    { ...scan, id: 'previews', dust: null, previews: sizes.map((size) => [size.width, size.height]) },
-    { ...flatFieldParts(map && getFlatFieldTables(map)), density: FILM_DENSITY },
+    { ...scan, id: 'overview', dust: null, overview: { previews: sizes.map((size) => [size.width, size.height]), ...getSampleSteps(width, height) } },
+    { ...flatFieldParts(map && getFlatFieldTables(map)), density: densityTableOf(65536) },
   );
 }
 
@@ -38,8 +39,8 @@ export interface NativeDustPlan {
   scan: ScanDescription;
   flatFieldTables: FlatFieldTables | null;
   density: Float32Array;
-  /** Density of clear film. */
-  base: [number, number, number];
+  /** Density of clear film. Null when unknown: the engine then measures it. */
+  base: [number, number, number] | null;
   options: DustScanOptions & Required<Pick<DustScanOptions, 'bounds'>>;
   scannerDust: SpotDustMark[];
 }
