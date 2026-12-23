@@ -9,6 +9,8 @@ export interface DesktopRawDecodeForWorkerOptions {
   fileName: string;
   path: string;
   size: number;
+  /** Files exported without opening a tab only use the analysis levels. */
+  analysisOnly?: boolean;
 }
 
 // Decodes a frame of the bare light source exactly like a scan (camera-native,
@@ -45,7 +47,7 @@ export async function decodeDesktopRawForWorker(options: DesktopRawDecodeForWork
   const rawResult = decodeRawHeader(buffer);
   const rawFlatField = getActiveFlatFieldProfile();
   const rawFilmBase = await measureFilmBaseNatively(options.path, rawResult.width, rawResult.height, rawFlatField);
-  const rawOverview = await readOverviewNatively(options.path, buffer, rawFlatField);
+  const rawOverview = await readOverviewNatively(options.path, buffer, rawFlatField, options.analysisOnly);
 
   return {
     rawResult,

@@ -176,13 +176,17 @@ fn encode_raw_header(decoded: &DecodedRaw) -> Result<Vec<u8>, String> {
 
 fn encode_raw_ipc_payload(decoded: &DecodedRaw) -> Result<Vec<u8>, String> {
     let mut bytes = encode_raw_header(decoded)?;
+    append_raw_samples(&mut bytes, &decoded.data);
+    Ok(bytes)
+}
+
+fn append_raw_samples(bytes: &mut Vec<u8>, data: &[u16]) {
     #[cfg(target_endian = "little")]
-    bytes.extend_from_slice(bytemuck::cast_slice(&decoded.data));
+    bytes.extend_from_slice(bytemuck::cast_slice(data));
     #[cfg(target_endian = "big")]
-    for sample in &decoded.data {
+    for sample in data {
         bytes.extend_from_slice(&sample.to_le_bytes());
     }
-    Ok(bytes)
 }
 
 async fn run_raw_decode<T: Send + 'static>(
@@ -231,7 +235,7 @@ async fn warm_scan(app: tauri::AppHandle, path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn decode_raw_binary(app: tauri::AppHandle, path: String, classic: Option<bool>, full: Option<bool>) -> Result<tauri::ipc::Response, String> {
+async fn decode_raw_binary(app: tauri::AppHandle, path: String, classic: Option<bool>, full: Option<bool>, recover: Option<bool>) -> Result<tauri::ipc::Response, String> {
     let path = with_file_access(app.clone(), move |access, granted| {
         let path = access.readable(Path::new(&path), RAW_EXTENSIONS, granted)?;
         access.remember_file(&path);
@@ -239,8 +243,15 @@ async fn decode_raw_binary(app: tauri::AppHandle, path: String, classic: Option<
     }).await?;
     let classic = classic.unwrap_or(false);
     let full = classic || full.unwrap_or(false);
-    if !full {
-        if let Some((_, header)) = app.state::<export::ScanCache>().lookup(Path::new(&path)) {
+    app.state::<export::OpenScans>().check(Path::new(&path), !full && !recover.unwrap_or(false))?;
+    if !classic {
+        if let Some((scan, mut header)) = app.state::<export::ScanCache>().lookup(Path::new(&path)) {
+            if full {
+                header = tauri::async_runtime::spawn_blocking(move || {
+                    append_raw_samples(&mut header, &scan.data);
+                    header
+                }).await.map_err(|error| error.to_string())?;
+            }
             return Ok(tauri::ipc::Response::new(header));
         }
     }
@@ -625,7 +636,9 @@ fn progress_reporter(app: &tauri::AppHandle, id: &str) -> impl Fn(&str, f64) + S
 
 async fn readable_raw(app: &tauri::AppHandle, path: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(path);
-    with_file_access(app.clone(), move |access, granted| access.readable(&path, RAW_EXTENSIONS, granted)).await
+    let resolved = with_file_access(app.clone(), move |access, granted| access.readable(&path, RAW_EXTENSIONS, granted)).await?;
+    app.state::<export::OpenScans>().check(&resolved, false)?;
+    Ok(resolved)
 }
 
 /// The scan if it is the one decoded last, or else decoded again.
@@ -1039,6 +1052,7 @@ pub fn run() {
         // FFI boundary and aborts the process.
         .manage(PendingOpenedFiles::default())
         .manage(export::BandSource::default())
+        .manage(export::OpenScans::default())
         .manage(export::ScanCache::default())
         .manage(export::FinishedExports::default())
         .invoke_handler(tauri::generate_handler![

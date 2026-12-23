@@ -28,11 +28,16 @@ impl Scan {
 
     /// The samples as the worker has them: flat field, then mirror.
     pub fn corrected(&self, flat_field: Option<&FlatField>, mirror: bool) -> Result<Cow<'_, [u16]>, String> {
+        self.corrected_rows(flat_field, mirror, 0, self.height)
+    }
+
+    /// Keep a picker or tile from copying the entire scan for flat-field correction.
+    pub fn corrected_rows(&self, flat_field: Option<&FlatField>, mirror: bool, first: usize, count: usize) -> Result<Cow<'_, [u16]>, String> {
         let stride = self.width * 3;
-        let mut data = Cow::Borrowed(self.data.as_slice());
+        let mut data = Cow::Borrowed(&self.data[first * stride..(first + count) * stride]);
         if let Some(FlatField { grid, gains, decode, encode }) = flat_field {
             let done = data.to_mut().par_chunks_mut(stride * 64).enumerate().all(|(index, rows)| {
-                let p = [self.width, self.height, grid.grid_width, grid.grid_height, index * 64].map(|v| v as f64);
+                let p = [self.width, self.height, grid.grid_width, grid.grid_height, first + index * 64].map(|v| v as f64);
                 flat_field_rows(rows, &p, gains, decode, encode)
             });
             if !done { return Err("The flat field does not fit this scan.".to_string()); }
@@ -57,6 +62,24 @@ pub struct ScanCache(Mutex<Vec<(Stamp, Arc<Scan>, Vec<u8>)>>);
 fn stamp(path: &Path) -> Option<Stamp> {
     let metadata = path.metadata().ok()?;
     Some((path.to_path_buf(), metadata.modified().ok(), metadata.len()))
+}
+
+/// Keep file identity even when a sleeping frame's samples were evicted.
+/// A new explicit open accepts a replacement. Recovery and exports must not.
+#[derive(Default)]
+pub struct OpenScans(Mutex<HashMap<PathBuf, (Option<SystemTime>, u64)>>);
+
+impl OpenScans {
+    pub fn check(&self, path: &Path, opening: bool) -> Result<(), String> {
+        let (_, modified, size) = stamp(path).ok_or("The original scan is missing.")?;
+        let mut files = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if opening {
+            files.insert(path.to_path_buf(), (modified, size));
+        } else if files.get(path).is_some_and(|known| *known != (modified, size)) {
+            return Err("The scan has changed since it was opened. Close it and open the file again.".into());
+        }
+        Ok(())
+    }
 }
 
 impl ScanCache {
@@ -558,12 +581,18 @@ mod tests {
     fn the_last_scan_is_dropped_when_its_file_changes() {
         let path = std::env::temp_dir().join(format!("darkslide-last-scan-{}", std::process::id()));
         std::fs::write(&path, b"one").unwrap();
+        let opened = OpenScans::default();
+        opened.check(&path, true).unwrap();
         let last = ScanCache::default();
         last.keep(&path, Arc::new(scan()), vec![]);
         assert!(last.get(&path).is_some());
         std::fs::write(&path, b"another").unwrap();
         assert!(last.get(&path).is_none());
+        assert!(opened.check(&path, false).is_err());
+        opened.check(&path, true).unwrap();
+        opened.check(&path, false).unwrap();
         std::fs::remove_file(&path).unwrap();
+        assert!(opened.check(&path, false).is_err());
     }
 
     #[test]

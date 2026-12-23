@@ -93,7 +93,7 @@ import { extractExifMetadata, extractRasterColorProfile } from './imageMetadata'
 import { densityTableOf, DustSource, dustDensityTable, filmBaseDensity, findDust } from './dustEvidence';
 import { findScannerDust, ScanTrace, traceScan } from './scannerDust';
 import { detectFrame } from './frameDetection';
-import { getPreviewSize } from './previewLevels';
+import { getPreviewSize, getReducedPreviewSizes } from './previewLevels';
 import { readOverview } from './rawOverview';
 import { sampleGrid, sampleScan } from './scanSamples';
 import { estimateFlare } from './flareEstimation';
@@ -107,6 +107,7 @@ import type { NativeExportPlan } from './nativeExport';
 import { getSourceBounds, getVisibleMarks, moveMarkToSquare, projectDustMarksToTransformedSpace, squareAround } from './dustGeometry';
 import { getRepairMarks } from './dustReview';
 import {
+  createRotationCacheKey,
   prepareGeometryCacheEntry,
 } from './workerGeometryCache';
 import { sampleCubeLut } from './cubeLut';
@@ -204,6 +205,25 @@ function sourceLevel({ metadata: { width, height } }: StoredDocument): PreviewLe
 
 function needsNativeLevel(document: StoredDocument, target = Infinity) {
   return !document.sourceCanvas && !document.previews.some(({ level }) => level.maxDimension >= target);
+}
+
+/** Restore only the display level the viewport needs after eviction. */
+async function ensureDisplayLevel(document: StoredDocument, target: number) {
+  if (!document.nativeSource || !needsNativeLevel(document, target)) return;
+  const { width, height, id } = document.metadata;
+  const size = getReducedPreviewSizes(width, height).find(level => level.maxDimension >= target);
+  if (!size) return;
+  try {
+    const rect = { x: 0, y: 0, width: size.width, height: size.height };
+    const pixels = await readNative(packRegion(document.nativeSource, width, height, 0, rect, true));
+    if (documents.get(id) !== document || !needsNativeLevel(document, target)) return;
+    const canvas = canvasOf(new ImageData(new Uint8ClampedArray(pixels), size.width, size.height));
+    document.previews.push({ level: { ...size, id: `preview-${size.maxDimension}` }, canvas });
+    document.previews.sort((a, b) => a.level.maxDimension - b.level.maxDimension);
+  } catch {
+    await restoreSource(document);
+    getOrCreatePreviewByMaxDimension(document, size.maxDimension);
+  }
 }
 
 async function regionOf(document: StoredDocument, turns: number, rect: PixelRect) {
@@ -1779,6 +1799,13 @@ async function handlePrepareTileJob(payload: PrepareTileJobRequest, report: Prog
   const repairs = payload.comparisonMode === 'processed' ? getRepairMarks(payload.settings.dustRemoval) : [];
   const hasDustRemoval = repairs.length > 0;
 
+  if (payload.sourceKind !== 'source' && payload.targetMaxDimension) await ensureDisplayLevel(document, payload.targetMaxDimension);
+  const verifyJob = () => {
+    if (documents.get(payload.documentId) !== document || isRecentlyCancelledJob(payload.jobId)) {
+      throw createError('JOB_CANCELLED', 'The tile job was cancelled.');
+    }
+  };
+  verifyJob();
   const full = !document.sourceCanvas && (payload.sourceKind === 'source' || needsNativeLevel(document, payload.targetMaxDimension));
   const previewLevelId = payload.sourceKind === 'source' ? null : 'preview-source';
   if (full && !hasDustRemoval) {
@@ -1794,11 +1821,13 @@ async function handlePrepareTileJob(payload: PrepareTileJobRequest, report: Prog
     }
   }
   // Keep the 8-bit repair and canvas interpolation order for levelled scans.
-  const source = full ? { canvas: await originalCanvas(document), previewLevelId } : getTileSource(document, payload);
-  const geometrySourceId = hasDustRemoval
-    ? `${source.previewLevelId ?? ''}|dust|${JSON.stringify(repairs)}`
-    : source.previewLevelId;
-
+  const local = full ? undefined : getTileSource(document, payload);
+  const levelId = local ? local.previewLevelId : previewLevelId;
+  const geometrySourceId = hasDustRemoval ? `${levelId ?? ''}|dust|${JSON.stringify(repairs)}` : levelId;
+  const key = createRotationCacheKey(payload.sourceKind, geometrySourceId, payload.settings.rotation, payload.settings.levelAngle);
+  // A tone change reuses the already rotated picture without reading any RAW bytes.
+  const source = local?.canvas ?? (document.rotationCache.has(key) ? undefined : await originalCanvas(document));
+  verifyJob();
   const prepared = prepareGeometryCacheEntry({
     rotationCache: document.rotationCache,
     cropCache: document.cropCache,
@@ -1806,9 +1835,11 @@ async function handlePrepareTileJob(payload: PrepareTileJobRequest, report: Prog
     previewLevelId: geometrySourceId,
     settings: payload.settings,
     createRotation: () => {
-      const cleaned = hasDustRemoval ? createDustRemovedCanvas(source.canvas, payload.settings, payload.sourceKind === 'source' ? report : undefined) : source.canvas;
+      if (!source) throw new Error('The rotated scan was evicted.');
+      const cleaned = hasDustRemoval ? createDustRemovedCanvas(source, payload.settings, payload.sourceKind === 'source' ? report : undefined) : source;
       const rotated = renderRotatedCanvasForJob(cleaned, payload.settings);
-      if (cleaned !== source.canvas) releaseCanvas(cleaned);
+      if (cleaned !== source) releaseCanvas(cleaned);
+      if (full && source !== document.sourceCanvas) releaseCanvas(source);
       return rotated;
     },
     createCrop: (rotationCanvas) => {
@@ -1816,7 +1847,7 @@ async function handlePrepareTileJob(payload: PrepareTileJobRequest, report: Prog
       return {
         documentId: payload.documentId,
         sourceKind: payload.sourceKind,
-        previewLevelId: source.previewLevelId,
+        previewLevelId: levelId,
         transformedCanvas: transformed.canvas,
         width: transformed.width,
         height: transformed.height,
@@ -1840,7 +1871,7 @@ async function handlePrepareTileJob(payload: PrepareTileJobRequest, report: Prog
     sourceKind: payload.sourceKind,
     width: prepared.cropJob.width,
     height: prepared.cropJob.height,
-    previewLevelId: source.previewLevelId,
+    previewLevelId: levelId,
     tileSize: TILE_SIZE,
     halo,
     geometryCacheHit: prepared.geometryCacheHit,
@@ -2050,23 +2081,31 @@ async function convertPreview(image: ImageData, args: ConversionArguments, nativ
   return processImageData(image, ...args);
 }
 
+/** 8-bit exports and CPU previews share the same rounding and repair order. */
+async function readBytePicture(document: StoredDocument, settings: ConversionSettings, repair: boolean,
+  preview?: OffscreenCanvas, report?: ProgressReport) {
+  const hasRepairs = repair && getRepairMarks(settings.dustRemoval).length > 0;
+  if (!preview && !document.sourceCanvas && !hasRepairs) {
+    const { crop, turns } = getHighDepthGeometry(document.metadata.width, document.metadata.height, settings);
+    if (turns !== null) return regionOf(document, turns, crop);
+  }
+  const source = preview ?? await originalCanvas(document);
+  const cleaned = hasRepairs ? createDustRemovedCanvas(source, settings, report) : source;
+  try {
+    return readCanvas(renderTransformedCanvas(cleaned, settings).canvas);
+  } finally {
+    if (cleaned !== source) releaseCanvas(cleaned);
+    if (!preview && source !== document.sourceCanvas) releaseCanvas(source);
+  }
+}
+
 async function handleRender(payload: RenderRequest & { nativePreview?: boolean }) {
   const document = getStoredDocument(payload.documentId);
+  await ensureDisplayLevel(document, payload.targetMaxDimension);
   const full = needsNativeLevel(document, payload.targetMaxDimension);
   const level = full ? sourceLevel(document) : selectPreviewLevel(document.previews.map((preview) => preview.level), payload.targetMaxDimension);
-  const preview = full ? { level, canvas: await originalCanvas(document) }
-    : document.previews.find((candidate) => candidate.level.id === level.id) ?? document.previews[document.previews.length - 1];
-  const previewSource = payload.comparisonMode === 'processed'
-    ? createDustRemovedCanvas(preview.canvas, payload.settings)
-    : preview.canvas;
-  const transformed = renderTransformedCanvas(previewSource, payload.settings);
-  if (previewSource !== preview.canvas) {
-    releaseCanvas(previewSource);
-  }
-  const ctx = transformed.canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) throw new Error('Could not read rendered preview.');
-
-  const imageData = ctx.getImageData(0, 0, transformed.width, transformed.height);
+  const preview = full ? undefined : document.previews.find((candidate) => candidate.level.id === level.id);
+  const imageData = await readBytePicture(document, payload.settings, payload.comparisonMode === 'processed', preview?.canvas);
   const usesProcessedPipeline = !payload.skipProcessing && payload.comparisonMode === 'processed';
   const residualBaseOffset = usesProcessedPipeline
     ? getPinnedResidualBaseOffset(
@@ -2112,7 +2151,6 @@ async function handleRender(payload: RenderRequest & { nativePreview?: boolean }
     ], payload.nativePreview);
   const highlightDensity = usesProcessedPipeline ? pinnedHighlightDensity : computeHighlightDensity(histogram);
 
-
   // Resolve the base provenance/confidence the render actually used so the main
   // thread can raise a one-time low-confidence notice without recomputing.
   const densityInversion = resolveDensityInversionParams(
@@ -2132,9 +2170,9 @@ async function handleRender(payload: RenderRequest & { nativePreview?: boolean }
   return {
     documentId: payload.documentId,
     revision: payload.revision,
-    width: transformed.width,
-    height: transformed.height,
-    previewLevelId: preview.level.id,
+    width: imageData.width,
+    height: imageData.height,
+    previewLevelId: level.id,
     imageData,
     histogram,
     highlightDensity,
@@ -2230,7 +2268,7 @@ function handleApplyFilmBaseEstimate(payload: ApplyFilmBaseEstimateRequest): Ree
 
 // What 1.3 measured on this scan: a RAW on its 16-bit data, anything else on
 // the 8-bit canvas.
-function handleLegacyAnalysis({ documentId, rawBuffer, rawFlatField }: LegacyAnalysisPayload): ConversionAnalysis | null {
+function handleLegacyAnalysis({ documentId, rawBuffer, rawFlatField }: LegacyAnalysisPayload, source: OffscreenCanvas): ConversionAnalysis | null {
   const document = getStoredDocument(documentId);
   const { width, height } = document.metadata;
   const profile = resolveStoredInputProfileId(document, 'auto', 'srgb');
@@ -2246,15 +2284,15 @@ function handleLegacyAnalysis({ documentId, rawBuffer, rawFlatField }: LegacyAna
   if (raw) {
     estimate = estimateLegacyFilmBase(raw.data, raw.width, raw.height, 3, 255 / 65535);
   } else {
-    const context = requireCanvas(document).getContext('2d', { willReadFrequently: true });
+    const context = source.getContext('2d', { willReadFrequently: true });
     if (context) estimate = estimateLegacyFilmBase(context.getImageData(0, 0, width, height).data, width, height, 4, 1);
   }
   const balance = raw && estimate
     ? computeRawDensityBalance(raw.data, raw.width, raw.height, estimate.sample, profile)
-    : estimateCanvasDensityBalance(requireCanvas(document), estimate?.sample ?? null, profile);
+    : estimateCanvasDensityBalance(source, estimate?.sample ?? null, profile);
   // 1.3 read these from pictures the browser made smaller.
   const readReduced = (maxDimension: number) => {
-    const canvas = buildPreviewCanvas(requireCanvas(document), maxDimension);
+    const canvas = buildPreviewCanvas(source, maxDimension);
     const image = readCanvas(canvas);
     releaseCanvas(canvas);
     return image;
@@ -2411,21 +2449,13 @@ async function handleExport(payload: ExportRequest, report: ProgressReport) {
     } satisfies ExportResult<Blob>;
   }
 
-  const exportSource = createDustRemovedCanvas(await originalCanvas(document), payload.settings, prepare);
-  const transformed = renderTransformedCanvas(exportSource, payload.settings);
-  if (exportSource !== document.sourceCanvas) {
-    releaseCanvas(exportSource);
-  }
-  const ctx = transformed.canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) throw new Error('Could not create export canvas.');
-
-  const imageData = ctx.getImageData(0, 0, transformed.width, transformed.height);
+  const imageData = await readBytePicture(document, payload.settings, true, undefined, prepare);
 
   if (payload.skipProcessing) {
     return {
       imageData,
-      width: transformed.width,
-      height: transformed.height,
+      width: imageData.width,
+      height: imageData.height,
       filename,
       format: payload.options.format,
       quality: payload.options.quality,
@@ -2647,10 +2677,16 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
       case 'compute-flare':
         reply(request, handleComputeFlare(request.payload.documentId));
         return;
-      case 'legacy-analysis':
-        await restoreSource(getStoredDocument(request.payload.documentId));
-        reply(request, handleLegacyAnalysis(request.payload));
+      case 'legacy-analysis': {
+        const document = getStoredDocument(request.payload.documentId);
+        const source = await originalCanvas(document);
+        try {
+          reply(request, handleLegacyAnalysis(request.payload, source));
+        } finally {
+          if (source !== document.sourceCanvas) releaseCanvas(source);
+        }
         return;
+      }
       case 'dust-detect':
         await restoreSource(getStoredDocument(request.payload.documentId));
         reply(request, handleDustDetect(request.payload, reportTo(request)));

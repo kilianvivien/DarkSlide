@@ -717,7 +717,7 @@ export class ImageWorkerClient {
     try {
       if (payload.nativeRawPath) {
         const { invoke } = await import('@tauri-apps/api/core');
-        payload.buffer = normalizeRawIpcBuffer(await invoke<unknown>('decode_raw_binary', { path: payload.nativeRawPath }));
+        payload.buffer = normalizeRawIpcBuffer(await invoke<unknown>('decode_raw_binary', { path: payload.nativeRawPath, recover: true }));
         payload.rawOverview = await readOverviewNatively(payload.nativeRawPath, payload.buffer, payload.rawFlatField ?? null);
       } else {
         payload.buffer = await cached.readAgain!();

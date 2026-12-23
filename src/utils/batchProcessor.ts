@@ -206,6 +206,7 @@ export async function* runBatch(
             documentId,
             fileName: entry.filename,
             path: entry.nativePath,
+            analysisOnly: true,
             size: entry.size,
           });
           yield { type: 'progress', entryId: entry.id, progress: 0.25 };

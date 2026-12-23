@@ -77,3 +77,14 @@ it('accepts a native header without treating it as a complete fallback raster', 
   expect(decodeRequest.buffer.byteLength).toBe(68);
   expect(() => decodeRawIpcPayload(header)).toThrow(/length/);
 });
+
+it('only transfers the analysis levels for an unopened batch file', async () => {
+  const width = 6000, height = 4000;
+  const header = rawIpcPayload({ width, height, data: [] });
+  new DataView(header).setBigUint64(24, BigInt(width * height * 3), true);
+  const levels = [{ maxDimension: 512, width: 512, height: 341 }, { maxDimension: 1024, width: 1024, height: 683 }];
+  const overview = new ArrayBuffer(getOverviewBytes(width, height, levels));
+  invoke.mockImplementation(async (command: string) => command === 'decode_raw_binary' ? header : command === 'read_overview' ? overview : null);
+  const { decodeRequest } = await decodeDesktopRawForWorker({ ...options, analysisOnly: true });
+  expect(decodeRequest.rawOverview?.levels).toEqual(levels);
+});

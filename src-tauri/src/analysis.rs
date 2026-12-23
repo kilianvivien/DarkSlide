@@ -10,7 +10,11 @@ use crate::export::{describe, floats, take, FlatField, FlatFieldGrid, Scan};
 use crate::{dust_search, film_base, scan_trace};
 
 #[derive(Deserialize)]
-struct Region { x: usize, y: usize, width: usize, height: usize, turns: u8 }
+struct Region {
+    x: usize, y: usize, width: usize, height: usize, turns: u8,
+    #[serde(default)]
+    reduced: bool,
+}
 
 #[derive(Deserialize)]
 struct Lengths { gains: usize, decode: usize, encode: usize, density: usize }
@@ -72,13 +76,28 @@ impl Job {
 
     pub fn region(&self, scan: &Scan) -> Result<Vec<u8>, String> {
         scan.expect_size(self.width, self.height)?;
-        let Region { x, y, width, height, turns } = *self.region.as_ref().ok_or("Missing scan region.")?;
+        let Region { x, y, width, height, turns, reduced } = *self.region.as_ref().ok_or("Missing scan region.")?;
         let (w, h) = (scan.width, scan.height);
         let (right, bottom) = if turns % 2 == 0 { (w, h) } else { (h, w) };
         if width == 0 || height == 0 || width > right.saturating_sub(x) || height > bottom.saturating_sub(y) {
             return Err("The requested region is outside the scan.".into());
         }
-        let data = scan.corrected(self.flat_field.as_ref(), false)?;
+        if reduced {
+            if turns != 0 || x != 0 || y != 0 { return Err("Invalid reduced scan.".into()); }
+            let data = scan.corrected(self.flat_field.as_ref(), self.mirror)?;
+            let mut pixels = vec![0; width * height * 4];
+            let done = pixels.par_chunks_mut(width * 4 * 32).enumerate()
+                .all(|(i, part)| downscale(&data, 0, [w, h], [width, height], i * 32, part));
+            if !done { return Err("Cannot rebuild the preview.".into()); }
+            return Ok(pixels);
+        }
+        let (first, count) = match turns % 4 {
+            0 => (y, height),
+            1 => (h - x - width, width),
+            2 => (h - y - height, height),
+            _ => (x, width),
+        };
+        let data = scan.corrected_rows(self.flat_field.as_ref(), false, first, count)?;
         let mut bytes = vec![255; width * height * 4];
         bytes.par_chunks_mut(width * 4).enumerate().for_each(|(row, pixels)| {
             let v = y + row;
@@ -90,7 +109,7 @@ impl Job {
                     2 => (w - 1 - u, h - 1 - v),
                     _ => (w - 1 - v, u),
                 };
-                let start = (sy * w + if self.mirror { w - 1 - sx } else { sx }) * 3;
+                let start = ((sy - first) * w + if self.mirror { w - 1 - sx } else { sx }) * 3;
                 for c in 0..3 {
                     pixel[c] = ((data[start + c] as u32 * 255 + 32895) >> 16) as u8;
                 }
@@ -149,4 +168,28 @@ impl Job {
     pub fn wants_overview(&self) -> bool { self.overview.is_some() }
 
     pub fn wants_dust(&self) -> bool { self.dust.is_some() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn region_turns_mirrors_reduces_and_refuses_bad_bounds() {
+        let scan = Scan { width: 3, height: 2, data: (1..=6).flat_map(|v| [v * 257; 3]).collect() };
+        let mut job = Job {
+            id: "region".into(), path: String::new(), width: 3, height: 2, mirror: false,
+            flat_field: None, dust: None, density: vec![], overview: None, region: None,
+        };
+        for (turns, expected) in [(0, 1), (1, 4), (2, 6), (3, 3)] {
+            job.region = Some(Region { x: 0, y: 0, width: 1, height: 1, turns, reduced: false });
+            assert_eq!(job.region(&scan).unwrap(), [expected, expected, expected, 255]);
+        }
+        job.mirror = true;
+        assert_eq!(job.region(&scan).unwrap(), [1, 1, 1, 255]);
+        job.region = Some(Region { x: 0, y: 0, width: 1, height: 1, turns: 0, reduced: true });
+        assert_eq!(job.region(&scan).unwrap(), [5, 5, 5, 255]);
+        job.region.as_mut().unwrap().x = usize::MAX;
+        assert!(job.region(&scan).is_err());
+    }
 }

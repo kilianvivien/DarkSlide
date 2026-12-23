@@ -8,11 +8,11 @@ export interface RegionSource {
   flatField: FlatFieldProfile | null;
 }
 
-export function packRegion(source: RegionSource, width: number, height: number, turns: number, rect: PixelRect) {
+export function packRegion(source: RegionSource, width: number, height: number, turns: number, rect: PixelRect, reduced = false) {
   const { path, mirror, flatField } = source;
   const grid = flatField && { gridWidth: flatField.gridWidth, gridHeight: flatField.gridHeight };
   return packNativeRequest({
-    id: 'region', path, width, height, mirror, flatField: grid, region: { ...rect, turns },
+    id: 'region', path, width, height, mirror, flatField: grid, region: { ...rect, turns, reduced },
   }, { ...flatFieldParts(flatField && getFlatFieldTables(flatField)), density: new Float32Array() });
 }
 

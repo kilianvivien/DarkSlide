@@ -245,7 +245,7 @@ describe('ImageWorkerClient', () => {
     const one = client.render(request);
     const two = client.render({ ...request, revision: 2 });
     await flushAsyncWork(30);
-    expect(nativeState.invoke).toHaveBeenCalledExactlyOnceWith('decode_raw_binary', { path: '/scan.nef' });
+    expect(nativeState.invoke).toHaveBeenCalledExactlyOnceWith('decode_raw_binary', { path: '/scan.nef', recover: true });
     expect(replacement.postedMessages).toHaveLength(1);
     const recovered = replacement.postedMessages[0];
     expect(recovered).toMatchObject({ type: 'decode', payload: { buffer: nativeBuffer, rawFlatField: flatField, mime: 'image/x-raw-ipc' } });
