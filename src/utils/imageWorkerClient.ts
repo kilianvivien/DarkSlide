@@ -56,7 +56,7 @@ import { finalizeExportBlob } from './imageMetadata';
 import { isDesktopShell } from './fileBridge';
 import { readBlobBytes } from './binaryEncoding';
 import type { NativeDustPlan } from './nativeAnalysis';
-import { findDustNatively, invokeWithProgress, readOverviewNatively } from './nativeEngine';
+import { answerNativeRead, findDustNatively, invokeWithProgress, readOverviewNatively } from './nativeEngine';
 import { NativeExportFile, type NativeExportPlan, packNativeExport } from './nativeExport';
 import { partOf, type ProgressReport, withActivity } from './activityStore';
 import { ContactSheetCellRequest, ContactSheetCellResult, WorkerMessage, WorkerProgress, WorkerRequest, WorkerResponse } from './workerProtocol';
@@ -458,7 +458,11 @@ export class ImageWorkerClient {
     this.workerEpoch += 1;
     const worker = new Worker(new URL('./imageWorker.ts', import.meta.url), { type: 'module' });
 
-    worker.onmessage = (event: MessageEvent<WorkerResponse | WorkerProgress>) => {
+    worker.onmessage = (event: MessageEvent<WorkerResponse | WorkerProgress | Parameters<typeof answerNativeRead>[0]>) => {
+      if ('nativeRead' in event.data) {
+        void answerNativeRead(event.data);
+        return;
+      }
       const response = event.data;
       if (response.epoch !== undefined && response.epoch !== this.workerEpoch) {
         return;

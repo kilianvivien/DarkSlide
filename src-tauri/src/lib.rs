@@ -476,8 +476,8 @@ pub fn benchmark_analysis(samples: &Path, jobs: &[PathBuf]) -> Result<Vec<(f64, 
         let job = analysis::Job::parse(&read(path)?)?;
         (scan.width, scan.height) = (job.width, job.height);
         let start = std::time::Instant::now();
-        if job.wants_overview() {
-            let bytes = job.overview(&scan)?;
+        if job.wants_overview() || job.wants_region() {
+            let bytes = if job.wants_region() { job.region(&scan)? } else { job.overview(&scan)? };
             let took = start.elapsed().as_secs_f64() * 1000.0;
             fs::write(path.with_extension("out"), bytes).map_err(|error| error.to_string())?;
             return Ok((took, "null".to_string()));
@@ -628,6 +628,15 @@ async fn measure_film_base(app: tauri::AppHandle, request: tauri::ipc::Request<'
     let path = readable_raw(&app, &job.path).await?;
     let scan = app.state::<export::ScanCache>().get(&path).ok_or("Another scan has been opened since.")?;
     tauri::async_runtime::spawn_blocking(move || job.film_base(&scan)).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn read_region(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Response, String> {
+    let job = analysis::Job::parse(&request_bytes(&request)?)?;
+    let path = readable_raw(&app, &job.path).await?;
+    let scan = scan_of(&app, &path, &progress_reporter(&app, &job.id)).await?;
+    let bytes = tauri::async_runtime::spawn_blocking(move || job.region(&scan)).await.map_err(|error| error.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// Smaller pictures, samples and dust trace of the scan that was just decoded.
@@ -978,6 +987,7 @@ pub fn run() {
             render_export,
             measure_film_base,
             read_overview,
+            read_region,
             search_dust,
             save_finished_export,
             save_finished_export_as,

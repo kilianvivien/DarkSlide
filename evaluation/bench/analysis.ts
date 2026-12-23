@@ -1,3 +1,4 @@
+import { packRegion } from '../../src/utils/nativeRegion';
 /* eslint-disable no-console -- prints its report. */
 // Compares one scan's analysis. Run through analysis.mjs.
 import { execFileSync } from 'node:child_process';
@@ -73,6 +74,22 @@ const cases: Case[] = [
   dust('scratches, as a slide', { mode: 'scratches', isSlide: true }),
   dust('dust, halved', {}, { data: cut, width: cutWidth, height: cutHeight, channels: 3 }),
 ];
+
+// Read a turned rectangle after correcting and mirroring the negative.
+const rect = { x: 13, y: 29, width: 247, height: 139 };
+const region = write('region', packRegion({ path: '', mirror: true, flatField }, width, height, 1, rect));
+execFileSync(engine, [samples.plain, region]);
+const output = region.replace(/[^.]*$/, 'out');
+written.push(output);
+const rgba = readFileSync(output);
+if (rgba.length !== rect.width * rect.height * 4) throw new Error('Wrong region size');
+for (let y = 0; y < rect.height; y++) for (let x = 0; x < rect.width; x++) {
+  const index = ((height - 1 - rect.x - x) * width + rect.y + y) * 3;
+  for (let c = 0; c < 4; c++) {
+    const expected = c === 3 ? 255 : Math.round(mirrored[index + c] / 257);
+    if (rgba[(y * rect.width + x) * 4 + c] !== expected) throw new Error('Turned region differs');
+  }
+}
 
 // The previews, samples and dust trace of the desktop engine against the worker's.
 const { instance } = await WebAssembly.instantiate(readFileSync(kernelFile));

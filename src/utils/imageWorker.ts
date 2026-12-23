@@ -1,3 +1,5 @@
+import { packRegion, readNative } from './nativeRegion';
+import type { PixelRect } from './highDepthGeometry';
 import { partOf, type ProgressReport } from './activityStore';
 import { convertInParallel } from './conversionPool';
 import { getImageKernels, loadImageKernels, recycleImageKernels } from './imageKernels';
@@ -106,7 +108,7 @@ import {
 } from './workerGeometryCache';
 import { sampleCubeLut } from './cubeLut';
 import { clamp } from './math';
-import { applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, measureTone, computeBrightPercentileSample, estimateFilmBase, mirrorFromExifOrientation } from './rawImport';
+import { rgb16ToRgba8, applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, measureTone, computeBrightPercentileSample, estimateFilmBase, mirrorFromExifOrientation } from './rawImport';
 import { usesColorChannelPipeline } from './pipelineIntent';
 import { encodeExportRaster, encodeHighDepthHead, getTargetDimensions } from './exportEncoder';
 import {
@@ -138,7 +140,7 @@ interface HighDepthSource {
 
 interface StoredDocument {
   metadata: SourceMetadata;
-  sourceCanvas: OffscreenCanvas;
+  sourceCanvas?: OffscreenCanvas;
   highDepthSource?: HighDepthSource;
   previews: StoredPreview[];
   rotationCache: Map<string, OffscreenCanvas>;
@@ -162,10 +164,74 @@ interface StoredDocument {
 // frame's pixels are freed.
 const scanTraces = new Map<string, ScanTrace>();
 
+function requireCanvas(document: StoredDocument) {
+  if (!document.sourceCanvas) throw new Error('The original scan is held by the desktop engine.');
+  return document.sourceCanvas;
+}
+
+function canvasOf(image: ImageData) {
+  const canvas = new OffscreenCanvas(image.width, image.height);
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  if (!context) throw new Error('Could not draw the scan.');
+  context.putImageData(image, 0, 0);
+  return canvas;
+}
+
+// Used only when a desktop command failed or a legacy edit needs the
+// original canvas. Never attach a late reply to a replacement document.
+async function restoreSource(document: StoredDocument) {
+  if (document.sourceCanvas) return document.sourceCanvas;
+  const source = document.nativeSource;
+  if (!source) throw new Error('Missing source file.');
+  const raw = decodeRawIpcPayload(await readNative(source.path));
+  const { width, height, id } = document.metadata;
+  if (width !== raw.width || height !== raw.height || documents.get(id) !== document) throw new Error('The scan has changed.');
+  applyFlatFieldToRawResult(raw, source.flatField);
+  const high = { width, height, data: raw.data as Uint16Array, bitDepth: 16, transfer: 'srgb' } as const;
+  document.highDepthSource = source.mirror ? mirrorHighDepthSource(high) : high;
+  const pixels = rgb16ToRgba8(document.highDepthSource.data, width, height);
+  document.sourceCanvas = canvasOf(new ImageData(new Uint8ClampedArray(pixels.buffer), width, height));
+  document.previews.push({ canvas: document.sourceCanvas, level: sourceLevel(document) });
+  return document.sourceCanvas;
+}
+
+function sourceLevel({ metadata: { width, height } }: StoredDocument): PreviewLevel {
+  return { id: 'preview-source', width, height, maxDimension: Math.max(width, height) };
+}
+
+function needsNativeLevel(document: StoredDocument, target = Infinity) {
+  return !document.sourceCanvas && !document.previews.some(({ level }) => level.maxDimension >= target);
+}
+
+async function regionOf(document: StoredDocument, turns: number, rect: PixelRect) {
+  const { width, height } = document.metadata;
+  if (document.nativeSource && !document.sourceCanvas) {
+    try {
+      const buffer = await readNative(packRegion(document.nativeSource, width, height, turns, rect));
+      return new ImageData(new Uint8ClampedArray(buffer), rect.width, rect.height);
+    } catch {
+      await restoreSource(document);
+    }
+  }
+  const canvas = new OffscreenCanvas(rect.width, rect.height);
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) throw new Error('Could not read the scan.');
+  ctx.translate((turns % 2 ? height : width) / 2 - rect.x, (turns % 2 ? width : height) / 2 - rect.y);
+  ctx.rotate(turns * Math.PI / 2);
+  ctx.drawImage(requireCanvas(document), -width / 2, -height / 2);
+  return readCanvas(canvas);
+}
+
+async function originalCanvas(document: StoredDocument) {
+  if (document.sourceCanvas) return document.sourceCanvas;
+  const { width, height } = document.metadata;
+  return canvasOf(await regionOf(document, 0, { x: 0, y: 0, width, height }));
+}
+
 function getDustSource(document: StoredDocument): DustSource {
   if (document.highDepthSource) return { ...document.highDepthSource, channels: 3 };
-  const { width, height } = document.sourceCanvas;
-  const context = document.sourceCanvas.getContext('2d', { willReadFrequently: true });
+  const { width, height } = document.metadata;
+  const context = requireCanvas(document).getContext('2d', { willReadFrequently: true });
   if (!context) {
     throw new Error('Could not read the image for dust detection.');
   }
@@ -456,7 +522,7 @@ function getOrCreatePreviewByMaxDimension(document: StoredDocument, maxDimension
     return existing;
   }
 
-  const canvas = buildPreviewCanvas(document.sourceCanvas, maxDimension, getScanForPreviews(document));
+  const canvas = buildPreviewCanvas(requireCanvas(document), maxDimension, getScanForPreviews(document));
   const preview = {
     level: {
       id: `preview-${maxDimension}`,
@@ -475,7 +541,7 @@ function getOrCreatePreviewByMaxDimension(document: StoredDocument, maxDimension
 // Keeps at most one fitted level per document; the previous one is dropped
 // when the viewport asks for a different size.
 function getFittedPreview(document: StoredDocument, selected: PreviewLevel, targetMaxDimension: number) {
-  const sourceMax = Math.max(document.sourceCanvas.width, document.sourceCanvas.height);
+  const sourceMax = Math.max(document.metadata.width, document.metadata.height);
   const fittedMaxDimension = Math.ceil(targetMaxDimension / FITTED_PREVIEW_STEP) * FITTED_PREVIEW_STEP;
   if (
     selected.maxDimension < targetMaxDimension * FITTED_PREVIEW_MIN_OVERSIZE
@@ -497,7 +563,7 @@ function getFittedPreview(document: StoredDocument, selected: PreviewLevel, targ
   // Downscale from the nearest larger level: cheaper than the full source and
   // just as sharp at this size.
   const base = document.previews.find((preview) => preview.level.maxDimension === selected.maxDimension)?.canvas
-    ?? document.sourceCanvas;
+    ?? requireCanvas(document);
   const canvas = buildPreviewCanvas(base, fittedMaxDimension);
   const fitted = {
     level: {
@@ -921,7 +987,7 @@ function getHalo(settings: ConversionSettings, comparisonMode: 'processed' | 'or
 function getTileSource(document: StoredDocument, payload: PrepareTileJobRequest) {
   if (payload.sourceKind === 'source') {
     return {
-      canvas: document.sourceCanvas,
+      canvas: requireCanvas(document),
       previewLevelId: null,
     };
   }
@@ -943,6 +1009,7 @@ function getTileSource(document: StoredDocument, payload: PrepareTileJobRequest)
 function clearTileJob(jobId: string, preserveCancellation = false) {
   const job = tileJobs.get(jobId);
   tileJobs.delete(jobId);
+  nativeTiles.delete(jobId);
   if (!preserveCancellation) {
     cancelledJobs.delete(jobId);
   }
@@ -955,7 +1022,7 @@ function estimateMemoryBytes() {
   let total = 0;
 
   for (const document of documents.values()) {
-    total += document.sourceCanvas.width * document.sourceCanvas.height * 4;
+    if (document.sourceCanvas) total += document.metadata.width * document.metadata.height * 4;
     total += document.highDepthSource?.data.byteLength ?? 0;
 
     for (const preview of document.previews) {
@@ -1014,6 +1081,7 @@ function handleDispose(documentId: string, asleep = false) {
     return { disposed: true } as const;
   }
 
+  for (const [id, job] of nativeTiles) if (job.documentId === documentId) clearTileJob(id);
   Array.from(tileJobs.entries())
     .filter(([, job]) => job.documentId === documentId)
     .forEach(([jobId]) => clearTileJob(jobId));
@@ -1035,7 +1103,7 @@ function handleDispose(documentId: string, asleep = false) {
       releaseCanvas(preview.canvas);
     }
   }
-  releaseCanvas(document.sourceCanvas);
+  if (document.sourceCanvas) releaseCanvas(document.sourceCanvas);
 
   if (documents.size === 0) {
     if (rotateCanvas) {
@@ -1062,22 +1130,31 @@ function evictDocumentPreviews(documentId: string) {
     return false;
   }
 
+  for (const [id, job] of nativeTiles) if (job.documentId === documentId) clearTileJob(id);
   Array.from(tileJobs.entries())
     .filter(([, job]) => job.documentId === documentId)
     .forEach(([jobId]) => clearTileJob(jobId));
 
-  for (const preview of document.previews) {
+  // The reduced levels are the only local copy of a native frame. Keep
+  // analysis levels until sleep, dropping fitted and large display copies.
+  if (!document.sourceCanvas) {
+    document.previews = document.previews.filter((preview) => {
+      if (!preview.fitted && preview.level.maxDimension <= 2048) return true;
+      releaseCanvas(preview.canvas);
+      return false;
+    });
+  } else for (const preview of document.previews) {
     if (preview.canvas !== document.sourceCanvas) {
       releaseCanvas(preview.canvas);
     }
   }
 
-  document.previews = [{
+  if (document.sourceCanvas) document.previews = [{
     level: {
       id: 'preview-source',
-      width: document.sourceCanvas.width,
-      height: document.sourceCanvas.height,
-      maxDimension: Math.max(document.sourceCanvas.width, document.sourceCanvas.height),
+      width: document.metadata.width,
+      height: document.metadata.height,
+      maxDimension: Math.max(document.metadata.width, document.metadata.height),
     },
     canvas: document.sourceCanvas,
   }];
@@ -1298,7 +1375,7 @@ function applyAnalysisInversionStage(
 // the answer does not depend on the conversion.
 function prepareDustSearch(payload: DustDetectRequest) {
   const document = getStoredDocument(payload.documentId);
-  const { width, height } = document.sourceCanvas;
+  const { width, height } = document.metadata;
   // The slider is in pixels of a 2048 px picture.
   const maxRadius = payload.maxRadius * Math.max(1, Math.max(width, height) / 2048);
   const trace = scanTraces.get(payload.documentId);
@@ -1344,9 +1421,9 @@ function handleNativeDustPlan(payload: DustDetectRequest): NativeDustPlan | null
 
 const DUST_CROP_SIZE = 560;
 
-function handleDustCrops(payload: DustCropsRequest): DustCropsResult {
+async function handleDustCrops(payload: DustCropsRequest): Promise<DustCropsResult> {
   const document = getStoredDocument(payload.documentId);
-  const source = document.sourceCanvas;
+  const source = document.metadata;
   const mark = payload.settings.dustRemoval?.marks.find((candidate) => candidate.id === payload.markId);
   if (!mark) {
     throw new Error('This mark is no longer there.');
@@ -1369,13 +1446,12 @@ function handleDustCrops(payload: DustCropsRequest): DustCropsResult {
   // would leave empty corners.
   const settings: ConversionSettings = { ...payload.settings, levelAngle: 0, crop: { ...payload.settings.crop, x: 0, y: 0, width: 1, height: 1 } };
 
-  const view = (context: number, minimum: number): DustCropView => {
+  const view = async (context: number, minimum: number): Promise<DustCropView> => {
     const square = squareAround(mark, context, minimum, source.width, source.height);
     const canvas = new OffscreenCanvas(square.size, square.size);
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('Could not read the image around a mark.');
-    ctx.drawImage(source, square.x, square.y, square.size, square.size, 0, 0, square.size, square.size);
-    const scan = ctx.getImageData(0, 0, square.size, square.size);
+    const scan = await regionOf(document, 0, { x: square.x, y: square.y, width: square.size, height: square.size });
 
     const convert = (marks: DustMark[]) => {
       const repaired = new ImageData(new Uint8ClampedArray(scan.data), scan.width, scan.height);
@@ -1436,7 +1512,7 @@ function handleDustCrops(payload: DustCropsRequest): DustCropsResult {
   };
 
   const longSide = Math.max(source.width, source.height);
-  return { type: 'dust-crops', wide: view(3, longSide / 6), close: view(1.5, longSide / 45) };
+  return { type: 'dust-crops', wide: await view(3, longSide / 6), close: await view(1.5, longSide / 45) };
 }
 
 async function handleDecode(payload: DecodeRequest, report: ProgressReport): Promise<DecodedImage> {
@@ -1677,13 +1753,31 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
   } satisfies DecodedImage;
 }
 
-function handlePrepareTileJob(payload: PrepareTileJobRequest, report: ProgressReport) {
+const nativeTiles = new Map<string, { documentId: string; document: StoredDocument; crop: PixelRect; turns: number; halo: number }>();
+
+async function handlePrepareTileJob(payload: PrepareTileJobRequest, report: ProgressReport) {
   const document = getStoredDocument(payload.documentId);
   clearTileJob(payload.jobId);
-  const source = getTileSource(document, payload);
+
   const repairs = payload.comparisonMode === 'processed' ? getRepairMarks(payload.settings.dustRemoval) : [];
   const hasDustRemoval = repairs.length > 0;
 
+  const full = !document.sourceCanvas && (payload.sourceKind === 'source' || needsNativeLevel(document, payload.targetMaxDimension));
+  const previewLevelId = payload.sourceKind === 'source' ? null : 'preview-source';
+  if (full && !hasDustRemoval) {
+    const { crop, turns } = getHighDepthGeometry(document.metadata.width, document.metadata.height, payload.settings);
+    if (turns !== null) {
+      const halo = getHalo(payload.settings, payload.comparisonMode);
+      nativeTiles.set(payload.jobId, { documentId: payload.documentId, document, crop, turns, halo });
+      return {
+        documentId: payload.documentId, jobId: payload.jobId, sourceKind: payload.sourceKind,
+        width: crop.width, height: crop.height, previewLevelId, tileSize: TILE_SIZE, halo, geometryCacheHit: false,
+        sourceKey: JSON.stringify([payload.documentId, canvasIdentity(document.previews[0].canvas), turns, crop]),
+      } satisfies PreparedTileJobResult;
+    }
+  }
+  // Keep the 8-bit repair and canvas interpolation order for levelled scans.
+  const source = full ? { canvas: await originalCanvas(document), previewLevelId } : getTileSource(document, payload);
   const geometrySourceId = hasDustRemoval
     ? `${source.previewLevelId ?? ''}|dust|${JSON.stringify(repairs)}`
     : source.previewLevelId;
@@ -1737,19 +1831,15 @@ function handlePrepareTileJob(payload: PrepareTileJobRequest, report: ProgressRe
   } satisfies PreparedTileJobResult;
 }
 
-function handleReadTile(payload: ReadTileRequest) {
+async function handleReadTile(payload: ReadTileRequest) {
   if (isRecentlyCancelledJob(payload.jobId)) {
     throw createError('JOB_CANCELLED', 'The tile job was cancelled.');
   }
 
-  const job = tileJobs.get(payload.jobId);
-  if (!job || job.documentId !== payload.documentId) {
-    throw createError('JOB_MISSING', 'The requested tile job is no longer available.');
-  }
-
-  const ctx = job.transformedCanvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) throw new Error('Could not read tile canvas.');
-
+  const native = nativeTiles.get(payload.jobId);
+  const local = tileJobs.get(payload.jobId);
+  const job = native ? { ...native.crop, documentId: native.documentId, halo: native.halo } : local;
+  if (!job || job.documentId !== payload.documentId) throw createError('JOB_MISSING', 'The requested tile job is no longer available.');
   const haloLeft = Math.min(job.halo, payload.x);
   const haloTop = Math.min(job.halo, payload.y);
   const haloRight = Math.min(job.halo, Math.max(0, job.width - (payload.x + payload.width)));
@@ -1759,7 +1849,10 @@ function handleReadTile(payload: ReadTileRequest) {
   const readY = payload.y - haloTop;
   const readWidth = payload.width + haloLeft + haloRight;
   const readHeight = payload.height + haloTop + haloBottom;
-  const imageData = ctx.getImageData(readX, readY, readWidth, readHeight);
+  const imageData = native
+    ? await regionOf(native.document, native.turns, { x: native.crop.x + readX, y: native.crop.y + readY, width: readWidth, height: readHeight })
+    : local?.transformedCanvas.getContext('2d', { willReadFrequently: true })?.getImageData(readX, readY, readWidth, readHeight);
+  if (!imageData) throw new Error('Could not read tile canvas.');
 
   if (isRecentlyCancelledJob(payload.jobId)) {
     throw createError('JOB_CANCELLED', 'The tile job was cancelled.');
@@ -1787,13 +1880,12 @@ function handleCancelJob(payload: CancelTileJobRequest) {
   return { cancelled: true } as const;
 }
 
-function sampleRegionFromTransformedCanvas(
-  transformed: { canvas: OffscreenCanvas; width: number; height: number },
+async function sampleRegionFromTransformedCanvas(
+  transformed: { canvas?: OffscreenCanvas; width: number; height: number; turns?: number; x?: number; y?: number },
   payload: SampleRequest,
   document: StoredDocument,
 ) {
-  const ctx = transformed.canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) throw new Error('Could not sample image region.');
+  const ctx = transformed.canvas?.getContext('2d', { willReadFrequently: true });
   const sampleX = clamp(Math.round(payload.x * (transformed.width - 1)), 0, Math.max(transformed.width - 1, 0));
   const sampleY = clamp(Math.round(payload.y * (transformed.height - 1)), 0, Math.max(transformed.height - 1, 0));
   const radius = clamp(Math.round(Math.min(transformed.width, transformed.height) / 512), 1, 4);
@@ -1801,7 +1893,10 @@ function sampleRegionFromTransformedCanvas(
   const top = clamp(sampleY - radius, 0, Math.max(transformed.height - 1, 0));
   const right = clamp(sampleX + radius, 0, Math.max(transformed.width - 1, 0));
   const bottom = clamp(sampleY + radius, 0, Math.max(transformed.height - 1, 0));
-  const imageData = ctx.getImageData(left, top, right - left + 1, bottom - top + 1);
+  const imageData = ctx ? ctx.getImageData(left, top, right - left + 1, bottom - top + 1)
+    : await regionOf(document, transformed.turns ?? 0, {
+      x: (transformed.x ?? 0) + left, y: (transformed.y ?? 0) + top, width: right - left + 1, height: bottom - top + 1,
+    });
   let area: Uint8ClampedArray | Float64Array;
   if (payload.sampleMode === 'white-balance') {
     const residual = getPinnedResidualBaseOffset(document, payload.settings, payload.isColor ?? true,
@@ -1921,10 +2016,12 @@ function handleAutoAnalyze(payload: AutoAnalyzeRequest) {
   } satisfies AutoAnalyzeResult;
 }
 
-function handleRender(payload: RenderRequest) {
+async function handleRender(payload: RenderRequest) {
   const document = getStoredDocument(payload.documentId);
-  const level = selectPreviewLevel(document.previews.map((preview) => preview.level), payload.targetMaxDimension);
-  const preview = document.previews.find((candidate) => candidate.level.id === level.id) ?? document.previews[document.previews.length - 1];
+  const full = needsNativeLevel(document, payload.targetMaxDimension);
+  const level = full ? sourceLevel(document) : selectPreviewLevel(document.previews.map((preview) => preview.level), payload.targetMaxDimension);
+  const preview = full ? { level, canvas: await originalCanvas(document) }
+    : document.previews.find((candidate) => candidate.level.id === level.id) ?? document.previews[document.previews.length - 1];
   const previewSource = payload.comparisonMode === 'processed'
     ? createDustRemovedCanvas(preview.canvas, payload.settings)
     : preview.canvas;
@@ -2016,11 +2113,13 @@ function handleRender(payload: RenderRequest) {
   } satisfies RenderResult;
 }
 
-function handleSampleFilmBase(payload: SampleRequest) {
+async function handleSampleFilmBase(payload: SampleRequest) {
   const document = getStoredDocument(payload.documentId);
   // Sample from the source-resolution canvas: preview levels are resampled
   // (anti-aliased), which biases the picked base value (audit 2.8).
-  const transformed = renderTransformedCanvas(document.sourceCanvas, payload.settings);
+  const { crop, turns } = getHighDepthGeometry(document.metadata.width, document.metadata.height, payload.settings);
+  if (!document.sourceCanvas && turns !== null) return sampleRegionFromTransformedCanvas({ ...crop, turns }, payload, document);
+  const transformed = renderTransformedCanvas(await originalCanvas(document), payload.settings);
   return sampleRegionFromTransformedCanvas(transformed, payload, document);
 }
 
@@ -2103,7 +2202,7 @@ function handleApplyFilmBaseEstimate(payload: ApplyFilmBaseEstimateRequest): Ree
 // the 8-bit canvas.
 function handleLegacyAnalysis({ documentId, rawBuffer, rawFlatField }: LegacyAnalysisPayload): ConversionAnalysis | null {
   const document = getStoredDocument(documentId);
-  const { width, height } = document.sourceCanvas;
+  const { width, height } = document.metadata;
   const profile = resolveStoredInputProfileId(document, 'auto', 'srgb');
   let raw: { data: Uint16Array; width: number; height: number } | undefined;
   if (rawBuffer) {
@@ -2117,15 +2216,15 @@ function handleLegacyAnalysis({ documentId, rawBuffer, rawFlatField }: LegacyAna
   if (raw) {
     estimate = estimateLegacyFilmBase(raw.data, raw.width, raw.height, 3, 255 / 65535);
   } else {
-    const context = document.sourceCanvas.getContext('2d', { willReadFrequently: true });
+    const context = requireCanvas(document).getContext('2d', { willReadFrequently: true });
     if (context) estimate = estimateLegacyFilmBase(context.getImageData(0, 0, width, height).data, width, height, 4, 1);
   }
   const balance = raw && estimate
     ? computeRawDensityBalance(raw.data, raw.width, raw.height, estimate.sample, profile)
-    : estimateCanvasDensityBalance(document.sourceCanvas, estimate?.sample ?? null, profile);
+    : estimateCanvasDensityBalance(requireCanvas(document), estimate?.sample ?? null, profile);
   // 1.3 read these from pictures the browser made smaller.
   const readReduced = (maxDimension: number) => {
-    const canvas = buildPreviewCanvas(document.sourceCanvas, maxDimension);
+    const canvas = buildPreviewCanvas(requireCanvas(document), maxDimension);
     const image = readCanvas(canvas);
     releaseCanvas(canvas);
     return image;
@@ -2268,7 +2367,7 @@ async function handleExport(payload: ExportRequest, report: ProgressReport) {
     } satisfies ExportResult<Blob>;
   }
 
-  const exportSource = createDustRemovedCanvas(document.sourceCanvas, payload.settings, prepare);
+  const exportSource = createDustRemovedCanvas(await originalCanvas(document), payload.settings, prepare);
   const transformed = renderTransformedCanvas(exportSource, payload.settings);
   if (exportSource !== document.sourceCanvas) {
     releaseCanvas(exportSource);
@@ -2463,7 +2562,7 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
         reply(request, await handleDecode(request.payload, reportTo(request)));
         return;
       case 'render': {
-        const result = handleRender(request.payload);
+        const result = await handleRender(request.payload);
         reply(request, result, [result.imageData.data.buffer]);
         return;
       }
@@ -2471,7 +2570,7 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
         reply(request, handleAutoAnalyze(request.payload));
         return;
       case 'prepare-tile-job':
-        reply(request, handlePrepareTileJob(request.payload, reportTo(request)));
+        reply(request, await handlePrepareTileJob(request.payload, reportTo(request)));
         return;
       case 'prepare-preview-bitmap': {
         const result = handlePreparePreviewBitmap(request.payload);
@@ -2479,7 +2578,7 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
         return;
       }
       case 'read-tile': {
-        const result = handleReadTile(request.payload);
+        const result = await handleReadTile(request.payload);
         reply(request, result, [result.imageData.data.buffer]);
         return;
       }
@@ -2487,7 +2586,7 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
         reply(request, handleCancelJob(request.payload));
         return;
       case 'sample-film-base':
-        reply(request, handleSampleFilmBase(request.payload));
+        reply(request, await handleSampleFilmBase(request.payload));
         return;
       case 'reestimate-film-base':
         reply(request, handleReestimateFilmBase(request.payload));
@@ -2514,7 +2613,7 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
         reply(request, handleNativeDustPlan(request.payload));
         return;
       case 'dust-crops': {
-        const result = handleDustCrops(request.payload);
+        const result = await handleDustCrops(request.payload);
         reply(request, result, [result.wide, result.close].flatMap((view) => [view.before.data.buffer, view.after.data.buffer]));
         return;
       }
