@@ -135,6 +135,9 @@ jobs:
           npm run typecheck
           npm run test
 
+      - name: Compare WGSL with Rust on all bench tiles
+        run: npm run bench:gpu
+
       # With the signing key present, the build also writes the updater
       # bundles (.app.tar.gz, AppImage, NSIS/MSI) and their .sig files; the
       # publish-updater-manifest job turns those into latest.json. Without it

@@ -19,7 +19,8 @@
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
-    "build:kernels": "node scripts/build-image-kernels.mjs"
+    "build:kernels": "node scripts/build-image-kernels.mjs",
+    "bench:gpu": "node evaluation/bench/gpu.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
@@ -54,6 +55,7 @@
     "eslint-plugin-react-hooks": "^7.1.1",
     "globals": "^17.15.0",
     "jsdom": "^28.1.0",
+    "playwright-core": "^1.66.1",
     "tailwindcss": "^4.3.5",
     "typescript": "~5.8.3",
     "typescript-eslint": "^8.76.0",
