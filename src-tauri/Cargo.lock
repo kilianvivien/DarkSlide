@@ -729,6 +729,7 @@ dependencies = [
  "darkslide-image-kernels",
  "flate2",
  "libc",
+ "objc2-foundation",
  "percent-encoding",
  "rawler",
  "rayon",

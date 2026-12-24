@@ -1,3 +1,4 @@
+import { beginExportActivity } from '../utils/exportActivity';
 import { useCallback, useMemo, useRef, useState, type RefObject } from 'react';
 import type { DocumentTab, ExportOptions, ExportRequest, WorkspaceDocument } from '../types';
 import type { ImageWorkerClient } from '../utils/imageWorkerClient';
@@ -66,6 +67,7 @@ export function useFrameExport({
     let exported = 0;
     const failures: FailedFrame[] = [];
     setFailedFrames({ frames: failures, outputPath });
+    const releaseActivity = await beginExportActivity();
     try {
       for (const [index, tabId] of tabIds.entries()) {
         if (frameExportCancelledRef.current) break;
@@ -87,6 +89,7 @@ export function useFrameExport({
         }
       }
     } finally {
+      await releaseActivity();
       setFrameExportProgress(null);
       setIsRunningSelectionAction(false);
     }

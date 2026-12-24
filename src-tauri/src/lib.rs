@@ -2,6 +2,7 @@
 mod analysis;
 mod dust_search;
 mod export;
+mod export_activity;
 mod file_access;
 mod film_base;
 mod film_demosaic;
@@ -1066,6 +1067,7 @@ pub fn run() {
         .manage(export::ScanCache::default())
         .manage(export::FinishedExports::default())
         .invoke_handler(tauri::generate_handler![
+            export_activity::set_export_activity,
             decode_raw_binary,
             warm_scan,
             save_blob_to_directory_binary,
@@ -1094,6 +1096,12 @@ pub fn run() {
             drain_opened_files,
             update_recent_files_menu
         ])
+        .on_page_load(|webview, payload| {
+            // A reloaded webview cannot run the previous batch's finally block.
+            if webview.label() == "main" && matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                let _ = export_activity::set_export_activity(webview.app_handle().clone(), false);
+            }
+        })
         .setup(|app| {
             app.manage(FileAccess::load(
                 app.path().app_config_dir()?.join("file-access.json"),

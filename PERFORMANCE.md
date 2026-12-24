@@ -105,11 +105,36 @@ first-pass output byte for byte.
 | 2 | 26.18 s | 72.73 s | 1,554 MB |
 
 Both launches met the 3 GB memory target. Only the first passes met the
-60-second time target. The slowdown affected decode, detection and export at
-different frames on each run. A brief system sample during the second trial
-showed 68–72% idle CPU and no recorded thermal warning. This does not isolate
-the cause. Check sustained exports on an idle Mac, recording foreground state
-and system load alongside the frame timings.
+60-second time target. During a separate background reproduction, macOS
+scheduled all native CPU time at background priority. Performance-core use
+fell from 74% to zero. Bringing the window forward restored normal speed.
+
+### Export activity and worker improvements
+
+On macOS, a user-initiated activity covers the entire batch, including
+preparation and the gaps between files. Nested exports share the activity.
+The last release ends it, and reloading the main webview resets it. The
+activity allows idle system sleep. WebKit keeps its default scheduling policy.
+
+The worker now sorts only the accepted density samples in double precision
+and measures the fallback film base only if the first estimate crushes the
+image. Batch processing no longer renders a display preview just to obtain
+a highlight estimate. Auto analysis and export both measure highlights from
+the same fixed preview with the appropriate settings.
+
+| Isolated desktop trial, 36 frames | First pass | Immediate repeat |
+| --- | ---: | ---: |
+| 4447685, foreground | 25.63 s | 25.64 s |
+| Native activity alone, hidden, experimental build | 26.65 s | 49.15 s |
+| Activity and worker changes, hidden | 23.75 s | 40.21 s |
+| Activity and worker changes, foreground | 23.10 s | 23.60 s |
+
+All 144 updated TIFFs matched the corresponding 4447685 foreground files
+byte for byte. The hidden run retained performance-core access throughout.
+WebKit analysis still slowed on the repeat. Its median density-balance time
+went from 25 to 102 ms per frame, excluding the first four frames of each
+pass. These trials used lightweight CPU sampling. The earlier memory
+measurements used a separate footprint sampler.
 
 ## Measured results
 

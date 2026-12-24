@@ -298,7 +298,7 @@ describe('runBatch auto-analysis', () => {
     }));
   });
 
-  it('runs highlight analysis for file entries before export', async () => {
+  it('lets export measure highlights without rendering a discarded file preview', async () => {
     const sharedSettings = createDefaultSettings();
     const profile = FILM_PROFILES.find((candidate) => candidate.id === 'generic-color') ?? FILM_PROFILES[0];
     const workerClient = {
@@ -354,11 +354,8 @@ describe('runBatch auto-analysis', () => {
       { autoCrop: false },
     ));
 
-    expect(workerClient.render).toHaveBeenCalled();
-    expect(workerClient.render).toHaveBeenCalledWith(expect.objectContaining({ profileId: profile.id }));
-    expect(workerClient.export).toHaveBeenCalledWith(expect.objectContaining({
-      highlightDensityEstimate: expect.closeTo(0.31, 2),
-    }));
+    expect(workerClient.render).not.toHaveBeenCalled();
+    expect(workerClient.export).toHaveBeenCalledWith(expect.objectContaining({ profileId: profile.id }));
   });
 
   it('keeps the color-channel pipeline for a B&W-toggled color profile', async () => {
@@ -421,7 +418,7 @@ describe('runBatch auto-analysis', () => {
     // pipeline (isColor: true) so channel balance, the B&W mixer, residual base
     // correction, and density balance match the single-image preview/export.
     expect(workerClient.export).toHaveBeenCalledWith(expect.objectContaining({ isColor: true }));
-    expect(workerClient.render).toHaveBeenCalledWith(expect.objectContaining({ isColor: true }));
+    expect(workerClient.render).not.toHaveBeenCalled();
     expect(workerClient.autoAnalyze).toHaveBeenCalledWith(expect.objectContaining({ isColor: true }));
   });
 

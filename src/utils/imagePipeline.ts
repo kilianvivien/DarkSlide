@@ -814,7 +814,7 @@ export function wouldBaseCrushImage(
 export function applyCrushGuard(
   estimate: FilmBaseEstimate,
   imageData: ImageData,
-  conservativeSample: FilmBaseSample,
+  fallback: FilmBaseSample | (() => FilmBaseSample),
   priorDensityBalance: DensityBalance | null,
   outputProfileId: InputProfileSpec = 'srgb',
 ): { estimate: FilmBaseEstimate; densityBalance: DensityBalance | null } {
@@ -835,6 +835,7 @@ export function applyCrushGuard(
     return { estimate, densityBalance: priorDensityBalance };
   }
 
+  const conservativeSample = typeof fallback === 'function' ? fallback() : fallback;
   const demoted: FilmBaseEstimate = {
     sample: conservativeSample,
     source: 'low-confidence',
@@ -904,9 +905,11 @@ export function measureDensityBalance(
   const floorR = Math.max(DENSITY_BALANCE_MIN_LINEAR, baseR * DENSITY_BALANCE_MAX_TRANSMITTANCE_RATIO);
   const floorG = Math.max(DENSITY_BALANCE_MIN_LINEAR, baseG * DENSITY_BALANCE_MAX_TRANSMITTANCE_RATIO);
   const floorB = Math.max(DENSITY_BALANCE_MIN_LINEAR, baseB * DENSITY_BALANCE_MAX_TRANSMITTANCE_RATIO);
-  const densitiesR: number[] = [];
-  const densitiesG: number[] = [];
-  const densitiesB: number[] = [];
+  // Native numeric sorts avoid a JS callback per comparison in WebKit.
+  const bufferR = new Float64Array(even.length / 3);
+  const bufferG = new Float64Array(bufferR.length);
+  const bufferB = new Float64Array(bufferR.length);
+  let count = 0;
 
   for (let index = 0; index < even.length; index += 3) {
     const r = decodeProfileChannel(profileId, even[index] / channelMax);
@@ -924,13 +927,14 @@ export function measureDensityBalance(
     const dB = -Math.log10(Math.max(b / baseB, DENSITY_EPSILON));
 
     if (dR > 0 && dG > 0 && dB > 0) {
-      densitiesR.push(dR);
-      densitiesG.push(dG);
-      densitiesB.push(dB);
+      bufferR[count] = dR;
+      bufferG[count] = dG;
+      bufferB[count] = dB;
+      count += 1;
     }
   }
 
-  if (densitiesR.length < 100) {
+  if (count < 100) {
     // Too few usable midtone samples to measure the channel contrast
     // mismatch — stay neutral instead of guessing.
     return {
@@ -941,22 +945,24 @@ export function measureDensityBalance(
     };
   }
 
-  densitiesR.sort((left, right) => left - right);
-  densitiesG.sort((left, right) => left - right);
-  densitiesB.sort((left, right) => left - right);
+  // Every percentile, including the thin-film offsets below, must exclude
+  // the unused tail left by rejected pixels.
+  const densitiesR = bufferR.subarray(0, count).sort();
+  const densitiesG = bufferG.subarray(0, count).sort();
+  const densitiesB = bufferB.subarray(0, count).sort();
 
   // Dye contrast is the density *range* each channel spans, not its mean:
   // a mean above the base shifts with every base-estimate error (an auto base
   // a few points off the clear film changed the blue scale by ~15%), while a
   // percentile spread is independent of where density zero sits.
-  const bandMean = (sorted: number[], from: number, to: number) => {
+  const bandMean = (sorted: Float64Array, from: number, to: number) => {
     const start = Math.floor(sorted.length * from);
     const end = Math.max(start + 1, Math.floor(sorted.length * to));
     let sum = 0;
     for (let index = start; index < end; index += 1) sum += sorted[index];
     return sum / (end - start);
   };
-  const spread = (sorted: number[]) => bandMean(sorted, 0.75, 0.95) - bandMean(sorted, 0.05, 0.25);
+  const spread = (sorted: Float64Array) => bandMean(sorted, 0.75, 0.95) - bandMean(sorted, 0.05, 0.25);
   const spreadR = spread(densitiesR);
   const spreadG = spread(densitiesG);
   const spreadB = spread(densitiesB);
@@ -975,7 +981,7 @@ export function measureDensityBalance(
   // usable midtones is untrustworthy. In both cases hold neutral and flag it.
   const clampHit = rawScaleR < DENSITY_BALANCE_CLAMP_LOW || rawScaleR > DENSITY_BALANCE_CLAMP_HIGH
     || rawScaleB < DENSITY_BALANCE_CLAMP_LOW || rawScaleB > DENSITY_BALANCE_CLAMP_HIGH;
-  const marginalSamples = densitiesR.length < 1000
+  const marginalSamples = count < 1000
     && (Math.abs(rawScaleR - 1) > 0.25 || Math.abs(rawScaleB - 1) > 0.25);
 
   if (clampHit || marginalSamples) {

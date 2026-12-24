@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createDefaultSettings, FILM_PROFILES } from '../constants';
-import { applyContrast, applyCrushGuard, applyToneStage, buildFloatCurveTables, buildProcessingUniforms, composeCameraColorMatrix, computeDensityBalance, computeRawDensityBalance, computeResidualBaseOffset, createCenteredAspectCrop, createCurveLut, FLOAT_CURVE_TABLE_SIZE, FloatRgbRaster, getCropPixelBounds, getRotatedDimensions, getTransformedDimensions, getInversionWorkingProfile, processFloatRaster, processImageData, resolveDensityInversionParams, resolveEffectiveSettings, resolveToneStageParams, rotateCropClockwise, wouldBaseCrushImage } from './imagePipeline';
+import { applyContrast, applyCrushGuard, applyToneStage, buildFloatCurveTables, buildProcessingUniforms, composeCameraColorMatrix, computeDensityBalance, measureDensityBalance, computeRawDensityBalance, computeResidualBaseOffset, createCenteredAspectCrop, createCurveLut, FLOAT_CURVE_TABLE_SIZE, FloatRgbRaster, getCropPixelBounds, getRotatedDimensions, getTransformedDimensions, getInversionWorkingProfile, processFloatRaster, processImageData, resolveDensityInversionParams, resolveEffectiveSettings, resolveToneStageParams, rotateCropClockwise, wouldBaseCrushImage } from './imagePipeline';
 import { ColorMatrix, FilmBaseEstimate } from '../types';
 import { convertRgbBetweenProfiles, decodeProfileChannel, encodeProfileChannel } from './colorProfiles';
 
@@ -376,6 +376,20 @@ describe('density balance precedence on RAW scans', () => {
 });
 
 describe('computeDensityBalance', () => {
+  it('excludes rejected samples from both density spreads and thin-band offsets', () => {
+    const base = { r: 235, g: 210, b: 185 };
+    const even = Uint16Array.from({ length: 64 * 64 * 3 }, (_, i) => {
+      const t = (Math.floor(i / 3) % 128) / 128;
+      return Math.round([35 + 185 * t, 25 + 155 * t, 28 + 135 * t][i % 3]);
+    });
+    const samples = { even, grid: even, columns: 64, rows: 64, channelMax: 255 };
+    const reference = measureDensityBalance(samples, base);
+    expect(reference.source).toBe('auto-histogram');
+    const withBlackBorder = new Uint16Array(even.length * 2);
+    withBlackBorder.set(even);
+    expect(measureDensityBalance({ ...samples, even: withBlackBorder }, base)).toEqual(reference);
+  });
+
   it('measures a camera scan whose blue channel sits below 2% linear', () => {
     // Img2637 (Kodak Gold, CS-Lite, NEF): clear base ~109/99/42, so every
     // image pixel's blue is under 2% linear. An absolute floor used to reject
@@ -540,7 +554,7 @@ describe('applyCrushGuard (decode-time demotion, Img2322 shape)', () => {
     };
     const conservative = { r: 200, g: 200, b: 200 };
 
-    const guarded = applyCrushGuard(crushingEstimate, denseFrame, conservative, null, 'srgb');
+    const guarded = applyCrushGuard(crushingEstimate, denseFrame, () => conservative, null, 'srgb');
 
     expect(guarded.estimate.clamped).toBe(true);
     expect(guarded.estimate.source).toBe('low-confidence');
@@ -561,7 +575,9 @@ describe('applyCrushGuard (decode-time demotion, Img2322 shape)', () => {
     const healthyEstimate: FilmBaseEstimate = {
       sample: { r: 200, g: 190, b: 175 }, source: 'outer-border', confidence: 0.8, rejectedCandidates: 0, clamped: false,
     };
-    const guarded = applyCrushGuard(healthyEstimate, denseFrame, { r: 210, g: 210, b: 210 }, null, 'srgb');
+    const fallback = vi.fn(() => ({ r: 210, g: 210, b: 210 }));
+    const guarded = applyCrushGuard(healthyEstimate, denseFrame, fallback, null, 'srgb');
+    expect(fallback).not.toHaveBeenCalled();
     expect(guarded.estimate).toBe(healthyEstimate);
     expect(guarded.estimate.clamped).toBe(false);
   });

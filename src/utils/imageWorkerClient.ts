@@ -1,3 +1,4 @@
+import { beginExportActivity } from './exportActivity';
 import { normalizeRawIpcBuffer } from './rawImport';
 import {
   AutoAnalyzeRequest,
@@ -2035,6 +2036,7 @@ export class ImageWorkerClient {
   }
 
   async export(payload: ExportRequest) {
+    const releaseActivity = await beginExportActivity();
     this.noteExportStateChange(1);
     try {
       return await withActivity('export', `Exporting ${payload.options.filenameBase}`, 'Preparing the scan', async (report) => {
@@ -2050,10 +2052,12 @@ export class ImageWorkerClient {
       });
     } finally {
       this.noteExportStateChange(-1);
+      await releaseActivity();
     }
   }
 
   async contactSheet(payload: ContactSheetRequest, onProgress?: ProgressReport) {
+    const releaseActivity = await beginExportActivity();
     this.noteExportStateChange(1);
     try {
       // Frame by frame, so a whole roll never has to be in memory at once.
@@ -2086,6 +2090,7 @@ export class ImageWorkerClient {
       return finalizeExportBlob(result, payload.exportOptions);
     } finally {
       this.noteExportStateChange(-1);
+      await releaseActivity();
     }
   }
 

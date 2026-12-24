@@ -35,3 +35,4 @@ serde_json = { version = "1.0", features = ["float_roundtrip"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSString"] }

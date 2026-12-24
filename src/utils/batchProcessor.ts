@@ -1,6 +1,7 @@
+import { beginExportActivity } from './exportActivity';
 import type { ExportFile } from './nativeExport';
 import { decodeDesktopRawForWorker } from './desktopRaw';
-import { BatchProgressEvent, ColorManagementSettings, ColorProfileId, ConversionSettings, ExportOptions, FilmProfile, HistogramData, InputProfileSpec, LabStyleProfile, SourceMetadata } from '../types';
+import { BatchProgressEvent, ColorManagementSettings, ConversionSettings, ExportOptions, FilmProfile, HistogramData, InputProfileSpec, LabStyleProfile, SourceMetadata } from '../types';
 import { ImageWorkerClient } from './imageWorkerClient';
 import { computeHighlightDensity, getExtensionFromFormat, getFileExtension, sanitizeFilenameBase } from './imagePipeline';
 import { usesColorChannelPipeline } from './pipelineIntent';
@@ -51,9 +52,6 @@ export interface BatchRunOptions {
   autoMode?: 'off' | 'per-image' | 'first-frame';
 }
 
-const ANALYSIS_TARGET_DIMENSION = 1024;
-const HIGHLIGHT_DENSITY_FOLLOW_UP_THRESHOLD = 0.01;
-
 function applyNamingTemplate(filename: string, template: string, sequence: number, format: ExportOptions['format']) {
   const originalBase = filename.replace(/\.[^.]+$/, '');
   const renderedBase = sanitizeFilenameBase(
@@ -80,88 +78,6 @@ function resolveBatchInputProfileId(sourceMetadata: SourceMetadata | undefined, 
   }
 
   return sourceMetadata?.decoderColorProfileId ?? sourceMetadata?.embeddedColorProfileId ?? sourceMetadata?.embeddedParsedProfile ?? 'srgb';
-}
-
-async function analyzeBatchHighlightDensity(
-  workerClient: ImageWorkerClient,
-  params: {
-    documentId: string;
-    settings: ConversionSettings;
-    isColor: boolean;
-    profileId: string;
-    filmType: FilmProfile['filmType'];
-    inputProfileId: InputProfileSpec;
-    outputProfileId: ColorProfileId;
-    maskTuning: FilmProfile['maskTuning'];
-    colorMatrix: FilmProfile['colorMatrix'];
-    tonalCharacter: FilmProfile['tonalCharacter'];
-    cubeLut: FilmProfile['lut'];
-    labStyleToneCurve: LabStyleProfile['toneCurve'] | undefined;
-    labStyleChannelCurves: LabStyleProfile['channelCurves'] | undefined;
-    labTonalCharacterOverride: LabStyleProfile['tonalCharacterOverride'] | undefined;
-    labSaturationBias: number;
-    labTemperatureBias: number;
-    flareFloor: [number, number, number] | null;
-    lightSourceBias: [number, number, number];
-    initialEstimate?: number;
-  },
-) {
-  if (typeof workerClient.render !== 'function') {
-    return {
-      histogram: null,
-      highlightDensityEstimate: params.initialEstimate ?? 0,
-    };
-  }
-
-  let highlightDensityEstimate = params.initialEstimate;
-  let histogram: HistogramData | null = null;
-
-  for (let pass = 0; pass < 2; pass += 1) {
-    const result = await workerClient.render({
-      documentId: params.documentId,
-      settings: params.settings,
-      isColor: params.isColor,
-      profileId: params.profileId,
-      filmType: params.filmType,
-      inputProfileId: params.inputProfileId,
-      outputProfileId: params.outputProfileId,
-      revision: pass + 1,
-      targetMaxDimension: ANALYSIS_TARGET_DIMENSION,
-      comparisonMode: 'processed',
-      previewMode: 'settled',
-      interactionQuality: null,
-      histogramMode: 'full',
-      maskTuning: params.maskTuning,
-      colorMatrix: params.colorMatrix,
-      tonalCharacter: params.tonalCharacter,
-      cubeLut: params.cubeLut ?? null,
-      labStyleToneCurve: params.labStyleToneCurve,
-      labStyleChannelCurves: params.labStyleChannelCurves,
-      labTonalCharacterOverride: params.labTonalCharacterOverride,
-      labSaturationBias: params.labSaturationBias,
-      labTemperatureBias: params.labTemperatureBias,
-      highlightDensityEstimate,
-      flareFloor: params.flareFloor,
-      lightSourceBias: params.lightSourceBias,
-    });
-
-    histogram = result.histogram;
-    const nextEstimate = result.highlightDensity;
-    if (
-      highlightDensityEstimate !== undefined
-      && Math.abs(nextEstimate - highlightDensityEstimate) <= HIGHLIGHT_DENSITY_FOLLOW_UP_THRESHOLD
-    ) {
-      highlightDensityEstimate = nextEstimate;
-      break;
-    }
-
-    highlightDensityEstimate = nextEstimate;
-  }
-
-  return {
-    histogram,
-    highlightDensityEstimate: highlightDensityEstimate ?? 0,
-  };
 }
 
 async function decodeBatchFile(workerClient: ImageWorkerClient, entry: BatchJobEntry) {
@@ -226,6 +142,7 @@ export async function* runBatch(
   const compare = dust && (options.autoDustRemoval ?? dust.autoEnabled) && dust.autoDetectMode !== 'scratches' && files.length >= 4;
   const references = compare ? files.slice(0, 4) : [];
   const traceIds = references.map((entry) => entry.id);
+  const releaseActivity = await beginExportActivity();
   try {
     for (const entry of references.slice(1)) {
       if (cancelToken.cancelled) break;
@@ -321,29 +238,10 @@ export async function* runBatch(
         }
 
         const inputProfileId = resolveBatchInputProfileId(sourceMetadata, sharedColorManagement);
-        const baseHighlightAnalysis = await analyzeBatchHighlightDensity(workerClient, {
-          documentId,
-          settings: entrySettings,
-          isColor: usesColorChannelPipeline(sharedProfile),
-          profileId: sharedProfile.id,
-          filmType: sharedProfile.filmType,
-          inputProfileId,
-          outputProfileId: exportOptions.outputProfileId,
-          maskTuning: sharedProfile.maskTuning,
-          colorMatrix: sharedProfile.colorMatrix,
-          tonalCharacter: sharedProfile.tonalCharacter,
-          cubeLut: sharedProfile.lut ?? null,
-          labStyleToneCurve: sharedLabStyle?.toneCurve,
-          labStyleChannelCurves: sharedLabStyle?.channelCurves,
-          labTonalCharacterOverride: sharedLabStyle?.tonalCharacterOverride,
-          labSaturationBias: sharedLabStyle?.saturationBias ?? 0,
-          labTemperatureBias: sharedLabStyle?.temperatureBias ?? 0,
-          flareFloor,
-          lightSourceBias: sharedLightSourceBias ?? [1, 1, 1],
-          initialEstimate: entry.histogram ? computeHighlightDensity(entry.histogram) : undefined,
-        });
-        entry.histogram = baseHighlightAnalysis.histogram ?? entry.histogram ?? null;
-        let highlightDensityEstimate = baseHighlightAnalysis.highlightDensityEstimate;
+        // Auto analysis and every export backend already measure highlights
+        // on the pinned preview with the final settings. No display render is
+        // needed for a file that never appears in the editor.
+        const highlightDensityEstimate = entry.histogram ? computeHighlightDensity(entry.histogram) : undefined;
 
         if ((options.autoMode ?? 'off') !== 'off') {
           const autoResult: Awaited<ReturnType<typeof workerClient.autoAnalyze>> = (options.autoMode === 'first-frame' && roll.autoAnalysis)
@@ -382,30 +280,6 @@ export async function* runBatch(
             entrySettings.temperature = autoResult.temperature;
             entrySettings.tint = autoResult.tint;
           }
-
-          const postAutoHighlightAnalysis = await analyzeBatchHighlightDensity(workerClient, {
-            documentId,
-            settings: entrySettings,
-            isColor: usesColorChannelPipeline(sharedProfile),
-            profileId: sharedProfile.id,
-            filmType: sharedProfile.filmType,
-            inputProfileId,
-            outputProfileId: exportOptions.outputProfileId,
-            maskTuning: sharedProfile.maskTuning,
-            colorMatrix: sharedProfile.colorMatrix,
-            tonalCharacter: sharedProfile.tonalCharacter,
-            cubeLut: sharedProfile.lut ?? null,
-            labStyleToneCurve: sharedLabStyle?.toneCurve,
-            labStyleChannelCurves: sharedLabStyle?.channelCurves,
-            labTonalCharacterOverride: sharedLabStyle?.tonalCharacterOverride,
-            labSaturationBias: sharedLabStyle?.saturationBias ?? 0,
-            labTemperatureBias: sharedLabStyle?.temperatureBias ?? 0,
-            flareFloor,
-            lightSourceBias: sharedLightSourceBias ?? [1, 1, 1],
-            initialEstimate: highlightDensityEstimate,
-          });
-          entry.histogram = postAutoHighlightAnalysis.histogram ?? entry.histogram ?? null;
-          highlightDensityEstimate = postAutoHighlightAnalysis.highlightDensityEstimate;
         }
 
         // Overlap one decode with writing the current frame. The engine
@@ -464,6 +338,7 @@ export async function* runBatch(
       }
     }
   } finally {
+    await releaseActivity();
     for (const id of traceIds) await workerClient.disposeDocument(id).catch(() => undefined);
   }
 

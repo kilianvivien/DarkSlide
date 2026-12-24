@@ -454,7 +454,7 @@ function guardFilmBaseAgainstCrush(
     return { estimate, densityBalance: priorDensityBalance };
   }
 
-  const conservative = computeBrightPercentileSample(imageData.data, imageData.width, imageData.height, 4);
+  const conservative = () => computeBrightPercentileSample(imageData.data, imageData.width, imageData.height, 4);
   return applyCrushGuard(estimate, imageData, conservative, priorDensityBalance, inputProfile);
 }
 
@@ -2251,7 +2251,7 @@ function handleReestimateFilmBase(payload: ReestimateFilmBaseRequest): Reestimat
     ? applyCrushGuard(
       rawEstimate,
       imageData,
-      computeBrightPercentileSample(imageData.data, imageData.width, imageData.height, 4),
+      () => computeBrightPercentileSample(imageData.data, imageData.width, imageData.height, 4),
       priorDensityBalance,
       resolveStoredInputProfileId(document, 'auto', 'srgb'),
     )
