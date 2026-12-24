@@ -67,6 +67,7 @@ import {
   asCameraMeasuredBalance,
   composeCameraColorMatrix,
   computeDensityBalance,
+  RASTER_BALANCE_LIMIT,
   computeRawDensityBalance,
   measureDensityBalance,
   computeHighlightDensity,
@@ -415,7 +416,7 @@ function estimateCanvasFilmBase(canvas: OffscreenCanvas): FilmBaseEstimate | nul
   return estimateFilmBase(imageData.data, canvas.width, canvas.height, 4);
 }
 
-function estimateCanvasDensityBalance(canvas: OffscreenCanvas, filmBaseSample: FilmBaseSample | null, inputProfile: InputProfileSpec = 'srgb') {
+function estimateCanvasDensityBalance(canvas: OffscreenCanvas, filmBaseSample: FilmBaseSample | null, inputProfile: InputProfileSpec = 'srgb', limit?: number) {
   if (!filmBaseSample) {
     return null;
   }
@@ -426,7 +427,7 @@ function estimateCanvasDensityBalance(canvas: OffscreenCanvas, filmBaseSample: F
   }
 
   const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  return computeDensityBalance(imageData, filmBaseSample, inputProfile);
+  return computeDensityBalance(imageData, filmBaseSample, inputProfile, limit);
 }
 
 function readCanvas(canvas: OffscreenCanvas) {
@@ -449,13 +450,14 @@ function guardFilmBaseAgainstCrush(
   imageData: ImageData,
   priorDensityBalance: DensityBalance | null,
   inputProfile: InputProfileSpec = 'srgb',
+  balanceLimit?: number,
 ): { estimate: FilmBaseEstimate | null; densityBalance: DensityBalance | null } {
   if (!estimate) {
     return { estimate, densityBalance: priorDensityBalance };
   }
 
   const conservative = () => computeBrightPercentileSample(imageData.data, imageData.width, imageData.height, 4);
-  return applyCrushGuard(estimate, imageData, conservative, priorDensityBalance, inputProfile);
+  return applyCrushGuard(estimate, imageData, conservative, priorDensityBalance, inputProfile, balanceLimit);
 }
 
 function decodeTiff(buffer: ArrayBuffer) {
@@ -1747,11 +1749,11 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
   const sourceProfile = decoderColorProfileId ?? embeddedColorProfileId ?? embeddedParsedProfile ?? 'srgb';
   report('Reading the negative', 0.7);
   const rasterEstimate = normalizeFilmBaseEstimate(estimateCanvasFilmBase(decodedCanvas));
-  const rasterPriorDensityBalance = estimateCanvasDensityBalance(decodedCanvas, rasterEstimate?.sample ?? null, sourceProfile);
-  const rasterGuarded = guardFilmBaseAgainstCrush(rasterEstimate, readSmallestPreview(previewStore), rasterPriorDensityBalance, sourceProfile);
+  const rasterPriorDensityBalance = estimateCanvasDensityBalance(decodedCanvas, rasterEstimate?.sample ?? null, sourceProfile, RASTER_BALANCE_LIMIT);
+  const rasterGuarded = guardFilmBaseAgainstCrush(rasterEstimate, readSmallestPreview(previewStore), rasterPriorDensityBalance, sourceProfile, RASTER_BALANCE_LIMIT);
   const estimatedFilmBase = rasterGuarded.estimate;
   const estimatedFilmBaseSample = estimatedFilmBase?.sample ?? null;
-  const estimatedDensityBalance = rasterGuarded.densityBalance;
+  const estimatedDensityBalance = asCameraMeasuredBalance(rasterGuarded.densityBalance);
   const declaredUnsupportedColorProfileName = payload.declaredColorProfileName && !decoderColorProfileId
     ? payload.declaredColorProfileName
     : null;
@@ -2244,8 +2246,11 @@ function handleReestimateFilmBase(payload: ReestimateFilmBaseRequest): Reestimat
   const rawEstimate = normalizeFilmBaseEstimate(
     estimateFilmBase(imageData.data, imageData.width, imageData.height, 4, cropBounds),
   );
+  // An edit made with a stock preset keeps it.
+  const isMeasured = Boolean(document.cameraColorMatrix) || document.estimatedDensityBalance?.source === 'camera-measured';
+  const balanceLimit = isMeasured && !document.metadata.mime.startsWith('image/x-raw') ? RASTER_BALANCE_LIMIT : undefined;
   const priorDensityBalance = rawEstimate
-    ? computeDensityBalance(imageData, rawEstimate.sample, resolveStoredInputProfileId(document, 'auto', 'srgb'))
+    ? computeDensityBalance(imageData, rawEstimate.sample, resolveStoredInputProfileId(document, 'auto', 'srgb'), balanceLimit)
     : null;
   const guarded = rawEstimate
     ? applyCrushGuard(
@@ -2254,6 +2259,7 @@ function handleReestimateFilmBase(payload: ReestimateFilmBaseRequest): Reestimat
       () => computeBrightPercentileSample(imageData.data, imageData.width, imageData.height, 4),
       priorDensityBalance,
       resolveStoredInputProfileId(document, 'auto', 'srgb'),
+      balanceLimit,
     )
     : { estimate: null, densityBalance: null };
 
@@ -2261,7 +2267,7 @@ function handleReestimateFilmBase(payload: ReestimateFilmBaseRequest): Reestimat
     type: 'reestimate-film-base',
     estimatedFilmBaseSample: guarded.estimate?.sample ?? null,
     estimatedFilmBase: guarded.estimate,
-    estimatedDensityBalance: document.cameraColorMatrix
+    estimatedDensityBalance: isMeasured
       ? asCameraMeasuredBalance(guarded.densityBalance)
       : guarded.densityBalance,
   } satisfies ReestimateFilmBaseResult;

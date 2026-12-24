@@ -41,6 +41,7 @@ export const DustPane = memo(function DustPane({
     return { autoCount: auto.length, repairedCount: auto.length - review, reviewCount: review };
   }, [dustRemoval.marks]);
   const level = getDustLevel(dustRemoval.autoSensitivity);
+  const dismissedCount = dustRemoval.dismissed?.length ?? 0;
   const manualCount = dustRemoval.marks.length - autoCount;
 
   const updateDustRemoval = useCallback((next: Partial<DustRemovalSettings>) => {
@@ -158,7 +159,7 @@ export const DustPane = memo(function DustPane({
             {isDetecting ? 'Detecting…' : 'Detect Now'}
           </button>
 
-          {(autoCount > 0 || dustRemoval.autoEnabled) && (
+          {(autoCount > 0 || dismissedCount > 0) && (
             <div className="flex items-center justify-between gap-3">
               <span>
                 {autoCount > 0 ? (
@@ -166,19 +167,17 @@ export const DustPane = memo(function DustPane({
                     {repairedCount} repaired · {reviewCount} to check
                   </span>
                 ) : (
-                  <span className="text-[11px] text-zinc-500">Runs automatically when enabled below.</span>
+                  <span className="text-[11px] text-zinc-500">{dismissedCount} dismissed {dismissedCount === 1 ? 'mark is' : 'marks are'} skipped</span>
                 )}
               </span>
-              {autoCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => updateDustRemoval({ marks: dustRemoval.marks.filter((mark) => mark.source !== 'auto'), dismissed: undefined })}
-                  className="flex items-center gap-1.5 rounded-lg px-1.5 py-1 text-[11px] font-semibold text-zinc-500 transition-all hover:text-zinc-300"
-                >
-                  <Eraser size={11} />
-                  Clear
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => updateDustRemoval({ marks: dustRemoval.marks.filter((mark) => mark.source !== 'auto'), dismissed: undefined })}
+                className="flex items-center gap-1.5 rounded-lg px-1.5 py-1 text-[11px] font-semibold text-zinc-500 transition-all hover:text-zinc-300"
+              >
+                <Eraser size={11} />
+                {autoCount > 0 ? 'Clear' : 'Reset'}
+              </button>
             </div>
           )}
 
@@ -220,7 +219,7 @@ export const DustPane = memo(function DustPane({
               checked={dustRemoval.autoEnabled}
               onChange={(event) => updateDustRemoval({ autoEnabled: event.target.checked })}
             />
-            <span className="text-[11px] text-zinc-400">Auto-detect on image load</span>
+            <span className="text-[11px] text-zinc-400">Look for dust on this and new scans</span>
           </label>
         </div>
       </section>

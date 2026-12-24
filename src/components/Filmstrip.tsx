@@ -1,5 +1,6 @@
-import React, { memo, useMemo, useState } from 'react';
+import React, { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Crop, Download, Info, Pipette, Plus, RefreshCw, ScanLine, Unlink2, X, Blend, Star, Undo2 } from 'lucide-react';
+import { useModalA11y } from '../hooks/useModalA11y';
 import { DocumentTab, Roll } from '../types';
 import { FilmstripThumbnail, getThumbnailKey } from '../utils/filmstripThumbnails';
 import { getFrameKey, getRollAccent } from '../utils/rolls';
@@ -88,6 +89,26 @@ export const Filmstrip = memo(function Filmstrip({
 }: FilmstripProps) {
   const [draggedTabId, setDraggedTabId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const closeContextMenu = useCallback(() => setContextMenu(null), []);
+  // Escape closes the menu, and frame shortcuts wait until it is closed.
+  useModalA11y(contextMenu !== null, closeContextMenu);
+  // Opens above the pointer, and stays inside the window.
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    if (!menu || !contextMenu) return;
+    menu.style.left = `${Math.max(8, Math.min(contextMenu.x, window.innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(8, contextMenu.y - menu.offsetHeight - 4)}px`;
+    menu.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+  }, [contextMenu]);
+  const handleMenuKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
+    if (step === 0) return;
+    event.preventDefault();
+    const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+    const at = items.indexOf(document.activeElement as HTMLButtonElement);
+    items[(at + step + items.length) % items.length]?.focus();
+  };
   const tabsById = useMemo(() => new Map(tabs.map((tab) => [tab.id, tab] as const)), [tabs]);
   const selected = useMemo(() => new Set(selectedIds), [selectedIds]);
   const multiSelect = selectedIds.length > 1;
@@ -264,11 +285,14 @@ export const Filmstrip = memo(function Filmstrip({
 
       {contextMenu && (
         <>
-          <button type="button" className="fixed inset-0 z-40 cursor-default" onClick={() => setContextMenu(null)} aria-label="Close roll actions" />
+          <button type="button" className="fixed inset-0 z-40 cursor-default" onClick={closeContextMenu} aria-label="Close roll actions" />
           <div
+            ref={menuRef}
             role="menu"
+            tabIndex={-1}
+            aria-label="Roll actions"
+            onKeyDown={handleMenuKey}
             className="fixed z-50 min-w-[220px] overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl shadow-black/50"
-            style={{ left: contextMenu.x, top: Math.max(8, contextMenu.y - 262) }}
           >
             <div className="border-b border-zinc-800 px-3 py-2">
               <p className="text-xs font-semibold uppercase tracking-[0.18em] text-zinc-500">

@@ -746,8 +746,8 @@ export function AppShell({
 
         <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-zinc-900/30">
           <header className="z-20 flex h-14 shrink-0 items-center justify-between gap-4 border-b border-zinc-800 bg-zinc-950/50 px-4 backdrop-blur-xl">
-            <div className="flex min-w-0 flex-1 items-center gap-4">
-              <h1 className="ml-2 text-sm font-bold tracking-tight text-zinc-100">
+            <div className="flex min-w-0 flex-1 items-center gap-4 overflow-hidden">
+              <h1 className="ml-2 shrink-0 text-sm font-bold tracking-tight text-zinc-100">
                 Dark<span className="font-medium text-zinc-500">Slide</span>
               </h1>
               {documentState && (
@@ -1064,6 +1064,7 @@ export function AppShell({
                               marks={documentState.settings.dustRemoval.marks}
                               manualBrushRadiusPx={documentState.settings.dustRemoval.manualBrushRadius}
                               selectedMarkId={selectedDustMarkId}
+                              displayScale={effectiveZoom}
                               onSelectedMarkIdChange={onSelectedDustMarkIdChange}
                               onChange={onDustOverlayChange}
                               onInteractionStart={onDustBrushInteractionStart}

@@ -3,6 +3,7 @@ import { DocumentTab, EditorTool, QuickExportPreset } from '../types';
 import { openImageFileByPath } from '../utils/fileBridge';
 import { clearRecentFiles } from '../utils/recentFilesStore';
 import { useKeyboardShortcuts } from './useKeyboardShortcuts';
+import { isModalOpen } from './useModalA11y';
 
 type UseAppShortcutsOptions = {
   tabs: DocumentTab[];
@@ -12,6 +13,7 @@ type UseAppShortcutsOptions = {
   isCropOverlayVisible: boolean;
   dustBrushActive: boolean;
   usesNativeFileDialogs: boolean;
+  showSettingsModal: boolean;
   setShowSettingsModal: Dispatch<SetStateAction<boolean>>;
   setIsSpaceHeld: Dispatch<SetStateAction<boolean>>;
   onUndo: () => void;
@@ -57,6 +59,7 @@ export function useAppShortcuts({
   isCropOverlayVisible,
   dustBrushActive,
   usesNativeFileDialogs,
+  showSettingsModal,
   setShowSettingsModal,
   setIsSpaceHeld,
   onUndo,
@@ -119,7 +122,7 @@ export function useAppShortcuts({
       clearFrameSelection: { key: 'escape', when: () => !dustBrushActive && hasFrameSelection, handler: onClearFrameSelection },
       // Multi-frame export lives in the Export panel; Convert Files opens from there.
       exportFrames: { key: 'e', meta: true, shift: true, handler: () => onSelectTool('export') },
-previousTab: {
+      previousTab: {
         key: '[',
         meta: true,
         shift: true,
@@ -141,7 +144,7 @@ previousTab: {
           setActiveTabId(tabs[nextIndex]?.id ?? activeTabId);
         },
       },
-      settings: { key: ',', meta: true, handler: () => setShowSettingsModal((current) => !current) },
+      settings: { key: ',', meta: true, inDialogs: true, when: () => showSettingsModal || !isModalOpen(), handler: () => setShowSettingsModal((current) => !current) },
       toolDevelop: { key: '1', handler: () => onSelectTool('adjust') },
       toolCurves: { key: '2', handler: () => onSelectTool('curves') },
       toolProfiles: { key: '3', handler: () => onSelectTool('profiles') },
@@ -172,6 +175,8 @@ previousTab: {
       holdPan: { key: ' ', handler: () => setIsSpaceHeld(true), when: () => !documentStatePresent || !isCropOverlayVisible },
     },
     onMenuAction: (action) => {
+      // Menu items and their key equivalents must not edit behind a dialog.
+      if (isModalOpen() && !['copy-debug-info', 'clear-recent-files', 'check-for-updates'].includes(action)) return;
       switch (action) {
         case 'open':
           void onOpenImage();
@@ -227,7 +232,7 @@ previousTab: {
         case 'show-settings':
           setShowSettingsModal(true);
           break;
-case 'check-for-updates':
+        case 'check-for-updates':
           onCheckForUpdates();
           break;
         case 'clear-recent-files':

@@ -35,8 +35,7 @@ describe('dust review marks', () => {
     expect(saved.marks.map((mark) => [mark.id, mark.review, mark.suggested, mark.source])).toEqual([
       ['yes', undefined, true, 'manual'],
       ['later', true, undefined, 'auto'],
-      ['auto', undefined, undefined, 'auto'],
     ]);
-    expect(saved.dismissed).toEqual([{ x: 0.5, y: 0.5 }]);
+    expect(saved.dismissed).toEqual([{ x: 0.5, y: 0.5 }, { x: 0.8, y: 0.5 }]);
   });
 });

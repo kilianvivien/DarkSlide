@@ -101,6 +101,12 @@ function ReviewSession({ marks: initialMarks, inspect, loadCrops, onFinish, titl
     setAnswers(({ [mark.id]: _removed, ...rest }) => rest);
     go(index + 1);
   }, [go, index, inspect, mark]);
+  const undone = Boolean(inspect && mark && answers[mark.id] === false);
+  const toggleUndone = () => {
+    if (!mark) return;
+    setAnswers(({ [mark.id]: before, ...rest }) => (before === false ? rest : { ...rest, [mark.id]: false }));
+    setRepaired(false);
+  };
   const finish = useCallback(() => onFinish(answers), [answers, onFinish]);
 
   useEffect(() => {
@@ -162,11 +168,14 @@ function ReviewSession({ marks: initialMarks, inspect, loadCrops, onFinish, titl
             <button type="button" onClick={() => go(index - 1)} disabled={index === 0} className="flex items-center gap-1.5 rounded-lg px-2 py-2 text-xs text-zinc-500 transition-colors hover:text-zinc-200 disabled:invisible">
               <Undo2 size={13} /> Back
             </button>
-            {inspect ? (
-              <button type="button" onClick={() => index + 1 < marks.length ? go(index + 1) : finish()} className={`${PRIMARY_BUTTON} ml-auto rounded-xl px-5 py-2.5 text-[13px]`}>
+            {inspect ? <>
+              <button type="button" aria-pressed={undone} onClick={toggleUndone} className={`ml-auto rounded-xl border px-5 py-2.5 text-[13px] font-medium transition-colors ${undone ? 'border-amber-400/50 bg-amber-400/10 text-amber-200' : 'border-zinc-700 bg-zinc-900 text-zinc-100 hover:border-zinc-600 hover:bg-zinc-800'}`}>
+                {undone ? 'Repair will be undone' : 'Undo this repair'}
+              </button>
+              <button type="button" onClick={() => index + 1 < marks.length ? go(index + 1) : finish()} className={`${PRIMARY_BUTTON} rounded-xl px-5 py-2.5 text-[13px]`}>
                 {index + 1 < marks.length ? 'Next repair' : 'Done'}
               </button>
-            ) : <>
+            </> : <>
             <button type="button" onClick={skip} className="ml-auto rounded-lg px-3 py-2.5 text-[13px] text-zinc-400 transition-colors hover:text-zinc-100">
               Skip <kbd className={`${KEY_HINT} border-zinc-700 text-zinc-500`}>S</kbd>
             </button>

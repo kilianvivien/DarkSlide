@@ -10,7 +10,7 @@ import {
   applyCrushGuard, applyInversionStage, asCameraMeasuredBalance, composeCameraColorMatrix, computeHighlightDensity,
   computeRawDensityBalance, computeResidualBaseOffset, getFilmBaseBalance, processFloatRaster, resolveDensityInversionParams,
 } from '../../src/utils/imagePipeline';
-import { withCameraRawChannelGains, withStartupTone } from '../../src/utils/presetRecipe';
+import { withNeutralChannelGains, withStartupTone } from '../../src/utils/presetRecipe';
 import {
   computeBrightPercentileSample, decodeRawIpcPayload, estimateFilmBase16, estimateStartupTone,
 } from '../../src/utils/rawImport';
@@ -133,13 +133,13 @@ function describe(a: Analysis, reference: Triple | null) {
     ...(error ? { error: error.map((v) => round(v)), worst: round(Math.max(...error.map(Math.abs))), cast: round(Math.max(...error) - Math.min(...error)) } : {}) };
 }
 
-function profileFor(scan: Scan, profile = FILM_PROFILES.find((entry) => entry.id === (scan.film === 'bw' ? 'generic-bw' : 'generic-color'))!, raster = false) {
-  const settings = raster ? structuredClone(profile.defaultSettings) : withCameraRawChannelGains(structuredClone(profile.defaultSettings), profile);
+function profileFor(scan: Scan, profile = FILM_PROFILES.find((entry) => entry.id === (scan.film === 'bw' ? 'generic-bw' : 'generic-color'))!) {
+  const settings = withNeutralChannelGains(structuredClone(profile.defaultSettings), profile);
   return { profile, settings, isColor: profile.type === 'color' };
 }
 
-function render(r: Raster, scan: Scan, a: Analysis, cameraMatrix: ColorMatrix | null, preset?: FilmProfile, small = reduceFloat(r, 6), raster = false) {
-  const { profile, settings: look, isColor } = profileFor(scan, preset, raster);
+function render(r: Raster, scan: Scan, a: Analysis, cameraMatrix: ColorMatrix | null, preset?: FilmProfile, small = reduceFloat(r, 6)) {
+  const { profile, settings: look, isColor } = profileFor(scan, preset);
   const settings = withStartupTone(look, profile, a.startup);
   const residual = computeResidualBaseOffset(a.preview, settings, isColor, 'negative', 'srgb', 'srgb', [1, 1, 1], a.flare, profile.id, a.base, a.balance);
   const run = (highlight: number, custom = settings) => processFloatRaster({ ...small, data: small.data.slice() }, {
@@ -420,13 +420,12 @@ const picked = render(picture, scan, { ...asIs, base: manualBase, balance: manua
 writePng(`${outDir}/${scan.id}-reference-base.png`, picked.image);
 
 const presetSmall = reduceFloat(picture, 20);
-const presetLooks = (a: Analysis, matrix: ColorMatrix | null, raster: boolean) => Object.fromEntries(FILM_PROFILES
+const presetLooks = (a: Analysis, matrix: ColorMatrix | null) => Object.fromEntries(FILM_PROFILES
   .filter((profile) => (profile.filmType ?? 'negative') === 'negative' && (profile.type === 'bw') === (scan.film === 'bw'))
-  .map((profile) => [profile.id, presetLook(render(picture, scan, a, matrix, profile, presetSmall, raster).image)]));
-const presets = presetLooks(asIs, raw.cameraColorMatrix ?? null, false);
-// The same pixels treated as a TIFF or JPEG: no camera matrix, and the film
-// balance is not marked as measured by a camera.
-const presetsAsRaster = presetLooks({ ...asIs, balance: asIs.balance && { ...asIs.balance, source: 'auto-histogram' } }, null, true);
+  .map((profile) => [profile.id, presetLook(render(picture, scan, a, matrix, profile, presetSmall).image)]));
+const presets = presetLooks(asIs, raw.cameraColorMatrix ?? null);
+// The same pixels treated as a TIFF or JPEG, which have no camera matrix.
+const presetsAsRaster = presetLooks(asIs, null);
 
 const detect = (r: Raster, sensitivity: number) => findDust({ data: r.d, width: r.w, height: r.h, channels: 3 },
   { sensitivity, maxRadius: DEFAULT_DUST_REMOVAL.autoMaxRadius, mode: 'both', filmBase: asIs.base?.sample ?? null });

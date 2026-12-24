@@ -3,7 +3,7 @@ import { createDefaultSettings, DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS
 import type { FilmProfile, WorkspaceDocument } from '../types';
 import { processFloatRaster, resolveDensityInversionParams } from './imagePipeline';
 import { createRawImportProfile } from './rawImport';
-import { buildProfileSettingsForDocument, createPresetRecipe, refitTone, resolveDocumentProfile, resolveProfileApplication, withCameraRawChannelGains } from './presetRecipe';
+import { buildProfileSettingsForDocument, createPresetRecipe, refitTone, resolveDocumentProfile, resolveProfileApplication, switchConversion, usesMeasuredBalance, withNeutralChannelGains } from './presetRecipe';
 import { encodeProfileForTransport, validateDarkslideFile } from './presetStore';
 
 function makeDocument(profile: FilmProfile): WorkspaceDocument {
@@ -131,7 +131,7 @@ describe('preset conversion recipes', () => {
   });
 });
 
-describe('withCameraRawChannelGains', () => {
+describe('withNeutralChannelGains', () => {
   const gold = FILM_PROFILES.find((profile) => profile.id === 'gold-200')!;
 
   it('drops a built-in profile\'s channel gains on a RAW document', () => {
@@ -141,11 +141,59 @@ describe('withCameraRawChannelGains', () => {
 
   it('keeps the gains of a preset the user saved', () => {
     const saved = { ...gold, id: 'my-gold', defaultSettings: { ...gold.defaultSettings, redBalance: 1.2 } };
-    expect(withCameraRawChannelGains(createDefaultSettings(saved.defaultSettings), saved).redBalance).toBe(1.2);
+    expect(withNeutralChannelGains(createDefaultSettings(saved.defaultSettings), saved).redBalance).toBe(1.2);
+  });
+
+  const makeTiff = (source: 'camera-measured' | 'auto-histogram') => {
+    const document = makeDocument(gold);
+    document.rawImportProfile = null;
+    document.source = { ...document.source, mime: 'image/tiff', extension: '.tiff' };
+    document.estimatedDensityBalance = { scaleR: 2.3, scaleG: 1, scaleB: 0.6, source };
+    return document;
+  };
+
+  it('drops them on a TIFF measured today and keeps them on an edit from 1.3', () => {
+    expect(buildProfileSettingsForDocument(gold, makeTiff('camera-measured')).redBalance).toBe(1);
+    const old = makeTiff('auto-histogram');
+    expect(usesMeasuredBalance(old)).toBe(false);
+    expect(buildProfileSettingsForDocument(gold, old).redBalance).toBe(gold.defaultSettings.redBalance);
+  });
+
+  it('swaps the gains with the conversion of a 1.3 edit, and puts them back', () => {
+    const old = makeTiff('auto-histogram');
+    const analysis = { filmBase: { sample: { r: 1, g: 1, b: 1 }, source: 'outer-border' as const, confidence: 1, rejectedCandidates: 0, clamped: false }, flare: [0, 0, 0] as [number, number, number] };
+    old.settings = createDefaultSettings(gold.defaultSettings);
+    old.conversionUpdate = {
+      active: 'saved',
+      saved: { ...analysis, densityBalance: old.estimatedDensityBalance! },
+      current: { ...analysis, densityBalance: { ...old.estimatedDensityBalance!, source: 'camera-measured' } },
+    };
+    const updated = switchConversion(old, gold, 'current');
+    expect(updated.settings.redBalance).toBe(1);
+    expect(switchConversion({ ...old, ...updated }, gold, 'saved').settings).toEqual(old.settings);
+    // Gains set by hand are not the preset's, so they stay both ways.
+    old.settings.redBalance = 1;
+    old.settings.blueBalance = 1;
+    old.settings.greenBalance = 1;
+    const byHand = switchConversion(old, gold, 'current');
+    expect(switchConversion({ ...old, ...byHand }, gold, 'saved').settings).toEqual(old.settings);
   });
 });
 
 describe('resolveProfileApplication', () => {
+  it('keeps crop, rotation and dust repairs when a built-in preset is applied', () => {
+    const [first, second] = FILM_PROFILES;
+    const document = makeDocument(first);
+    document.settings.crop = { x: 0.1, y: 0.2, width: 0.6, height: 0.5, aspectRatio: 1.5 };
+    document.settings.rotation = 90;
+    document.settings.levelAngle = 2;
+    document.settings.dustRemoval = { ...document.settings.dustRemoval!, autoEnabled: true, marks: [{ id: 'mark', kind: 'spot', cx: 0.5, cy: 0.5, radius: 0.02, source: 'manual' }] };
+    const { crop, rotation, levelAngle, dustRemoval } = document.settings;
+    expect(resolveProfileApplication(second, document).settings).toMatchObject({ crop, rotation, levelAngle, dustRemoval });
+    const framed = { ...second, id: 'mine', isCustom: true, includesFraming: true };
+    expect(resolveProfileApplication(framed, document).settings.rotation).toBe(0);
+  });
+
   const colorProfile = FILM_PROFILES.find((profile) => profile.type === 'color' && (profile.filmType ?? 'negative') === 'negative')!;
   const labStyleId = Object.keys(LAB_STYLE_PROFILES_MAP)[0];
 

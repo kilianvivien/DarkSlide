@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createDefaultSettings, FILM_PROFILES } from '../constants';
-import { applyContrast, applyCrushGuard, applyToneStage, buildFloatCurveTables, buildProcessingUniforms, composeCameraColorMatrix, computeDensityBalance, measureDensityBalance, computeRawDensityBalance, computeResidualBaseOffset, createCenteredAspectCrop, createCurveLut, FLOAT_CURVE_TABLE_SIZE, FloatRgbRaster, getCropPixelBounds, getRotatedDimensions, getTransformedDimensions, getInversionWorkingProfile, processFloatRaster, processImageData, resolveDensityInversionParams, resolveEffectiveSettings, resolveToneStageParams, rotateCropClockwise, wouldBaseCrushImage } from './imagePipeline';
+import { RASTER_BALANCE_LIMIT, applyContrast, applyCrushGuard, applyToneStage, buildFloatCurveTables, buildProcessingUniforms, composeCameraColorMatrix, computeDensityBalance, measureDensityBalance, computeRawDensityBalance, computeResidualBaseOffset, createCenteredAspectCrop, createCurveLut, FLOAT_CURVE_TABLE_SIZE, FloatRgbRaster, getCropPixelBounds, getRotatedDimensions, getTransformedDimensions, getInversionWorkingProfile, processFloatRaster, processImageData, resolveDensityInversionParams, resolveEffectiveSettings, resolveToneStageParams, rotateCropClockwise, wouldBaseCrushImage } from './imagePipeline';
 import { ColorMatrix, FilmBaseEstimate } from '../types';
 import { convertRgbBetweenProfiles, decodeProfileChannel, encodeProfileChannel } from './colorProfiles';
 
@@ -500,6 +500,20 @@ describe('computeDensityBalance', () => {
     expect([warm.scaleR, warm.scaleB]).toEqual([expect.closeTo(1, 2), expect.closeTo(1, 2)]);
     const normal = film(tones(3, [1.35, 1.2, 1.35]));
     expect([normal.scaleR, normal.scaleB]).toEqual([expect.closeTo(1, 2), expect.closeTo(1, 2)]);
+  });
+
+  it('accepts the flat red channel of a converted TIFF, but not on a RAW', () => {
+    // Img1875 (CineStill 400D) as a TIFF: red spans under half of green's range.
+    const imageData = createGrid(40, Array.from({ length: 16 }, (_, i) => {
+      const density = 0.2 + i * 0.06;
+      const encode = (value: number) => Math.round(255 * (value <= 0.0031308 ? value * 12.92 : 1.055 * value ** (1 / 2.4) - 0.055));
+      return [encode(0.7 * 10 ** (-density / 2.4)), encode(0.6 * 10 ** -density), encode(0.55 * 10 ** (-density / 0.7))] as [number, number, number];
+    }));
+    const base = { r: 217, g: 203, b: 195 };
+    expect(computeDensityBalance(imageData, base).source).toBe('clamp-rejected');
+    const balance = computeDensityBalance(imageData, base, 'srgb', RASTER_BALANCE_LIMIT);
+    expect(balance.source).toBe('auto-histogram');
+    expect(balance.scaleR).toBeCloseTo(2.4, 0);
   });
 
   it('rejects a clamp-boundary blue scale as untrustworthy (Img2188 shape)', () => {

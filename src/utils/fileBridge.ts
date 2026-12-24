@@ -233,6 +233,46 @@ export async function openImageFolder(): Promise<NativeOpenFileResult[]> {
   return Promise.all(paths.map((path) => openDesktopFileReference(path)));
 }
 
+/**
+ * Scans dropped on the desktop window. A folder gives every scan inside it;
+ * other files come back as they are, so the caller can say why it refuses them.
+ */
+export async function openDroppedFiles(paths: string[]): Promise<NativeOpenFileResult[]> {
+  const found = await Promise.all(paths.map(async (path) => {
+    if (ALL_DIALOG_EXTENSIONS.some((extension) => path.toLowerCase().endsWith(`.${extension}`))) return [path];
+    return invoke<string[]>('list_folder_images', { path }).catch(() => [path]);
+  }));
+  return Promise.all(found.flat().map((path) => openDesktopFileReference(path)));
+}
+
+/** Files dropped in the browser, with the scans of any dropped folder. */
+export async function readDroppedFiles(data: DataTransfer, isScan: (file: File) => boolean): Promise<File[]> {
+  // The entries are only readable during the event, before the first await.
+  const entries = Array.from(data.items ?? []).map((item) => item.webkitGetAsEntry?.() ?? null);
+  const plain = Array.from(data.files ?? []);
+  if (!entries.some((entry) => entry?.isDirectory)) return plain;
+
+  const walk = async (entry: FileSystemEntry): Promise<File[]> => {
+    if (entry.name.startsWith('.')) return [];
+    if (entry.isFile) {
+      return [await new Promise<File>((resolve, reject) => { (entry as FileSystemFileEntry).file(resolve, reject); })];
+    }
+    const reader = (entry as FileSystemDirectoryEntry).createReader();
+    const files: File[] = [];
+    // Each call gives at most 100 entries.
+    for (;;) {
+      const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => { reader.readEntries(resolve, reject); });
+      if (batch.length === 0) return files;
+      for (const child of batch.sort((left, right) => left.name.localeCompare(right.name))) files.push(...await walk(child));
+    }
+  };
+  const files: File[] = [];
+  for (const entry of entries) {
+    if (entry) files.push(...(entry.isDirectory ? (await walk(entry)).filter(isScan) : await walk(entry)));
+  }
+  return files;
+}
+
 export async function openImageFileByPath(path: string): Promise<NativeOpenFileResult | null> {
   if (!isDesktopShell()) return null;
 

@@ -34,6 +34,9 @@ const DENSITY_EPSILON = 1e-6;
 // outside this band is treated as a failed measurement, not clamped into it.
 const DENSITY_BALANCE_CLAMP_LOW = 0.4;
 const DENSITY_BALANCE_CLAMP_HIGH = 2;
+// A TIFF or JPEG was already turned into ordinary RGB, which mixes the channels
+// and flattens red, so good film measures a red scale up to about 2.6 there.
+export const RASTER_BALANCE_LIMIT = 3.5;
 // Samples more than 3.0 density above the base are sensor noise or clipped.
 const DENSITY_BALANCE_MAX_TRANSMITTANCE_RATIO = 10 ** -3;
 const DENSITY_BALANCE_MIN_LINEAR = 1e-5;
@@ -544,7 +547,7 @@ function resolveDensityBalance(
     return { scaleR: 1, scaleG: 1, scaleB: 1, source: 'film-stock-preset' };
   }
 
-  // A balance measured on this RAW scan beats a stock preset, including one
+  // A balance measured on this scan beats a stock preset, including one
   // carried in the settings, but never a balance the user set themselves.
   const cameraMeasured = estimatedDensityBalance?.source === 'camera-measured' ? estimatedDensityBalance : null;
   if (explicitBalance && [explicitBalance.scaleR, explicitBalance.scaleG, explicitBalance.scaleB]
@@ -817,6 +820,7 @@ export function applyCrushGuard(
   fallback: FilmBaseSample | (() => FilmBaseSample),
   priorDensityBalance: DensityBalance | null,
   outputProfileId: InputProfileSpec = 'srgb',
+  balanceLimit = DENSITY_BALANCE_CLAMP_HIGH,
 ): { estimate: FilmBaseEstimate; densityBalance: DensityBalance | null } {
   // Decode-time analysis is in the source's native color space, including
   // parsed ICC transfer curves. No working-space transform or flare is applied.
@@ -843,11 +847,12 @@ export function applyCrushGuard(
     rejectedCandidates: estimate.rejectedCandidates,
     clamped: true,
   };
-  return { estimate: demoted, densityBalance: computeDensityBalance(imageData, conservativeSample, outputProfileId) };
+  return { estimate: demoted, densityBalance: computeDensityBalance(imageData, conservativeSample, outputProfileId, balanceLimit) };
 }
 
-// RAW scans are inverted in camera-native RGB, so a trustworthy measurement
-// there is labelled for precedence over the stock presets.
+// A trustworthy measurement on the scan is labelled for precedence over the
+// stock presets. Edits made on a TIFF or JPEG before 1.4 carry an unlabelled
+// one and keep the preset they were made with.
 export function asCameraMeasuredBalance(balance: DensityBalance | null): DensityBalance | null {
   return balance?.source === 'auto-histogram' ? { ...balance, source: 'camera-measured' } : balance;
 }
@@ -856,9 +861,10 @@ export function computeDensityBalance(
   imageData: ImageData,
   filmBaseSample: FilmBaseSample,
   profileId: InputProfileSpec = 'srgb',
+  limit = DENSITY_BALANCE_CLAMP_HIGH,
 ): DensityBalance {
   const { data, width, height } = imageData;
-  return measureDensityBalance(sampleScan(data, width, height, 4, 255), filmBaseSample, profileId);
+  return measureDensityBalance(sampleScan(data, width, height, 4, 255), filmBaseSample, profileId, limit);
 }
 
 export function computeRawDensityBalance(
@@ -897,6 +903,7 @@ export function measureDensityBalance(
   samples: ScanSamples,
   filmBaseSample: FilmBaseSample,
   profileId: InputProfileSpec = 'srgb',
+  limit = DENSITY_BALANCE_CLAMP_HIGH,
 ): DensityBalance {
   const { even, channelMax } = samples;
   const baseR = clamp(decodeProfileChannel(profileId, filmBaseSample.r / 255), DENSITY_EPSILON, 1);
@@ -979,8 +986,8 @@ export function measureDensityBalance(
   // correction — it is the estimator failing on dim/expired film (diagnosis
   // §"Reject density-balance clamp hits"). Likewise a large tilt from very few
   // usable midtones is untrustworthy. In both cases hold neutral and flag it.
-  const clampHit = rawScaleR < DENSITY_BALANCE_CLAMP_LOW || rawScaleR > DENSITY_BALANCE_CLAMP_HIGH
-    || rawScaleB < DENSITY_BALANCE_CLAMP_LOW || rawScaleB > DENSITY_BALANCE_CLAMP_HIGH;
+  const clampHit = rawScaleR < DENSITY_BALANCE_CLAMP_LOW || rawScaleR > limit
+    || rawScaleB < DENSITY_BALANCE_CLAMP_LOW || rawScaleB > limit;
   const marginalSamples = count < 1000
     && (Math.abs(rawScaleR - 1) > 0.25 || Math.abs(rawScaleB - 1) > 0.25);
 
@@ -988,8 +995,8 @@ export function measureDensityBalance(
     return { scaleR: 1, scaleG: 1, scaleB: 1, source: 'clamp-rejected' };
   }
 
-  const scaleR = clamp(rawScaleR, DENSITY_BALANCE_CLAMP_LOW, DENSITY_BALANCE_CLAMP_HIGH);
-  const scaleB = clamp(rawScaleB, DENSITY_BALANCE_CLAMP_LOW, DENSITY_BALANCE_CLAMP_HIGH);
+  const scaleR = clamp(rawScaleR, DENSITY_BALANCE_CLAMP_LOW, limit);
+  const scaleB = clamp(rawScaleB, DENSITY_BALANCE_CLAMP_LOW, limit);
   // Scaling around the base leaves whatever constant density the channels
   // disagree by at the thin end (a per-channel toe or a base estimate a little
   // off per channel). Record the offset that lines the thin band up with

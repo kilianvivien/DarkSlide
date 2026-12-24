@@ -30,6 +30,18 @@ describe('DustReviewModal', () => {
     expect(onFinish).toHaveBeenCalledWith({});
   });
 
+  it('undoes a wrong repair while inspecting, and can keep it after all', async () => {
+    const onFinish = vi.fn();
+    render(<DustReviewModal isOpen inspect marks={marks} loadCrops={async () => crops()} onFinish={onFinish} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Undo this repair' }));
+    fireEvent.click(screen.getByText('Next repair'));
+    fireEvent.click(screen.getByRole('button', { name: 'Undo this repair' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Repair will be undone' }));
+    fireEvent.click(screen.getByText('Next repair'));
+    fireEvent.click(screen.getByText('Done'));
+    expect(onFinish).toHaveBeenCalledWith({ [marks[0].id]: false });
+  });
+
   it('collects yes, no and skip from the keyboard and reports them once at the end', async () => {
     const { onFinish, loadCrops } = open();
     await waitFor(() => expect(loadCrops.mock.calls.map(([id]: unknown[]) => id)).toEqual(['a', 'b']));

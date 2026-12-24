@@ -5,14 +5,16 @@ import { AnimatePresence, motion } from 'motion/react';
 import { AlertCircle, Check, CheckCircle2, ChevronDown, Download, FileImage, Files, FolderOpen, Layers, Loader2, Plus, Trash2, Upload, X } from 'lucide-react';
 import { DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS, FILM_PROFILES, MAX_FILE_SIZE_BYTES, RAW_EXTENSIONS, resolveLabStyle } from '../constants';
 import { ColorManagementSettings, ColorProfileId, ConversionSettings, DocumentTab, ExportOptions, FilmProfile, LabStyleProfile, LightSourceProfile, NotificationSettings } from '../types';
-import { getDesktopDownloadsDirectory, isDesktopShell, openDirectory, openImageFolder, openMultipleImageFiles } from '../utils/fileBridge';
+import { getDesktopDownloadsDirectory, isDesktopShell, openDirectory, openDroppedFiles, openImageFolder, readDroppedFiles, openMultipleImageFiles } from '../utils/fileBridge';
 import { BatchJobEntry, BatchRollState, runBatch } from '../utils/batchProcessor';
 import { ImageWorkerClient } from '../utils/imageWorkerClient';
 import { getColorProfileDescription } from '../utils/colorProfiles';
 import { customProfileHasEmbeddedCropOrRotation, getBatchEffectiveSettings } from '../utils/batchSettings';
-import { withStartupTone } from '../utils/presetRecipe';
+import { withNeutralChannelGains, withStartupTone } from '../utils/presetRecipe';
 import { notifyExportFinished, primeExportNotificationsPermission } from '../utils/exportNotifications';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import { useEvent } from '../hooks/useEvent';
+import { isRawFile, isSupportedFile } from '../utils/appHelpers';
 import { useModalA11y } from '../hooks/useModalA11y';
 import { normalizeExportOptions } from '../utils/exportOptions';
 import { Slider } from './Slider';
@@ -56,6 +58,14 @@ const STATUS_STYLE: Record<BatchJobEntry['status'], { label: string; text: strin
 
 /** Never tried: the file was refused when it was added. */
 const isRejected = (entry: BatchJobEntry) => Boolean(entry.errorMessage) && entry.status !== 'error';
+
+function getRefusal(file: File, size: number, nativePath?: string) {
+  if (isRawFile(file)) return nativePath ? undefined : 'RAW files need the desktop app.';
+  if (!isSupportedFile(file)) return 'This file type is not supported.';
+  return !nativePath && size > MAX_FILE_SIZE_BYTES
+    ? `File exceeds ${Math.round(MAX_FILE_SIZE_BYTES / (1024 * 1024))} MB.`
+    : undefined;
+}
 
 function StepNumber({ children }: { children: React.ReactNode }) {
   return (
@@ -163,6 +173,9 @@ export function BatchModal({
     () => customProfiles.find((profile) => profile.id === selectedCustomProfileId) ?? customProfiles[0] ?? null,
     [customProfiles, selectedCustomProfileId],
   );
+  // The folder chosen in Settings can change after this dialog was first opened.
+  useEffect(() => { setOutputPath(defaultOutputPath ?? null); }, [defaultOutputPath]);
+
   useEffect(() => {
     if (!isOpen) {
       return;
@@ -221,10 +234,6 @@ export function BatchModal({
     setExportOptions((current) => normalizeExportOptions({ ...current, outputProfileId: 'srgb' }));
   }, [exportOptions.format, exportOptions.outputProfileId]);
 
-  if (!isOpen) {
-    return <AnimatePresence />;
-  }
-
   const addFiles = (files: Array<{ file: File; nativePath?: string; nativeSize?: number }>) => {
     const nextEntries = files.map(({ file, nativePath, nativeSize }) => {
       const size = nativeSize ?? file.size;
@@ -236,14 +245,44 @@ export function BatchModal({
         filename: file.name,
         size,
         status: 'pending' as const,
-        errorMessage: !nativePath && size > MAX_FILE_SIZE_BYTES
-          ? `File exceeds ${Math.round(MAX_FILE_SIZE_BYTES / (1024 * 1024))} MB.`
-          : undefined,
+        errorMessage: getRefusal(file, size, nativePath),
       };
     });
 
     setEntries((current) => [...current, ...nextEntries]);
   };
+
+  // The desktop window gives dropped paths to the app, not to the page.
+  const handleNativeDrop = useEvent(async (payload: { type: string; paths?: string[] }) => {
+    if (payload.type !== 'drop') {
+      setIsDropTarget(payload.type !== 'leave' && !isRunning);
+      return;
+    }
+    setIsDropTarget(false);
+    if (isRunning) return;
+    try {
+      const dropped = await openDroppedFiles(payload.paths ?? []);
+      if (dropped.length === 0) setError('There are no scans in this folder.');
+      else addFiles(dropped.map((entry) => ({ file: entry.file, nativePath: entry.path, nativeSize: entry.size })));
+    } catch (dropError) {
+      setError(dropError instanceof Error ? dropError.message : String(dropError));
+    }
+  });
+  useEffect(() => {
+    if (!isOpen || !desktopShell) return undefined;
+    let closed = false;
+    let stop: (() => void) | null = null;
+    void import('@tauri-apps/api/webview')
+      .then(({ getCurrentWebview }) => getCurrentWebview().onDragDropEvent((event) => { void handleNativeDrop(event.payload); }))
+      .then((unlisten) => { if (closed) unlisten(); else stop = unlisten; })
+      // Without the listener, the Add buttons still work.
+      .catch(() => undefined);
+    return () => { closed = true; stop?.(); };
+  }, [desktopShell, handleNativeDrop, isOpen]);
+
+  if (!isOpen) {
+    return <AnimatePresence />;
+  }
 
   const handleAddFiles = async () => {
     if (!isDesktopShell()) {
@@ -314,7 +353,7 @@ export function BatchModal({
     ? currentSettings
     : (sharedProfile
       ? getBatchEffectiveSettings(
-        withStartupTone(sharedProfile.defaultSettings, sharedProfile, null),
+        withStartupTone(withNeutralChannelGains(sharedProfile.defaultSettings, sharedProfile), sharedProfile, null),
         settingsSource === 'custom' && ignorePresetCropAndRotation,
       )
       : null);
@@ -502,10 +541,12 @@ export function BatchModal({
                 event.preventDefault();
                 setIsDropTarget(false);
                 if (isRunning) return;
-                const files = Array.from(event.dataTransfer.files ?? []) as File[];
-                if (files.length > 0) {
-                  addFiles(files.map((file) => ({ file })));
-                }
+                void readDroppedFiles(event.dataTransfer, (file) => isSupportedFile(file) || isRawFile(file))
+                  .then((files) => {
+                    if (files.length > 0) addFiles(files.map((file) => ({ file })));
+                    else setError('There are no scans in this folder.');
+                  })
+                  .catch((dropError: unknown) => setError(dropError instanceof Error ? dropError.message : String(dropError)));
               }}
             >
               {/* Header */}

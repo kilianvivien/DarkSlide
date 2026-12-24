@@ -1,6 +1,7 @@
 import { beginExportActivity } from '../utils/exportActivity';
 import { useCallback, useMemo, useRef, useState, type RefObject } from 'react';
-import type { DocumentTab, ExportOptions, ExportRequest, WorkspaceDocument } from '../types';
+import type { DocumentTab, ExportOptions, ExportRequest, NotificationSettings, WorkspaceDocument } from '../types';
+import { notifyExportFinished, primeExportNotificationsPermission } from '../utils/exportNotifications';
 import type { ImageWorkerClient } from '../utils/imageWorkerClient';
 import { openDirectory, saveExportBlob, saveToDirectory } from '../utils/fileBridge';
 import { appendDiagnostic } from '../utils/diagnostics';
@@ -18,14 +19,17 @@ interface FrameExportOptions {
   getDocumentLook: (document: WorkspaceDocument) => Omit<ExportRequest, 'options'>;
   setIsRunningSelectionAction: (busy: boolean) => void;
   showTransientNotice: (message: string, tone: TransientNoticeState['tone']) => void;
+  notificationSettings: NotificationSettings;
+  /** Finds dust first on a frame that asks for it and was not shown since it opened. */
+  withAutoDust: (document: WorkspaceDocument) => Promise<WorkspaceDocument>;
 }
 
 export function useFrameExport({
   tabs, tabsRef, activeTabId, selectedIds, workerClientRef, usesNativeFileDialogs,
-  getDocumentLook, setIsRunningSelectionAction, showTransientNotice,
+  getDocumentLook, setIsRunningSelectionAction, showTransientNotice, notificationSettings, withAutoDust,
 }: FrameExportOptions) {
   // Exports one open frame with its own settings and profile. `optionsOverride`
-  // applies shared output settings (format, size, colour) while the frame
+  // applies shared output settings (format, quality, color) while the frame
   // keeps its own file name.
   const renderDocumentExport = useCallback(async (documentId: string, optionsOverride?: ExportOptions) => {
     const worker = workerClientRef.current;
@@ -35,7 +39,7 @@ export function useFrameExport({
     }
 
     const result = await worker.export({
-      ...getDocumentLook(tab.document),
+      ...getDocumentLook(await withAutoDust(tab.document)),
       outputProfileId: (optionsOverride ?? tab.document.exportOptions).outputProfileId,
       options: optionsOverride
         ? { ...optionsOverride, filenameBase: tab.document.exportOptions.filenameBase }
@@ -44,7 +48,7 @@ export function useFrameExport({
       highlightDensityEstimate: tab.document.histogram ? computeHighlightDensity(tab.document.histogram) : 0,
     });
     return { result, worker, tab };
-  }, [getDocumentLook, tabsRef, workerClientRef]);
+  }, [getDocumentLook, tabsRef, withAutoDust, workerClientRef]);
 
   // Exports several frames, each with its own look, using the output settings
   // of the frame being edited (the Export panel). Unlike Convert Files, no
@@ -62,6 +66,8 @@ export function useFrameExport({
     }
 
     const sharedOptions = tabsRef.current.find((tab) => tab.id === activeTabId)?.document.exportOptions;
+    const notifies = notificationSettings.enabled && notificationSettings.batchComplete;
+    if (notifies) await primeExportNotificationsPermission();
     frameExportCancelledRef.current = false;
     setIsRunningSelectionAction(true);
     let exported = 0;
@@ -96,13 +102,14 @@ export function useFrameExport({
 
     setFailedFrames({ frames: failures, outputPath });
     const cancelled = frameExportCancelledRef.current;
+    if (notifies) void notifyExportFinished({ kind: 'batch', successCount: exported, failureCount: failures.length, cancelled });
     showTransientNotice(
       failures.length
         ? `Exported ${exported} of ${tabIds.length} frames. The Export panel lists the ${failures.length} that failed.`
         : `${cancelled ? 'Export cancelled after' : 'Exported'} ${exported} frame${exported === 1 ? '' : 's'}${outputPath && exported > 0 ? ` to ${outputPath}` : ''}.`,
       failures.length || cancelled ? 'warning' : 'success',
     );
-  }, [activeTabId, frameExportProgress, renderDocumentExport, showTransientNotice, tabsRef, usesNativeFileDialogs, setIsRunningSelectionAction]);
+  }, [activeTabId, frameExportProgress, notificationSettings, renderDocumentExport, showTransientNotice, tabsRef, usesNativeFileDialogs, setIsRunningSelectionAction]);
 
   const handleExportFramesInScope = useCallback((scope: 'selected' | 'all') => {
     void handleExportFrames(scope === 'selected' ? selectedIds : tabsRef.current.map((tab) => tab.id));

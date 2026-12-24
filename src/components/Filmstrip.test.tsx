@@ -121,6 +121,17 @@ describe('Filmstrip', () => {
     expect(onSetRollReference.mock.calls).toEqual([['r', 'a'], ['r', null]]);
   });
 
+  it('walks the roll menu with the keyboard and closes it with Escape', () => {
+    renderStrip({ tabs: [{ ...makeTab('a'), rollId: 'r' }], getRollById: () => ({ id: 'r', name: 'Ani' }) as Roll });
+    fireEvent.contextMenu(screen.getByRole('button', { name: /Frame 1/ }));
+    const items = screen.getAllByRole('menuitem');
+    expect(items[0]).toHaveFocus();
+    fireEvent.keyDown(items[0], { key: 'ArrowUp' });
+    expect(items[items.length - 1]).toHaveFocus();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+  });
+
   it('flags thumbnails whose frame changed since they were captured', () => {
     const fresh = makeTab('a');
     const edited = makeTab('b', { settings: createDefaultSettings({ exposure: 30 }) });

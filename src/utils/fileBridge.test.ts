@@ -53,7 +53,7 @@ vi.mock('@tauri-apps/api/path', () => ({
   downloadDir: pathState.downloadDir,
 }));
 
-import { confirmDeletePreset, confirmReplacePresetLibrary, getDesktopDownloadsDirectory, isDesktopShell, openDirectory, openImageFile, openImageFolder, openInExternalEditor, openMultipleImageFiles, openPresetBackupFile, openPresetFile, saveExportBlob, savePresetBackupFile, savePresetFile, saveToDirectory } from './fileBridge';
+import { confirmDeletePreset, confirmReplacePresetLibrary, getDesktopDownloadsDirectory, isDesktopShell, openDirectory, openImageFile, openDroppedFiles, openImageFolder, readDroppedFiles, openInExternalEditor, openMultipleImageFiles, openPresetBackupFile, openPresetFile, saveExportBlob, savePresetBackupFile, savePresetFile, saveToDirectory } from './fileBridge';
 import { NativeExportFile } from './nativeExport';
 
 describe('fileBridge', () => {
@@ -141,6 +141,24 @@ describe('fileBridge', () => {
       '/Users/tester/Desktop/Scans/roll-a/frame-01.tiff',
       '/Users/tester/Desktop/Scans/roll-a/frame-02.jpg',
     ]);
+  });
+
+  it('opens the scans inside a dropped folder, next to dropped files', async () => {
+    coreState.isTauri.mockReturnValue(true);
+    fsState.listImages.mockResolvedValue(['/scans/roll/a.tiff', '/scans/roll/b.nef']);
+    fsState.stat.mockResolvedValue(3);
+    const result = await openDroppedFiles(['/scans/one.jpg', '/scans/roll']);
+    expect(fsState.listImages).toHaveBeenCalledExactlyOnceWith('/scans/roll');
+    expect(result.map((entry) => entry.path)).toEqual(['/scans/one.jpg', '/scans/roll/a.tiff', '/scans/roll/b.nef']);
+  });
+
+  it('reads a folder dropped in the browser and leaves out other files', async () => {
+    const entry = (name: string) => ({ name, isFile: true, isDirectory: false, file: (done: (file: File) => void) => done(new File(['x'], name)) });
+    const batches = [[entry('b.tiff'), entry('.DS_Store'), entry('notes.txt')], [entry('c.jpg')], []];
+    const folder = { name: 'roll', isFile: false, isDirectory: true, createReader: () => ({ readEntries: (done: (list: unknown[]) => void) => done(batches.shift()!) }) };
+    const data = { items: [{ webkitGetAsEntry: () => folder }], files: [] } as unknown as DataTransfer;
+    const files = await readDroppedFiles(data, (file) => !file.name.endsWith('.txt'));
+    expect(files.map((file) => file.name)).toEqual(['b.tiff', 'c.jpg']);
   });
 
   it('opens multiple scans from one desktop dialog without reading them up front', async () => {

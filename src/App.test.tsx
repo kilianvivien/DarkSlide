@@ -577,6 +577,8 @@ vi.mock('./utils/fileBridge', () => ({
   isDesktopShell: fileBridgeState.isDesktopShell,
   openImageFile: fileBridgeState.openImageFile,
   openImageFileByPath: fileBridgeState.openImageFileByPath,
+  openDroppedFiles: async (paths: string[]) => Promise.all(paths.map((path) => fileBridgeState.openImageFileByPath(path))),
+  readDroppedFiles: async (data: DataTransfer) => Array.from(data.files),
   openImageFolder: fileBridgeState.openImageFolder,
   openMultipleImageFiles: fileBridgeState.openMultipleImageFiles,
   openPresetBackupFile: fileBridgeState.openPresetBackupFile,
@@ -1466,7 +1468,8 @@ describe('App import and preview pipeline', () => {
       };
     };
     expect(latestRenderCall.settings.filmBaseSample).toBeNull();
-    expect(latestRenderCall.settings.rotation).toBe(0);
+    // A portrait scan stays upright with another look.
+    expect(latestRenderCall.settings.rotation).toBe(90);
 
     const renderCallsAfterGeneric = workerState.render.mock.calls.length;
     fireEvent.click(within(openProfiles()).getByRole('button', { name: 'Raw Import Result' }));
@@ -4118,6 +4121,14 @@ describe('App import and preview pipeline', () => {
       documentId: expect.any(String),
       mode: 'both',
     });
+
+    // The choice holds for the next scan, and going back does not search again.
+    await uploadFile(createFile('next-scan.tiff', 'image/tiff'));
+    await flushMicrotasks();
+    await act(async () => { vi.runOnlyPendingTimers(); });
+    await flushMicrotasks();
+    expect(workerState.detectDust).toHaveBeenCalledTimes(2);
+    expect(workerState.detectDust.mock.calls[1]?.[0].documentId).not.toBe(workerState.detectDust.mock.calls[0]?.[0].documentId);
   });
 
   it('falls back to a plain 2d context when WebKit rejects willReadFrequently', async () => {

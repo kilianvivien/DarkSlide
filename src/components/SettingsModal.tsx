@@ -404,7 +404,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const qualityPct = Math.round(exportOptions.quality * 100);
-  const showQuality = exportOptions.format !== 'image/png';
+  const showQuality = exportOptions.format === 'image/jpeg' || exportOptions.format === 'image/webp';
 
   const openNewLightSourceForm = () => {
     setLsDraftName('');
@@ -617,7 +617,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <div>
                             <p className="text-[13px] font-semibold text-zinc-100">Memory Usage</p>
                             <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">
-                              How many open images stay ready at full size, about 300 MB each for a 24 MP scan. The others stay open with their edits and load again when you go back to them.
+                              How many open images stay loaded. The others keep their edits and a small picture, and load again when you go back to them. {isDesktopShell() ? 'A 24 MP TIFF or JPEG takes about 300 MB. Most RAW files take much less, because their full pixels share one fixed cache.' : 'A 24 MP scan takes about 300 MB.'}
                             </p>
                           </div>
                           <div className="flex flex-wrap gap-2">
@@ -793,6 +793,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </div>
                         )}
 
+                        {isDesktopShell() ? <>
                         {/* External Editor */}
                         <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
                           <div>
@@ -831,7 +832,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             {([
                               ['editor', 'Editor'],
                               ['quick', 'Quick Export'],
-                              ['batch', 'Batch'],
+                              ['batch', 'Convert Files'],
                               ['contact', 'Contact Sheet'],
                             ] as const).map(([key, label]) => (
                               <button
@@ -850,9 +851,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </div>
                           <p className="text-[12px] leading-relaxed text-zinc-500">
                             {folderTab === 'editor' && 'Where your photo is saved before opening in the external app.'}
-                            {folderTab === 'quick' && 'Where one-click quick exports are saved automatically.'}
-                            {folderTab === 'batch' && 'Where batch-processed images are saved by default.'}
-                            {folderTab === 'contact' && 'Where contact sheets are saved by default.'}
+                            {folderTab === 'quick' && 'Where one-click quick exports are saved. Without a folder, a save dialog opens each time.'}
+                            {folderTab === 'batch' && 'Where Convert Files saves its images. Without a folder, it asks when you start.'}
+                            {folderTab === 'contact' && 'Where contact sheets are saved. Without a folder, a save dialog opens each time.'}
                           </p>
                           {folderTab === 'editor' && (
                             <>
@@ -898,11 +899,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                       : 'border-accent-400/50 bg-accent-400/10 text-accent-100'
                                   }`}
                                 >
-                                  Use Downloads
+                                  Ask Each Time
                                 </button>
                               </div>
                               <p className="text-[11px] text-zinc-600 font-mono break-all">
-                                {batchOutputPath ?? 'Downloads'}
+                                {batchOutputPath ?? 'No default folder set'}
                               </p>
                             </>
                           )}
@@ -950,15 +951,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                       : 'border-accent-400/50 bg-accent-400/10 text-accent-100'
                                   }`}
                                 >
-                                  Use Downloads
+                                  Use Save Dialog
                                 </button>
                               </div>
                               <p className="text-[11px] text-zinc-600 font-mono break-all">
-                                {contactSheetOutputPath ?? 'Downloads'}
+                                {contactSheetOutputPath ?? 'No default folder set'}
                               </p>
                             </>
                           )}
                         </div>
+                        </> : (
+                          <p className="px-1 text-[12px] text-zinc-500">
+                            The desktop app can also open exports in another editor and save them to folders you choose.
+                          </p>
+                        )}
                       </div>
                     )}
 
@@ -984,7 +990,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <div className={`space-y-2 transition-opacity duration-150 ${notificationSettings.enabled ? 'opacity-100' : 'opacity-40 pointer-events-none'}`}>
                           {[
                             { key: 'exportComplete' as const, label: 'Single Exports', description: 'Notify when a single image is saved.' },
-                            { key: 'batchComplete' as const, label: 'Batch Exports', description: 'Notify when a batch run completes.' },
+                            { key: 'batchComplete' as const, label: 'Several Images', description: 'Notify when exported frames or converted files are all done.' },
                             { key: 'contactSheetComplete' as const, label: 'Contact Sheets', description: 'Notify when a contact sheet is saved.' },
                           ].map((item) => (
                             <div key={item.key} className="rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-3">
@@ -1013,14 +1019,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <div>
                             <p className="text-[13px] font-semibold text-zinc-100">Source Color Profile</p>
                             <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">
-                              How DarkSlide reads the colors in your scan. Auto works well for most images — only change this if colors look off.
+                              How DarkSlide reads the colors of the open image. Auto works well for most images — only change this if colors look off.
                             </p>
                           </div>
                           <div className="space-y-2">
                             <select
                               value={colorManagement.inputMode}
+                              disabled={!sourceMetadata}
+                              aria-label="Source color profile mode"
                               onChange={(e) => onColorManagementChange({ inputMode: e.target.value as ColorManagementSettings['inputMode'] })}
-                              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13px] text-zinc-200 outline-none focus:border-zinc-600"
+                              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13px] text-zinc-200 outline-none focus:border-zinc-600 disabled:opacity-40"
                             >
                               <option value="auto">Auto ({autoInputLabel})</option>
                               <option value="override">Manual Override</option>
@@ -1028,7 +1036,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             <select
                               value={colorManagement.inputProfileId}
                               onChange={(e) => onColorManagementChange({ inputMode: 'override', inputProfileId: e.target.value as ColorProfileId })}
-                              disabled={colorManagement.inputMode === 'auto'}
+                              disabled={!sourceMetadata || colorManagement.inputMode === 'auto'}
+                              aria-label="Source color profile"
                               className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13px] text-zinc-200 outline-none focus:border-zinc-600 disabled:opacity-40"
                             >
                               {COLOR_PROFILE_IDS.map((id) => (
@@ -1036,7 +1045,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               ))}
                             </select>
                             <p className={`text-[11px] leading-relaxed ${sourceMetadata?.unsupportedColorProfileName ? 'text-amber-300' : 'text-zinc-500'}`}>
-                              {colorManagementHelper}
+                              {sourceMetadata ? colorManagementHelper : 'Open an image to choose its color profile.'}
                             </p>
                           </div>
                         </div>
@@ -1417,11 +1426,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         { label: 'Current path', value: getBackendModeLabel(d.backendMode), mono: false },
                       ];
                       const runtimeItems: DiagnosticCardItem[] = [
-                        { label: 'Worker docs', value: d.workerMemory?.documentCount ?? '—', mono: true },
+                        { label: 'Loaded images', value: d.workerMemory?.documentCount ?? '—', mono: true },
                         { label: 'Preview canvases', value: d.workerMemory?.totalPreviewCanvases ?? '—', mono: true },
                         { label: 'Tile jobs', value: d.workerMemory?.tileJobCount ?? '—', mono: true },
                         { label: 'Cancelled jobs', value: d.workerMemory?.cancelledJobCount ?? '—', mono: true },
-                        { label: 'Est. memory', value: formatBytes(d.workerMemory?.estimatedMemoryBytes ?? null), mono: true },
+                        { label: 'Est. image memory', value: formatBytes(d.workerMemory?.estimatedMemoryBytes ?? null), mono: true },
                         { label: 'Blob URLs', value: d.activeBlobUrlCount ?? '—', mono: true },
                         { label: 'Oldest blob age', value: formatAgeMs(d.oldestActiveBlobUrlAgeMs), mono: true },
                       ];

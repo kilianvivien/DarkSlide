@@ -171,9 +171,9 @@ export interface DensityBalance {
   scaleR: number;
   scaleG: number;
   scaleB: number;
-  // 'camera-measured': measured on a RAW camera scan, which is inverted in the
-  // sensor's native RGB where the stock presets (tuned on matrixed RGB) over-
-  // correct. A trustworthy one takes precedence over a stock preset.
+  // 'camera-measured': measured on this scan, and trusted over a stock preset.
+  // 'auto-histogram' is a measurement that only fills in without a preset, as
+  // 1.3 did for TIFF and JPEG.
   source: 'auto-histogram' | 'camera-measured' | 'film-stock-preset' | 'manual' | 'clamp-rejected';
   // Measured only: density offsets (red, blue) that line each channel's thin
   // end up with green after scaling, relative to the base it was measured on.
@@ -553,7 +553,7 @@ export interface WorkspaceDocument {
   rollMatch?: { analysis: ConversionAnalysis; startupTone: StartupTone | null; toneRange: ToneRange | null } | null;
   // Set when a 1.3 edit was reopened: its own analysis and today's, so the
   // user can switch between the two.
-  conversionUpdate?: { saved: ConversionAnalysis; current: ConversionAnalysis; active: 'saved' | 'current' } | null;
+  conversionUpdate?: { saved: ConversionAnalysis; current: ConversionAnalysis; active: 'saved' | 'current'; savedGains?: Pick<ConversionSettings, 'redBalance' | 'greenBalance' | 'blueBalance'> } | null;
   lightSourceId?: string | null;
   cropSource?: CropSource | null;
   rawImportProfile?: FilmProfile | null;

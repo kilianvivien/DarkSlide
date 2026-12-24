@@ -11,6 +11,7 @@ import {
   openDirectory,
   openImageFolder,
   openMultipleImageFiles,
+  readDroppedFiles,
   openInExternalEditor,
   saveExportBlob,
   saveExportBlobDetailed,
@@ -1524,9 +1525,9 @@ export function useWorkspaceCommands({
 
   const handleDrop = useCallback(async (event: React.DragEvent<HTMLDivElement>) => {
     event.preventDefault();
-    const files = Array.from(event.dataTransfer.files ?? []);
+    const files = await readDroppedFiles(event.dataTransfer, (file) => isSupportedFile(file) || isRawFile(file));
     await importFiles(files.map((file) => ({ file, path: getNativePathFromFile(file) })));
-  }, [importFiles]);
+  }, [importFiles, isRawFile, isSupportedFile]);
 
   const handleSelectTab = useCallback((tabId: string) => {
     setActiveTabId(tabId);
@@ -1550,6 +1551,7 @@ export function useWorkspaceCommands({
 
   return {
     importFile,
+    importFiles,
     handleSettingsChange,
     handleLabStyleChange,
     handleSidebarTabChange,

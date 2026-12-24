@@ -32,7 +32,7 @@ interface ExportFramesControlProps {
 
 /**
  * The Export panel's main action. Every frame is exported with its own look;
- * the panel's format, size and colour settings apply to all of them.
+ * the panel's format, quality and color settings apply to all of them.
  */
 export const ExportFramesControl = memo(function ExportFramesControl({
   failures = [],
@@ -145,7 +145,7 @@ export const ExportFramesControl = memo(function ExportFramesControl({
       )}
       {scope !== 'current' && !progress && (
         <p className="text-[10px] leading-relaxed text-zinc-500">
-          Each frame keeps its own look and file name; the Custom Export format, size and colour settings apply to all of them.
+          Each frame keeps its own look and file name; the Custom Export format, quality and color settings apply to all of them.
         </p>
       )}
     </section>

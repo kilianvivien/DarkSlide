@@ -20,6 +20,7 @@ import {
   DEFAULT_EXPORT_OPTIONS,
   FILM_PROFILES,
   MAX_FILE_SIZE_BYTES,
+  resolveDustRemovalSettings,
   resolveLightSourceIdForProfile,
   getCurrentLabStyleId,
 } from '../constants';
@@ -27,8 +28,9 @@ import { appendDiagnostic } from '../utils/diagnostics';
 import { pushToast } from '../utils/toastStore';
 import { addRecentFile } from '../utils/recentFilesStore';
 import { getFileExtension, sanitizeFilenameBase } from '../utils/imagePipeline';
-import { refitTone, withCameraRawChannelGains, withStartupTone } from '../utils/presetRecipe';
+import { refitTone, withNeutralChannelGains, withStartupTone } from '../utils/presetRecipe';
 import { AUTO_APPLY_NONE_PRESET_ID, loadPreferences } from '../utils/preferenceStore';
+import { loadAutoDust } from '../utils/autoDustStore';
 import { confirmRestoreSidecar, isDesktopShell, openImageFileByPath, readSidecars } from '../utils/fileBridge';
 import {
   buildRawInitialSettings,
@@ -402,7 +404,7 @@ export function useFileImport({
           const estimatedFilmBase = estimatedFilmBaseEstimate?.sample
             ?? decoded.estimatedFilmBaseSample
             ?? null;
-          const rawStartupSettings = withCameraRawChannelGains(createDefaultSettings(buildRawInitialSettings(
+          const rawStartupSettings = withNeutralChannelGains(createDefaultSettings(buildRawInitialSettings(
             rawStartupProfile.defaultSettings,
             [],
             rawResult.width,
@@ -414,7 +416,7 @@ export function useFileImport({
             Object.assign(rawStartupSettings, refitTone({ ...rawStartupSettings, fittedTone: rawStartupSettings.fittedTone ?? { exposure: 0, blackPoint: 0 } }, decoded.startupTone));
           }
           if (preferredImportProfile) {
-            const preferredSettings = withCameraRawChannelGains(
+            const preferredSettings = withNeutralChannelGains(
               createDefaultSettings(structuredClone(activeImportProfile.defaultSettings)),
               activeImportProfile,
             );
@@ -522,6 +524,9 @@ export function useFileImport({
             ...initialSettings,
             rotation: rotationFromMetadata,
           };
+        }
+        if (decoded.estimatedDensityBalance && decoded.estimatedDensityBalance.source !== 'auto-histogram') {
+          initialSettings = withNeutralChannelGains(initialSettings, activeImportProfile);
         }
         initialSettings = withStartupTone(initialSettings, activeImportProfile, decoded.startupTone);
       }
@@ -665,6 +670,12 @@ export function useFileImport({
           estimatedFilmBase: saved.edit.estimatedFilmBase,
           estimatedDensityBalance: saved.edit.estimatedDensityBalance ?? null,
         });
+      }
+      if (!activeSidecar && loadAutoDust()) {
+        nextDocument.settings = {
+          ...nextDocument.settings,
+          dustRemoval: { ...resolveDustRemovalSettings(nextDocument.settings.dustRemoval), autoEnabled: true },
+        };
       }
       const openedDocument = saved ? applySavedEdit(nextDocument, saved.edit) : nextDocument;
       tabsApi.replaceDocument(documentId, openedDocument);

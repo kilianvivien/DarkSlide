@@ -1,5 +1,6 @@
 import { fireEvent, render } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { useModalA11y } from './useModalA11y';
 import { ShortcutMap, useKeyboardShortcuts } from './useKeyboardShortcuts';
 
 function ShortcutHarness({ shortcuts }: { shortcuts: ShortcutMap }) {
@@ -71,5 +72,35 @@ describe('useKeyboardShortcuts and focused controls', () => {
     expect(handler).not.toHaveBeenCalled();
     fireEvent.keyDown(window, { key: 'ArrowRight' });
     expect(handler).toHaveBeenCalledOnce();
+  });
+});
+
+describe('useKeyboardShortcuts with dialogs and other keyboards', () => {
+  function DialogHarness({ open, handler, inDialogs }: { open: boolean; handler: () => void; inDialogs?: boolean }) {
+    useModalA11y(open, () => undefined);
+    useKeyboardShortcuts({ shortcuts: { tool: { key: 'p', handler, inDialogs } } });
+    return null;
+  }
+
+  it('waits while a dialog is open, unless the shortcut belongs there', () => {
+    const handler = vi.fn();
+    const { rerender } = render(<DialogHarness open handler={handler} />);
+    fireEvent.keyDown(window, { key: 'p' });
+    expect(handler).not.toHaveBeenCalled();
+    rerender(<DialogHarness open inDialogs handler={handler} />);
+    fireEvent.keyDown(window, { key: 'p' });
+    rerender(<DialogHarness open={false} handler={handler} />);
+    fireEvent.keyDown(window, { key: 'p' });
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('finds digits and brackets by their place on the keyboard', () => {
+    const digit = vi.fn();
+    const bracket = vi.fn();
+    render(<ShortcutHarness shortcuts={{ digit: { key: '1', handler: digit }, bracket: { key: '[', handler: bracket } }} />);
+    fireEvent.keyDown(window, { key: '&', code: 'Digit1' });
+    fireEvent.keyDown(window, { key: '^', code: 'BracketLeft' });
+    expect(digit).toHaveBeenCalledOnce();
+    expect(bracket).toHaveBeenCalledOnce();
   });
 });

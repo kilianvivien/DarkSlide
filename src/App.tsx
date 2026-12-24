@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Analytics } from '@vercel/analytics/react';
 import { DEFAULT_DUST_REMOVAL, DEFAULT_EXPORT_OPTIONS, DEFAULT_NOTIFICATION_SETTINGS, FILM_PROFILES, getCurrentLabStyleId, LAB_STYLE_PROFILES, LIGHT_SOURCE_PROFILES, resolveLabStyle, resolveDustRemovalSettings } from './constants';
-import { DustAnswers, withAnswers, withDetectedMarks, withMarks } from './utils/dustReview';
+import { DustAnswers, withAnswers, withMarks } from './utils/dustReview';
 import { useEvent } from './hooks/useEvent';
 import { AppShell } from './components/AppShell';
 import { RollInfoModal } from './components/RollInfoModal';
@@ -11,6 +11,7 @@ import { APP_VERSION_LABEL } from './appVersion';
 import { ColorMatrix, ConversionSettings, CropTab, DocumentHistoryEntry, EditorTool, ExportOptions, FilmProfile, HistogramMode, InputProfileSpec, InteractionQuality, MaskTuning, NotificationSettings, PointPickerMode, RenderBackendDiagnostics, Roll, TonalCharacter, WorkspaceDocument } from './types';
 import { useCustomPresets } from './hooks/useCustomPresets';
 import { useAppShortcuts } from './hooks/useAppShortcuts';
+import { isModalOpen } from './hooks/useModalA11y';
 import { useDocumentTabs } from './hooks/useDocumentTabs';
 import { isEditorTool } from './components/ToolRail';
 import { useRenderQueue } from './hooks/useRenderQueue';
@@ -23,7 +24,7 @@ import { useSessionRecovery } from './hooks/useSessionRecovery';
 import { MissingScansModal } from './components/MissingScansModal';
 import { isUpdateOffered, updateDownloadPercent, useAutoUpdate } from './hooks/useAutoUpdate';
 import { appendDiagnostic } from './utils/diagnostics';
-import { confirmDeleteRoll, confirmFilmBaseReanalysis, confirmIncludeManualCrops, confirmOverwriteAutoAdjust, confirmReplacePresetLibrary, confirmRestartForUpdate, confirmSyncFilmBase, confirmSyncSettings, isDesktopShell, openImageFileByPath, openPresetBackupFile, promptText, registerBeforeUnloadGuard, savePresetBackupFile } from './utils/fileBridge';
+import { confirmDeleteRoll, confirmFilmBaseReanalysis, confirmIncludeManualCrops, confirmOverwriteAutoAdjust, confirmReplacePresetLibrary, confirmRestartForUpdate, confirmSyncFilmBase, confirmSyncSettings, isDesktopShell, openDroppedFiles, openImageFileByPath, openPresetBackupFile, promptText, registerBeforeUnloadGuard, savePresetBackupFile } from './utils/fileBridge';
 import { AUTO_APPLY_NONE_PRESET_ID, loadPreferences, savePreferences, UserPreferences } from './utils/preferenceStore';
 import { ImageWorkerClient } from './utils/imageWorkerClient';
 import { cubeLutSignature } from './utils/cubeLut';
@@ -40,8 +41,10 @@ import { BlockingOverlayState, createDocumentColorManagement, formatError, getCa
 import { loadMaxResidentDocs, MaxResidentDocs } from './utils/residentDocsStore';
 import { createFromCurrentSettings, loadQuickExportPresets, saveQuickExportPresets } from './utils/quickExportStore';
 import { usesColorChannelPipeline } from './utils/pipelineIntent';
-import { refitTone, resolveDocumentProfile, resolveProfileApplication } from './utils/presetRecipe';
+import { refitTone, resolveDocumentProfile, resolveProfileApplication, switchConversion } from './utils/presetRecipe';
 import { useFilmstrip } from './hooks/useFilmstrip';
+import { useDustDetection } from './hooks/useDustDetection';
+import { saveAutoDust } from './utils/autoDustStore';
 import { useFrameExport } from './hooks/useFrameExport';
 import { useContactSheet } from './hooks/useContactSheet';
 import { normalizeExportOptions } from './utils/exportOptions';
@@ -129,7 +132,6 @@ export default function App() {
   const [previewProfileId, setPreviewProfileId] = useState<string | null>(null);
   const [dustBrushActive, setDustBrushActive] = useState(false);
   const [selectedDustMarkId, setSelectedDustMarkId] = useState<string | null>(null);
-  const [isDetectingDust, setIsDetectingDust] = useState(false);
   const [cropTab, setCropTab] = useState<CropTab>(() => initialPreferences?.cropTab ?? 'Film');
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showBatchModal, setShowBatchModal] = useState(false);
@@ -1914,6 +1916,7 @@ export default function App() {
 
   const {
     importFile,
+    importFiles,
     handleSettingsChange,
     handleLabStyleChange,
     handleSidebarTabChange,
@@ -2081,6 +2084,11 @@ export default function App() {
     void import('@tauri-apps/api/webview')
       .then(({ getCurrentWebview }) => getCurrentWebview().onDragDropEvent((event) => {
         const payload = event.payload;
+        // An open dialog takes its own drops or none.
+        if (isModalOpen()) {
+          setIsDragActive(false);
+          return;
+        }
         if (payload.type === 'enter' || payload.type === 'over') {
           setIsDragActive(true);
           return;
@@ -2092,26 +2100,15 @@ export default function App() {
 
         setIsDragActive(false);
         void (async () => {
-          const openedIds: string[] = [];
-          for (const [index, path] of payload.paths.entries()) {
-            try {
-              const result = await openImageFileByPath(path);
-              if (result) {
-                const id = await importFile(result.file, result.path, result.size, payload.paths.length > 1 ? { index, total: payload.paths.length } : undefined);
-                if (id) openedIds.push(id);
-              }
-            } catch (dropError) {
-              const message = formatError(dropError, { preservePrefix: true });
-              appendDiagnostic({
-                level: 'error',
-                code: 'DROP_IMPORT_FAILED',
-                message,
-                context: { path },
-              });
-              setError(`Could not import dropped file. ${message}`);
-            }
+          try {
+            const dropped = await openDroppedFiles(payload.paths);
+            if (dropped.length === 0) setError('There are no scans in this folder.');
+            await importFiles(dropped);
+          } catch (dropError) {
+            const message = formatError(dropError, { preservePrefix: true });
+            appendDiagnostic({ level: 'error', code: 'DROP_IMPORT_FAILED', message, context: { paths: payload.paths.length } });
+            setError(`Could not import dropped file. ${message}`);
           }
-          if (payload.paths.length > 1) await matchOpenedFrames(openedIds);
         })();
       }))
       .then((stopListening) => {
@@ -2133,7 +2130,7 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [importFile, usesNativeFileDialogs, matchOpenedFrames]);
+  }, [importFiles, usesNativeFileDialogs]);
 
   useEffect(() => {
     convertToBlackAndWhiteActionRef.current = (documentId: string) => {
@@ -2280,10 +2277,13 @@ export default function App() {
   }, []);
 
   const handleDustRemovalChange = useCallback((dustRemoval: ConversionSettings['dustRemoval']) => {
+    // The choice also holds for the scans opened next.
+    const enabled = dustRemoval?.autoEnabled ?? false;
+    if (enabled !== (documentState?.settings.dustRemoval?.autoEnabled ?? false)) saveAutoDust(enabled);
     handleSettingsChange({
       dustRemoval: resolveDustRemovalSettings(dustRemoval ?? DEFAULT_DUST_REMOVAL),
     });
-  }, [handleSettingsChange]);
+  }, [documentState?.settings.dustRemoval?.autoEnabled, handleSettingsChange]);
 
   const handleDustOverlayChange = useCallback((marks: NonNullable<ConversionSettings['dustRemoval']>['marks']) => {
     const resolvedDustRemoval = resolveDustRemovalSettings(documentState?.settings.dustRemoval ?? DEFAULT_DUST_REMOVAL);
@@ -2496,7 +2496,7 @@ export default function App() {
           estimatedFilmBase: applied.estimatedFilmBase,
           estimatedDensityBalance: applied.estimatedDensityBalance,
           estimatedFlare: analysis.flare,
-          conversionUpdate: { ...update, active },
+          ...switchConversion(tab.document, activeProfile, active),
           dirty: true,
         },
       }));
@@ -2504,7 +2504,7 @@ export default function App() {
     } catch (updateError) {
       setError(`Could not switch the conversion. ${formatError(updateError)}`);
     }
-  }, [documentState, setError, updateTabById]);
+  }, [activeProfile, documentState, setError, updateTabById]);
 
   const handleToggleDustBrush = useCallback(() => {
     handleDustBrushActiveChange(!dustBrushActive);
@@ -2562,39 +2562,16 @@ export default function App() {
     });
   }, [documentState, handleSettingsChange, pushHistoryEntry, selectedDustMarkId]);
 
-  const handleDetectDust = useCallback(async () => {
-    const worker = workerClientRef.current;
-    if (!worker || !documentState || isDetectingDust) {
-      return;
-    }
-
-    const dustRemoval = resolveDustRemovalSettings(documentState.settings.dustRemoval ?? DEFAULT_DUST_REMOVAL);
-    setIsDetectingDust(true);
-    try {
-      const detectedMarks = await worker.detectDust(
-        {
-          documentId: documentState.id,
-          settings: documentState.settings,
-          filmType: activeProfile.filmType,
-          sensitivity: dustRemoval.autoSensitivity,
-          maxRadius: dustRemoval.autoMaxRadius,
-          mode: dustRemoval.autoDetectMode,
-        },
-      );
-      const latestDocument = tabsRef.current.find((tab) => tab.id === documentState.id)?.document ?? null;
-      if (!latestDocument) {
-        return;
-      }
-
-      const latestDustRemoval = resolveDustRemovalSettings(latestDocument.settings.dustRemoval ?? DEFAULT_DUST_REMOVAL);
-      pushHistoryEntry(createDocumentHistoryEntry(latestDocument));
-      handleSettingsChange({ dustRemoval: withDetectedMarks(latestDustRemoval, detectedMarks) });
-    } catch (error) {
-      showTransientNotice(formatError(error));
-    } finally {
-      setIsDetectingDust(false);
-    }
-  }, [activeProfile.filmType, documentState, handleSettingsChange, isDetectingDust, pushHistoryEntry, showTransientNotice, tabsRef]);
+  const getDocumentFilmType = useCallback((document: WorkspaceDocument) => (
+    resolveDocumentProfile(document, profilesById, fallbackProfile).filmType
+  ), [fallbackProfile, profilesById]);
+  const recordUndoStep = useCallback((document: WorkspaceDocument) => {
+    pushHistoryEntry(createDocumentHistoryEntry(document));
+  }, [pushHistoryEntry]);
+  const { detectNow: handleDetectDust, isDetecting: isDetectingDust, withAutoDust } = useDustDetection({
+    tabsRef, workerClientRef, activeDocument: documentState, getFilmType: getDocumentFilmType, updateTabById,
+    recordUndoStep, showNotice: showTransientNotice,
+  });
 
   const loadDustCrops = useEvent((markId: string) => {
     const worker = workerClientRef.current;
@@ -2631,35 +2608,6 @@ export default function App() {
       dustRemoval: withAnswers(resolveDustRemovalSettings(documentState.settings.dustRemoval ?? DEFAULT_DUST_REMOVAL), answers),
     });
   });
-
-  const lastAutoDustDetectionKeyRef = useRef<string | null>(null);
-  useEffect(() => {
-    const dustRemoval = documentState?.settings.dustRemoval;
-    if (!documentState || !dustRemoval?.autoEnabled) {
-      lastAutoDustDetectionKeyRef.current = null;
-      return;
-    }
-
-    const key = [
-      documentState.id,
-      dustRemoval.autoDetectMode,
-      dustRemoval.autoSensitivity,
-      dustRemoval.autoMaxRadius,
-    ].join(':');
-
-    if (lastAutoDustDetectionKeyRef.current === null) {
-      lastAutoDustDetectionKeyRef.current = key;
-      void handleDetectDust();
-      return;
-    }
-
-    if (lastAutoDustDetectionKeyRef.current === key) {
-      return;
-    }
-
-    lastAutoDustDetectionKeyRef.current = key;
-    void handleDetectDust();
-  }, [documentState, handleDetectDust]);
 
   useEffect(() => {
     const marks = documentState?.settings.dustRemoval?.marks ?? [];
@@ -3010,7 +2958,7 @@ export default function App() {
     retryableFrames, handleRetryFailedFrames, handleCancelFrameExport,
   } = useFrameExport({
     tabs, tabsRef, activeTabId, selectedIds: filmstripSelection.ids, workerClientRef, usesNativeFileDialogs,
-    getDocumentLook, setIsRunningSelectionAction, showTransientNotice,
+    getDocumentLook, setIsRunningSelectionAction, showTransientNotice, notificationSettings, withAutoDust,
   });
 
   const handleContactSheetSaved = useCallback((message: string) => showTransientNotice(message, 'success'), [showTransientNotice]);
@@ -3094,6 +3042,7 @@ export default function App() {
     isCropOverlayVisible,
     dustBrushActive,
     usesNativeFileDialogs,
+    showSettingsModal,
     setShowSettingsModal,
     setIsSpaceHeld,
     onUndo: handleUndo,
@@ -3293,7 +3242,7 @@ export default function App() {
       onRedetectFrame={handleRedetectFrame}
       onCropDone={handleCropDone}
       onResetCrop={handleResetCrop}
-      onDetectDust={() => { void handleDetectDust(); }}
+      onDetectDust={handleDetectDust}
       onReviewDust={(inspect = false) => documentState && setDustReview({ documentId: documentState.id, inspect })}
       onDustBrushActiveChange={handleDustBrushActiveChange}
       onSelectedDustMarkIdChange={setSelectedDustMarkId}

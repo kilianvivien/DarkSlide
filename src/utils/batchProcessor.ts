@@ -23,7 +23,7 @@ export interface BatchJobEntry {
   status: 'pending' | 'processing' | 'done' | 'error';
   errorMessage?: string;
   progress?: number;
-  /** Position used by {n} in file names. Kept so a retried file gets the same number. */
+  /** Position used by {index} in file names. Kept so a retried file gets the same number. */
   sequence?: number;
   histogram?: HistogramData | null;
   detectedFrame?: {
@@ -52,11 +52,17 @@ export interface BatchRunOptions {
   autoMode?: 'off' | 'per-image' | 'first-frame';
 }
 
+function formatLocalDate(date: Date) {
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((part) => String(part).padStart(2, '0')).join('-');
+}
+
 function applyNamingTemplate(filename: string, template: string, sequence: number, format: ExportOptions['format']) {
   const originalBase = filename.replace(/\.[^.]+$/, '');
   const renderedBase = sanitizeFilenameBase(
     template
       .replaceAll('{original}', originalBase)
+      .replaceAll('{date}', formatLocalDate(new Date()))
+      .replaceAll('{index}', String(sequence))
       .replaceAll('{n}', String(sequence)),
   );
 

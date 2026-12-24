@@ -32,12 +32,13 @@ export function withMarks(dustRemoval: DustRemovalSettings, marks: DustMark[]): 
   return { ...dustRemoval, marks, ...(removed.length > 0 ? { dismissed: [...(dustRemoval.dismissed ?? []), ...removed] } : {}) };
 }
 
-// Answers from the review, by mark: true is dust, false is not.
+// Answers from the review, by mark: true is dust, false is not. Looking at
+// finished repairs only ever answers false, which takes the repair back.
 export type DustAnswers = Record<string, boolean>;
 
 export function withAnswers(dustRemoval: DustRemovalSettings, answers: DustAnswers): DustRemovalSettings {
   const marks = dustRemoval.marks
-    .filter((mark) => !(mark.review && answers[mark.id] === false))
+    .filter((mark) => !(mark.source === 'auto' && answers[mark.id] === false))
     .map((mark) => (mark.review && answers[mark.id] ? acceptMark(mark) : mark));
   return withMarks(dustRemoval, marks);
 }

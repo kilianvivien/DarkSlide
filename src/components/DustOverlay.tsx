@@ -11,11 +11,18 @@ interface DustOverlayProps {
   marks: DustMark[];
   manualBrushRadiusPx: number;
   selectedMarkId: string | null;
+  /** Scale the preview is drawn at. Lines are counter-scaled so they keep their on-screen width. */
+  displayScale?: number;
   onSelectedMarkIdChange: (markId: string | null) => void;
   onChange: (marks: DustMark[]) => void;
   onInteractionStart?: () => void;
   onInteractionEnd?: () => void;
 }
+
+// Shares of the picture's diagonal, so that small marks can be seen and clicked.
+const MIN_REVIEW_RADIUS = 0.006;
+const MIN_REPAIRED_RADIUS = 0.004;
+const LOCATOR_SIZE_PX = 14;
 
 type DragState =
   | { mode: 'paint' }
@@ -41,26 +48,28 @@ function distancePointToSegment(
   return Math.hypot(pointX - projX, pointY - projY);
 }
 
-function distancePointToPath(point: { x: number; y: number }, mark: PathDustMark) {
+type Point = { x: number; y: number };
+
+function distancePointToPath(point: Point, points: Point[]) {
   let bestDistance = Number.POSITIVE_INFINITY;
-  for (let index = 1; index < mark.points.length; index += 1) {
+  for (let index = 1; index < points.length; index += 1) {
     bestDistance = Math.min(
       bestDistance,
       distancePointToSegment(
         point.x,
         point.y,
-        mark.points[index - 1].x,
-        mark.points[index - 1].y,
-        mark.points[index].x,
-        mark.points[index].y,
+        points[index - 1].x,
+        points[index - 1].y,
+        points[index].x,
+        points[index].y,
       ),
     );
   }
   return bestDistance;
 }
 
-function buildPath(mark: PathDustMark) {
-  return mark.points.map((point) => `${point.x},${point.y}`).join(' ');
+function buildPath(mark: PathDustMark, width: number, height: number) {
+  return mark.points.map((point) => `${point.x * width},${point.y * height}`).join(' ');
 }
 
 export const DustOverlay = memo(function DustOverlay({
@@ -71,6 +80,7 @@ export const DustOverlay = memo(function DustOverlay({
   marks,
   manualBrushRadiusPx,
   selectedMarkId,
+  displayScale = 1,
   onSelectedMarkIdChange,
   onChange,
   onInteractionStart,
@@ -81,7 +91,7 @@ export const DustOverlay = memo(function DustOverlay({
   const frameRequestRef = useRef<number | null>(null);
   const dragStateRef = useRef<DragState | null>(null);
   const lastPaintPointRef = useRef<{ x: number; y: number } | null>(null);
-  const [hoverPoint, setHoverPoint] = useState<{ x: number; y: number } | null>(null);
+  const [hoverPoint, setHoverPoint] = useState<{ x: number; y: number; frameWidth: number } | null>(null);
   const [hoveredMarkId, setHoveredMarkId] = useState<string | null>(null);
   const transformedMarks = useMemo(
     () => projectDustMarksToTransformedSpace(marks, settings, sourceWidth, sourceHeight),
@@ -91,7 +101,14 @@ export const DustOverlay = memo(function DustOverlay({
     () => getDustGeometry(settings, sourceWidth, sourceHeight),
     [settings, sourceHeight, sourceWidth],
   );
-  const currentBrushRadius = manualBrushRadiusPx / geometry.transformedDiagonal;
+  const { cropBounds, transformedDiagonal } = geometry;
+  const currentBrushRadius = manualBrushRadiusPx / transformedDiagonal;
+  const uiScale = 1 / Math.max(displayScale, 0.01);
+  // Radii are shares of the diagonal, so distances have to be measured the same way.
+  const toDiagonal = useCallback((point: Point) => ({
+    x: (point.x * cropBounds.width) / transformedDiagonal,
+    y: (point.y * cropBounds.height) / transformedDiagonal,
+  }), [cropBounds.height, cropBounds.width, transformedDiagonal]);
 
   const flushPending = useCallback(() => {
     if (frameRequestRef.current !== null) {
@@ -139,6 +156,7 @@ export const DustOverlay = memo(function DustOverlay({
     return {
       x: Math.min(1, Math.max(0, (clientX - rect.left) / rect.width)),
       y: Math.min(1, Math.max(0, (clientY - rect.top) / rect.height)),
+      frameWidth: rect.width,
     };
   }, []);
 
@@ -149,12 +167,15 @@ export const DustOverlay = memo(function DustOverlay({
   const findMarkAtPoint = useCallback((point: { x: number; y: number }) => {
     let bestMatch: { mark: DustMark; score: number } | null = null;
 
+    const target = toDiagonal(point);
     for (const mark of getLatestTransformedMarks()) {
+      const centre = mark.kind === 'path' ? null : toDiagonal({ x: mark.cx, y: mark.cy });
       const distance = mark.kind === 'path'
-        ? distancePointToPath(point, mark)
-        : Math.hypot(point.x - mark.cx, point.y - mark.cy);
-      // Suggestions are small and meant to be clicked.
-      const effectiveRadius = Math.max(mark.radius * (mark.kind === 'path' ? 1.2 : 1), mark.review ? 0.006 : 0);
+        ? distancePointToPath(target, mark.points.map(toDiagonal))
+        : Math.hypot(target.x - centre!.x, target.y - centre!.y);
+      // Automatic marks are small and meant to be clicked.
+      const smallest = mark.review ? MIN_REVIEW_RADIUS : mark.source === 'auto' ? MIN_REPAIRED_RADIUS : 0;
+      const effectiveRadius = Math.max(mark.radius * (mark.kind === 'path' ? 1.2 : 1), smallest);
       const score = distance / Math.max(effectiveRadius, 0.001);
       if (score > 1) {
         continue;
@@ -165,13 +186,14 @@ export const DustOverlay = memo(function DustOverlay({
     }
 
     return bestMatch?.mark ?? null;
-  }, [getLatestTransformedMarks]);
+  }, [getLatestTransformedMarks, toDiagonal]);
 
   const upsertManualMarkAtPoint = useCallback((point: { x: number; y: number }) => {
     const lastPaintPoint = lastPaintPointRef.current;
     const minSpacing = Math.max(currentBrushRadius * 0.28, 0.0015);
-    if (lastPaintPoint && Math.hypot(point.x - lastPaintPoint.x, point.y - lastPaintPoint.y) < minSpacing) {
-      return;
+    if (lastPaintPoint) {
+      const [from, to] = [toDiagonal(lastPaintPoint), toDiagonal(point)];
+      if (Math.hypot(to.x - from.x, to.y - from.y) < minSpacing) return;
     }
 
     const nextMark = projectDustMarkFromTransformedSpace({
@@ -185,10 +207,13 @@ export const DustOverlay = memo(function DustOverlay({
     lastPaintPointRef.current = point;
     onSelectedMarkIdChange(nextMark.id);
     mutateMarks((current) => [...current, nextMark]);
-  }, [currentBrushRadius, mutateMarks, onSelectedMarkIdChange, settings, sourceHeight, sourceWidth]);
+  }, [currentBrushRadius, mutateMarks, onSelectedMarkIdChange, settings, sourceHeight, sourceWidth, toDiagonal]);
 
   useEffect(() => {
+    // Only while dragging, which may leave the picture. The overlay follows the
+    // pointer itself otherwise.
     const handleMove = (event: MouseEvent) => {
+      if (!dragStateRef.current) return;
       const point = getNormalizedPoint(event.clientX, event.clientY);
       if (!point) {
         return;
@@ -260,7 +285,9 @@ export const DustOverlay = memo(function DustOverlay({
     }
 
     const hitMark = findMarkAtPoint(point);
-    if (hitMark) {
+    // The brush paints over a finished automatic repair as over anything else.
+    const paintsOver = brushActive && !event.altKey && hitMark?.source === 'auto' && !hitMark.review;
+    if (hitMark && !paintsOver) {
       onSelectedMarkIdChange(hitMark.source === 'manual' ? hitMark.id : null);
 
       if (event.altKey) {
@@ -353,81 +380,48 @@ export const DustOverlay = memo(function DustOverlay({
     >
       <svg
         className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
-        viewBox="0 0 1 1"
+        viewBox={`0 0 ${cropBounds.width} ${cropBounds.height}`}
         preserveAspectRatio="none"
       >
-        <defs>
-          <filter id="dust-shadow" x="-20%" y="-20%" width="140%" height="140%">
-            <feDropShadow dx="0" dy="0" stdDeviation="0.003" floodColor="rgba(0,0,0,0.6)" />
-          </filter>
-        </defs>
         {transformedMarks.map((mark) => {
-          if (mark.review) {
-            // Widths are screen pixels here. The halo leaves the mark visible.
-            const halo = {
-              fill: 'none',
-              stroke: mark.id === hoveredMarkId ? 'rgba(251,191,36,1)' : 'rgba(251,191,36,0.8)',
-              vectorEffect: 'non-scaling-stroke' as const,
-              'data-testid': 'dust-review-mark',
-            };
-            if (mark.kind === 'path') {
-              return <polyline key={mark.id} {...halo} points={buildPath(mark)} strokeWidth={10} strokeOpacity={0.45} strokeLinecap="round" strokeLinejoin="round" />;
-            }
-            const radius = Math.max(mark.radius * 1.6, 0.006) * geometry.transformedDiagonal;
-            return (
-              <ellipse
-                key={mark.id}
-                {...halo}
-                cx={mark.cx}
-                cy={mark.cy}
-                rx={radius / geometry.cropBounds.width}
-                ry={radius / geometry.cropBounds.height}
-                strokeWidth={1.5}
-              />
-            );
-          }
           const isAuto = mark.source === 'auto';
-          const isSelected = mark.id === selectedMarkId;
           const isHovered = mark.id === hoveredMarkId;
-          const stroke = isSelected
-            ? 'rgba(250,204,21,0.95)'
-            : (isAuto ? 'rgba(125,211,252,0.85)' : 'rgba(252,165,165,0.8)');
-          const fill = isAuto ? 'rgba(125,211,252,0.12)' : 'none';
-          const strokeWidth = mark.kind === 'path'
-            ? `${Math.max(mark.radius * 2, 0.0024)}`
-            : (isSelected ? '0.0022' : (isAuto ? '0.002' : '0.0014'));
-
+          const color = mark.review
+            ? '251,191,36'
+            : mark.id === selectedMarkId ? '250,204,21' : (isAuto ? '125,211,252' : '252,165,165');
+          const shared = {
+            fill: 'none',
+            stroke: `rgba(${color},${isHovered ? 1 : 0.8})`,
+            vectorEffect: 'non-scaling-stroke' as const,
+            'data-testid': mark.review ? 'dust-review-mark' : 'dust-mark',
+          };
           if (mark.kind === 'path') {
+            // A wide, faint halo leaves the hair and its repair visible.
             return (
               <polyline
                 key={mark.id}
-                points={buildPath(mark)}
-                fill="none"
-                stroke={stroke}
-                strokeWidth={strokeWidth}
+                {...shared}
+                points={buildPath(mark, cropBounds.width, cropBounds.height)}
+                strokeWidth={10 * uiScale}
+                strokeOpacity={mark.review ? 0.45 : 0.3}
                 strokeLinecap="round"
                 strokeLinejoin="round"
-                strokeDasharray={isAuto ? '0.012 0.008' : undefined}
-                vectorEffect="non-scaling-stroke"
-                opacity={isHovered ? 1 : 0.92}
-                filter="url(#dust-shadow)"
               />
             );
           }
-
+          // Painted marks show the exact area they repair. Automatic ones are
+          // ringed at a distance, so that the place itself can be judged.
+          const radius = mark.review
+            ? Math.max(mark.radius * 1.6, MIN_REVIEW_RADIUS)
+            : isAuto ? Math.max(mark.radius * 1.4, MIN_REPAIRED_RADIUS) : mark.radius;
           return (
             <circle
               key={mark.id}
-              cx={mark.cx}
-              cy={mark.cy}
-              r={mark.radius}
-              fill={fill}
-              stroke={stroke}
-              strokeWidth={strokeWidth}
-              strokeDasharray={isAuto ? '0.008 0.005' : undefined}
-              vectorEffect="non-scaling-stroke"
-              opacity={isHovered ? 1 : 0.92}
-              filter="url(#dust-shadow)"
+              {...shared}
+              cx={mark.cx * cropBounds.width}
+              cy={mark.cy * cropBounds.height}
+              r={radius * transformedDiagonal}
+              strokeWidth={(mark.review ? 1.5 : 1) * uiScale}
             />
           );
         })}
@@ -435,17 +429,29 @@ export const DustOverlay = memo(function DustOverlay({
 
       {brushActive && hoverPoint && (
         <div
+          data-testid="dust-brush-cursor"
           className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 rounded-full"
           style={{
             left: `${hoverPoint.x * 100}%`,
             top: `${hoverPoint.y * 100}%`,
-            width: `${currentBrushRadius * 200}%`,
-            height: `${currentBrushRadius * 200}%`,
-            border: '1px solid rgba(255,255,255,0.8)',
-            boxShadow: '0 0 0 0.5px rgba(0,0,0,0.5)',
+            width: `${(manualBrushRadiusPx * 200) / cropBounds.width}%`,
+            height: `${(manualBrushRadiusPx * 200) / cropBounds.height}%`,
+            border: `${uiScale}px solid rgba(255,255,255,0.8)`,
+            boxShadow: `0 0 0 ${uiScale / 2}px rgba(0,0,0,0.5)`,
           }}
         >
-          <div className="absolute left-1/2 top-1/2 h-[3px] w-[3px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-white/80" style={{ boxShadow: '0 0 0 0.5px rgba(0,0,0,0.5)' }} />
+          {/* A small brush on a zoomed-out picture would be lost without this. */}
+          {(manualBrushRadiusPx * 2 * hoverPoint.frameWidth) / cropBounds.width < LOCATOR_SIZE_PX && (
+            <div
+              className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full"
+              style={{
+                width: LOCATOR_SIZE_PX * uiScale,
+                height: LOCATOR_SIZE_PX * uiScale,
+                border: `${uiScale}px solid rgba(255,255,255,0.45)`,
+                boxShadow: `0 0 0 ${uiScale / 2}px rgba(0,0,0,0.4)`,
+              }}
+            />
+          )}
         </div>
       )}
     </div>
