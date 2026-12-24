@@ -1,3 +1,5 @@
+import type { ExportFile } from './utils/nativeExport';
+
 export type FilmType = 'color' | 'bw';
 export type CropTab = 'Film' | 'Print' | 'Social' | 'Digital';
 export type ScannerType = 'flatbed' | 'camera' | 'dedicated' | 'smartphone';
@@ -68,6 +70,10 @@ export interface SpotDustMark {
   cy: number;
   radius: number;
   source: DustMarkSource;
+  // Found but not certain: shown for the user to decide, never repaired.
+  review?: true;
+  // Was a suggestion that the user confirmed.
+  suggested?: true;
 }
 
 export interface PathDustMark {
@@ -76,6 +82,9 @@ export interface PathDustMark {
   points: DustPathPoint[];
   radius: number;
   source: DustMarkSource;
+  review?: true;
+  // Was a suggestion that the user confirmed.
+  suggested?: true;
   // Optional per-point full width of the defect, normalized by the image diagonal
   // (same convention as `radius`). When present, the inpainter uses it to size
   // its coverage at each path point instead of the constant `radius`.
@@ -91,6 +100,8 @@ export interface DustRemovalSettings {
   autoMaxRadius: number;
   manualBrushRadius: number;
   marks: DustMark[];
+  // Where the user removed an automatic mark, so detection leaves it out.
+  dismissed?: DustPathPoint[];
 }
 
 export interface DetectedFrame {
@@ -160,9 +171,9 @@ export interface DensityBalance {
   scaleR: number;
   scaleG: number;
   scaleB: number;
-  // 'camera-measured': measured on a RAW camera scan, which is inverted in the
-  // sensor's native RGB where the stock presets (tuned on matrixed RGB) over-
-  // correct. A trustworthy one takes precedence over a stock preset.
+  // 'camera-measured': measured on this scan, and trusted over a stock preset.
+  // 'auto-histogram' is a measurement that only fills in without a preset, as
+  // 1.3 did for TIFF and JPEG.
   source: 'auto-histogram' | 'camera-measured' | 'film-stock-preset' | 'manual' | 'clamp-rejected';
   // Measured only: density offsets (red, blue) that line each channel's thin
   // end up with green after scaling, relative to the base it was measured on.
@@ -197,6 +208,9 @@ export interface LabStyleProfile {
   tonalCharacterOverride?: Partial<TonalCharacter>;
   saturationBias: number;
   temperatureBias: number;
+  // Used instead of the curves above on a black-and-white picture: a little
+  // contrast and no tint. Missing on the styles as they were in 1.3.
+  blackAndWhiteToneCurve?: CurvePoint[];
 }
 
 export interface MaskTuning {
@@ -240,6 +254,10 @@ export interface ConversionSettings {
   // Explicit film calibration survives renaming/saving a profile. Missing
   // values retain the legacy stock-ID lookup and per-image automatic analysis.
   densityBalance?: DensityBalance | null;
+  // The part of the tone that was fitted to this one negative.
+  // Presets, synced frames and batch files swap it for their own; missing
+  // means the values are meant exactly as they are.
+  fittedTone?: StartupTone;
   exposure: number;
   contrast: number;
   saturation: number;
@@ -325,6 +343,10 @@ export interface Roll {
   notes: string;
   filmBaseSample: FilmBaseSample | null;
   filmBaseSampleProfileId?: ColorProfileId;
+  // The user undid the matching of this roll.
+  keepFramesSeparate?: boolean;
+  // Path (or name) of the frame whose colours the roll follows. Unset: automatic.
+  referenceFrame?: string | null;
   createdAt: number;
   directory: string | null;
 }
@@ -354,6 +376,8 @@ export interface SidecarFile {
   };
   lightSourceProfileId?: string | null;
   labStyleId?: string | null;
+  // Missing in files written by 1.3 and earlier.
+  analysis?: ConversionAnalysis;
 }
 
 /**
@@ -442,6 +466,8 @@ export interface SourceMetadata {
   size: number;
   width: number;
   height: number;
+  // Set when the worker holds a 16-bit copy of the source for 16-bit export.
+  sourceBitDepth?: 16;
   exif?: ExifMetadata;
   embeddedColorProfileName?: string | null;
   embeddedColorProfileId?: ColorProfileId | null;
@@ -455,6 +481,30 @@ export interface SourceMetadata {
   nativePath?: string | null;
 }
 
+// What the app measured on a negative. Saved with an edit, so a later version
+// with a better analysis cannot change how that edit looks.
+export interface ConversionAnalysis {
+  filmBase: FilmBaseEstimate;
+  densityBalance: DensityBalance | null;
+  flare: [number, number, number];
+  legacy?: true; // measured the way 1.3 did
+}
+
+export interface StartupTone {
+  exposure: number;
+  blackPoint: number;
+  // Only on thin negatives: added to the look's own contrast and saturation.
+  contrast?: number;
+  saturation?: number;
+}
+
+// Green densities above the film base between which the picture lies. Lets the
+// starting tone be fitted again when a frame gets the film base of its roll.
+export interface ToneRange {
+  low: number;
+  high: number;
+}
+
 export interface DecodedImage {
   metadata: SourceMetadata;
   previewLevels: PreviewLevel[];
@@ -462,10 +512,12 @@ export interface DecodedImage {
   estimatedFilmBaseSample?: FilmBaseSample | null;
   estimatedFilmBase?: FilmBaseEstimate | null;
   estimatedDensityBalance?: DensityBalance | null;
+  // Starting values fitted to this negative, added to the preset's own.
+  startupTone?: StartupTone;
+  toneRange?: ToneRange | null;
   rawImport?: {
     flatField: 'off' | 'applied' | 'camera-mismatch';
     filmBase: FilmBaseEstimate | null;
-    startupExposure: number;
     timings?: { nativeMs: number; flatFieldMs: number; preparationMs: number; workerDecodeMs: number };
   };
 }
@@ -493,6 +545,15 @@ export interface WorkspaceDocument {
   estimatedFilmBaseSample?: FilmBaseSample | null;
   estimatedFilmBase?: FilmBaseEstimate | null;
   estimatedDensityBalance?: DensityBalance | null;
+  startupTone?: StartupTone | null;
+  // Missing on a reopened edit, which roll matching therefore leaves alone.
+  toneRange?: ToneRange | null;
+  // Set while the frame uses what was measured across its roll: its own
+  // measurements, to go back to.
+  rollMatch?: { analysis: ConversionAnalysis; startupTone: StartupTone | null; toneRange: ToneRange | null } | null;
+  // Set when a 1.3 edit was reopened: its own analysis and today's, so the
+  // user can switch between the two.
+  conversionUpdate?: { saved: ConversionAnalysis; current: ConversionAnalysis; active: 'saved' | 'current'; savedGains?: Pick<ConversionSettings, 'redBalance' | 'greenBalance' | 'blueBalance'> } | null;
   lightSourceId?: string | null;
   cropSource?: CropSource | null;
   rawImportProfile?: FilmProfile | null;
@@ -544,6 +605,12 @@ export interface DecodeRequest {
   nativeRawPath?: string;
   rawNativeMs?: number;
   rawFlatField?: import('./utils/flatField').FlatFieldProfile | null;
+  /** Measured by the desktop engine. Null when the scan shows none; missing when the worker has to measure it. */
+  rawFilmBase?: import('./utils/filmBaseFinder').FilmBaseMeasure | null;
+  /** From the desktop engine. Missing when the worker has to read the scan itself. */
+  rawOverview?: import('./utils/rawOverview').RawOverview;
+  /** Already measured for this file, including edits made while it slept. */
+  rawCalibration?: Pick<ApplyFilmBaseEstimateRequest, 'estimatedFilmBase' | 'estimatedDensityBalance'>;
 }
 
 export interface RenderRequest {
@@ -559,6 +626,8 @@ export interface RenderRequest {
   revision: number;
   targetMaxDimension: number;
   comparisonMode: 'processed' | 'original';
+  /** A picture for the filmstrip: neither replaces the preview on screen nor is replaced by it. */
+  background?: boolean;
   previewMode?: PreviewMode;
   interactionQuality?: InteractionQuality | null;
   histogramMode?: HistogramMode;
@@ -631,16 +700,17 @@ export interface ExportRequest {
   skipProcessing?: boolean;
 }
 
-export interface ExportResult {
-  blob: Blob;
+export interface ExportResult<File extends ExportFile = ExportFile> {
+  blob: File;
   filename: string;
+  /** The encoder already wrote the output profile, so it need not be added. */
+  profileEmbedded?: boolean;
   /**
    * Set when a requested 16-bit export was degraded to 8-bit because only an
    * 8-bit source raster was available. The export path uses this to warn the
    * user instead of silently shipping a lower-depth file.
    */
   bitDepthDowngraded?: boolean;
-  bitDepthDowngradeReason?: 'missing-high-depth-source' | 'dust-removal';
 }
 
 export interface ContactSheetCell {
@@ -880,17 +950,33 @@ export interface ConversionAnalysisResult {
 }
 
 export interface DustDetectRequest {
+  /** File batches compare only their own scanner traces. */
+  batchTraceIds?: string[];
   documentId: string;
+  // Only the framing is used: dust is found on the scan, whatever the look.
   settings: ConversionSettings;
-  isColor: boolean;
-  profileId?: string | null;
   filmType?: FilmProfileType;
-  cubeLut?: CubeLut | null;
-  flareFloor?: [number, number, number] | null;
-  lightSourceBias?: [number, number, number];
   sensitivity: number;
   maxRadius: number;
   mode: DustAutoDetectMode;
+}
+
+export interface DustCropsRequest extends Omit<RenderRequest, 'revision' | 'targetMaxDimension' | 'comparisonMode'> {
+  markId: string;
+}
+
+export interface DustCropView {
+  before: ImageData;
+  after: ImageData;
+  // The mark's centre and reach as a share of the view.
+  mark: { x: number; y: number; radius: number };
+}
+
+// One mark seen from afar and close up, converted, without and with its repair.
+export interface DustCropsResult {
+  type: 'dust-crops';
+  wide: DustCropView;
+  close: DustCropView;
 }
 
 export interface DustDetectResult {

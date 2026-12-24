@@ -35,9 +35,10 @@ const workerState = vi.hoisted(() => ({
   sampleFilmBase: vi.fn(),
   reestimateFilmBase: vi.fn(),
   applyFilmBaseEstimate: vi.fn(),
+  legacyAnalysis: vi.fn(),
   disposeDocument: vi.fn(async () => ({ disposed: true })),
   evictPreviews: vi.fn(async () => ({ evicted: true })),
-  trimResidentDocuments: vi.fn(async () => ({ evicted: true })),
+  trimResidentDocuments: vi.fn(),
   cancelActivePreviewRender: vi.fn(async () => undefined),
   noteCoalescedPreviewRequest: vi.fn(),
   preparePreviewBitmap: vi.fn(),
@@ -114,7 +115,7 @@ const fileBridgeState = vi.hoisted(() => ({
   confirmFilmBaseReanalysis: vi.fn(),
   confirmReplacePresetLibrary: vi.fn(),
   confirmRestoreSidecar: vi.fn(),
-  readTextFileByPath: vi.fn(),
+  readSidecars: vi.fn(async (): Promise<string[]> => []),
   saveToDirectory: vi.fn(),
   saveExportBlob: vi.fn<(...args: unknown[]) => Promise<'saved' | 'cancelled'>>(),
   savePresetBackupFile: vi.fn<(...args: unknown[]) => Promise<'saved' | 'cancelled'>>(),
@@ -187,6 +188,8 @@ vi.mock('./components/Sidebar', () => ({
     onExport,
     onTogglePicker,
     onReanalyzeFilmBase,
+    conversionUpdateState,
+    onToggleConversionUpdate,
     onSetPointPicker,
     onRedetectFrame,
   }: {
@@ -204,6 +207,8 @@ vi.mock('./components/Sidebar', () => ({
     onExport: () => void;
     onTogglePicker: () => void;
     onReanalyzeFilmBase?: () => void;
+    conversionUpdateState?: 'saved' | 'current' | null;
+    onToggleConversionUpdate?: () => void;
     onSetPointPicker?: (mode: 'black' | 'white' | 'grey' | null) => void;
     onRedetectFrame?: () => void;
   }) => {
@@ -231,6 +236,11 @@ vi.mock('./components/Sidebar', () => ({
         <button type="button" onClick={onReanalyzeFilmBase}>
           Re-analyze Film Base
         </button>
+        {conversionUpdateState && (
+          <button type="button" onClick={onToggleConversionUpdate}>
+            {conversionUpdateState === 'saved' ? 'Update conversion' : 'Back to 1.3'}
+          </button>
+        )}
         <button type="button" onClick={onRedetectFrame}>
           Redetect Frame
         </button>
@@ -507,6 +517,10 @@ vi.mock('./utils/imageWorkerClient', () => ({
       return workerState.reestimateFilmBase(...args);
     }
 
+    legacyAnalysis(...args: Parameters<typeof workerState.legacyAnalysis>) {
+      return workerState.legacyAnalysis(...args);
+    }
+
     applyFilmBaseEstimate(...args: Parameters<typeof workerState.applyFilmBaseEstimate>) {
       return workerState.applyFilmBaseEstimate(...args);
     }
@@ -517,6 +531,12 @@ vi.mock('./utils/imageWorkerClient', () => ({
 
     evictPreviews(...args: Parameters<typeof workerState.evictPreviews>) {
       return workerState.evictPreviews(...args);
+    }
+
+    warmNeighbour = vi.fn();
+
+    isAsleep() {
+      return false;
     }
 
     trimResidentDocuments(...args: Parameters<typeof workerState.trimResidentDocuments>) {
@@ -557,6 +577,8 @@ vi.mock('./utils/fileBridge', () => ({
   isDesktopShell: fileBridgeState.isDesktopShell,
   openImageFile: fileBridgeState.openImageFile,
   openImageFileByPath: fileBridgeState.openImageFileByPath,
+  openDroppedFiles: async (paths: string[]) => Promise.all(paths.map((path) => fileBridgeState.openImageFileByPath(path))),
+  readDroppedFiles: async (data: DataTransfer) => Array.from(data.files),
   openImageFolder: fileBridgeState.openImageFolder,
   openMultipleImageFiles: fileBridgeState.openMultipleImageFiles,
   openPresetBackupFile: fileBridgeState.openPresetBackupFile,
@@ -567,7 +589,7 @@ vi.mock('./utils/fileBridge', () => ({
   confirmFilmBaseReanalysis: fileBridgeState.confirmFilmBaseReanalysis,
   confirmReplacePresetLibrary: fileBridgeState.confirmReplacePresetLibrary,
   confirmRestoreSidecar: fileBridgeState.confirmRestoreSidecar,
-  readTextFileByPath: fileBridgeState.readTextFileByPath,
+  readSidecars: fileBridgeState.readSidecars,
   saveToDirectory: fileBridgeState.saveToDirectory,
   saveExportBlob: fileBridgeState.saveExportBlob,
   savePresetBackupFile: fileBridgeState.savePresetBackupFile,
@@ -741,6 +763,7 @@ describe('App import and preview pipeline', () => {
     workerState.sampleFilmBase.mockReset();
     workerState.reestimateFilmBase.mockReset();
     workerState.applyFilmBaseEstimate.mockReset();
+    workerState.legacyAnalysis.mockReset().mockResolvedValue(null);
     workerState.disposeDocument.mockClear();
     workerState.evictPreviews.mockClear();
     workerState.trimResidentDocuments.mockClear();
@@ -772,7 +795,7 @@ describe('App import and preview pipeline', () => {
     fileBridgeState.confirmFilmBaseReanalysis.mockReset();
     fileBridgeState.confirmReplacePresetLibrary.mockReset();
     fileBridgeState.confirmRestoreSidecar.mockReset();
-    fileBridgeState.readTextFileByPath.mockReset();
+    fileBridgeState.readSidecars.mockReset().mockResolvedValue([]);
     fileBridgeState.saveToDirectory.mockReset();
     fileBridgeState.saveExportBlob.mockReset();
     fileBridgeState.savePresetBackupFile.mockReset();
@@ -1078,14 +1101,14 @@ describe('App import and preview pipeline', () => {
     fileBridgeState.isDesktopShell.mockReturnValue(true);
     fileBridgeState.openImageFile.mockResolvedValue({ file: createFile('restored.tiff', 'image/tiff'), path: '/scans/restored.tiff', size: 12 });
     fileBridgeState.confirmRestoreSidecar.mockResolvedValue(true);
-    fileBridgeState.readTextFileByPath.mockResolvedValue(JSON.stringify({
+    fileBridgeState.readSidecars.mockResolvedValue([JSON.stringify({
       version: 1, generator: 'DarkSlide', createdAt: '2026-10-04T00:00:00Z',
       sourceFile: { name: 'restored.tiff', size: 12, dimensions: { width: 300, height: 200 } },
       settings: createDefaultSettings({ temperature: 12, tint: -5 }),
       profileId: 'generic-bw', profileName: 'Generic B&W', isColor: false,
       colorManagement: DEFAULT_COLOR_MANAGEMENT, exportOptions: DEFAULT_EXPORT_OPTIONS,
       lightSourceProfileId: null, labStyleId: null,
-    }));
+    })]);
     localStorage.setItem('darkslide_default_light_source', 'cs-lite');
     localStorage.setItem('darkslide_default_lab_style', 'frontier');
     workerState.decode.mockResolvedValue(createDecodedImage(300, 200));
@@ -1101,6 +1124,64 @@ describe('App import and preview pipeline', () => {
     });
   });
 
+  it.each(['1.3', '1.4'] as const)('reopens a %s edit with the analysis it was made with', async (version) => {
+    const analysisFor = (r: number, flare: number) => ({
+      filmBase: { sample: { r, g: 150, b: 140 }, source: 'frame-rebate', confidence: 0.7, rejectedCandidates: 0, clamped: false },
+      densityBalance: null,
+      flare: [flare, flare, flare],
+    });
+    const old = { ...analysisFor(100, 0.1), legacy: true };
+    const stored = analysisFor(110, 0.2);
+    const current = analysisFor(130, 0.3);
+    fileBridgeState.isDesktopShell.mockReturnValue(true);
+    fileBridgeState.openImageFile.mockResolvedValue({ file: createFile('restored.tiff', 'image/tiff'), path: '/scans/restored.tiff', size: 12 });
+    fileBridgeState.confirmRestoreSidecar.mockResolvedValue(true);
+    fileBridgeState.readSidecars.mockResolvedValue([JSON.stringify({
+      version: 1, generator: 'DarkSlide', createdAt: '2026-10-04T00:00:00Z',
+      sourceFile: { name: 'restored.tiff', size: 12, dimensions: { width: 300, height: 200 } },
+      settings: createDefaultSettings({ exposure: 9 }), profileId: 'generic-color', profileName: 'Generic Color', isColor: true,
+      colorManagement: DEFAULT_COLOR_MANAGEMENT, exportOptions: DEFAULT_EXPORT_OPTIONS,
+      lightSourceProfileId: null, labStyleId: null,
+      ...(version === '1.4' ? { analysis: stored } : {}),
+    })]);
+    workerState.decode.mockResolvedValue({
+      ...createDecodedImage(300, 200),
+      estimatedFilmBase: current.filmBase, estimatedFilmBaseSample: current.filmBase.sample, estimatedFlare: current.flare,
+      startupTone: { exposure: 40, blackPoint: 5 },
+    });
+    workerState.legacyAnalysis.mockResolvedValue(old);
+    workerState.applyFilmBaseEstimate.mockImplementation(async (payload: { estimatedFilmBase: { sample: unknown } }) => ({
+      ...payload, estimatedFilmBaseSample: payload.estimatedFilmBase.sample,
+    }));
+    workerState.render.mockImplementation(async (payload: { documentId: string; revision: number }) => createRenderResult(payload.documentId, payload.revision, 300, 200));
+    render(<App />);
+    const settle = async () => {
+      await flushMicrotasks();
+      await act(async () => { vi.runOnlyPendingTimers(); });
+      await flushMicrotasks();
+    };
+    await act(async () => { fireEvent.click(screen.getByText('Select Files')); });
+    await settle();
+
+    const expected = version === '1.3' ? old : stored;
+    expect(workerState.legacyAnalysis).toHaveBeenCalledTimes(version === '1.3' ? 1 : 0);
+    expect(workerState.applyFilmBaseEstimate).toHaveBeenLastCalledWith(expect.objectContaining({ estimatedFilmBase: expected.filmBase }));
+    expect(workerState.render.mock.calls.at(-1)?.[0]).toMatchObject({ settings: { exposure: 9 }, flareFloor: expected.flare });
+    if (version === '1.4') {
+      expect(screen.queryByText('Update conversion')).toBeNull();
+      return;
+    }
+
+    fireEvent.click(screen.getByText('Update conversion'));
+    await settle();
+    expect(workerState.applyFilmBaseEstimate).toHaveBeenLastCalledWith(expect.objectContaining({ estimatedFilmBase: current.filmBase }));
+    expect(workerState.render.mock.calls.at(-1)?.[0]).toMatchObject({ settings: { exposure: 9 }, flareFloor: current.flare });
+
+    fireEvent.click(screen.getByText('Back to 1.3'));
+    await settle();
+    expect(workerState.render.mock.calls.at(-1)?.[0]).toMatchObject({ settings: { exposure: 9 }, flareFloor: old.flare });
+  });
+
   it.each(['automatic', 'manual', 'legacy'] as const)('restores %s sidecar film base in a roll with a shared sample', async (mode) => {
     const rollSample = { r: 230, g: 180, b: 120 };
     const manualSample = { r: 210, g: 170, b: 110 };
@@ -1114,13 +1195,13 @@ describe('App import and preview pipeline', () => {
     fileBridgeState.isDesktopShell.mockReturnValue(true);
     fileBridgeState.openImageFile.mockResolvedValue({ file: createFile('restored.tiff', 'image/tiff'), path: '/scans/restored.tiff', size: 12 });
     fileBridgeState.confirmRestoreSidecar.mockResolvedValue(true);
-    fileBridgeState.readTextFileByPath.mockResolvedValue(JSON.stringify({
+    fileBridgeState.readSidecars.mockResolvedValue([JSON.stringify({
       version: 1, generator: 'DarkSlide', createdAt: '2026-10-04T00:00:00Z',
       sourceFile: { name: 'restored.tiff', size: 12, dimensions: { width: 300, height: 200 } },
       settings, profileId: 'generic-color', profileName: 'Generic Color', isColor: true,
       colorManagement: DEFAULT_COLOR_MANAGEMENT, exportOptions: DEFAULT_EXPORT_OPTIONS,
       lightSourceProfileId: null, labStyleId: null,
-    }));
+    })]);
     workerState.decode.mockResolvedValue(createDecodedImage(300, 200));
     workerState.render.mockImplementation(async (payload: { documentId: string; revision: number }) => createRenderResult(payload.documentId, payload.revision, 300, 200));
     render(<App />);
@@ -1201,7 +1282,7 @@ describe('App import and preview pipeline', () => {
     expect(workerState.decode).toHaveBeenCalledWith(expect.objectContaining({
       fileName: 'scan.dng', mime: 'image/x-raw-ipc',
       nativeRawPath: '/Users/tester/Desktop/scan.dng', size: 12_345_678,
-    }));
+    }), expect.any(Function));
     const request = workerState.decode.mock.calls[0]?.[0] as { buffer: ArrayBuffer };
     expect(decodeRawIpcPayload(request.buffer).data).toEqual(new Uint16Array([2570, 5140, 7710, 10280, 12850, 15420]));
     expect(screen.getByText(/2 × 1 px/)).toBeInTheDocument();
@@ -1387,7 +1468,8 @@ describe('App import and preview pipeline', () => {
       };
     };
     expect(latestRenderCall.settings.filmBaseSample).toBeNull();
-    expect(latestRenderCall.settings.rotation).toBe(0);
+    // A portrait scan stays upright with another look.
+    expect(latestRenderCall.settings.rotation).toBe(90);
 
     const renderCallsAfterGeneric = workerState.render.mock.calls.length;
     fireEvent.click(within(openProfiles()).getByRole('button', { name: 'Raw Import Result' }));
@@ -2142,7 +2224,7 @@ describe('App import and preview pipeline', () => {
     expect(latestRenderCall.settings.filmBaseSample).toBeNull();
   });
 
-  it('auto-maps CS-LITE to cool, white, and warm modes as film profiles change', async () => {
+  it('uses the default light source on slides only', async () => {
     localStorage.setItem('darkslide_default_light_source', 'cs-lite');
     workerState.decode.mockResolvedValue(createDecodedImage(300, 200));
     workerState.render.mockImplementation(async (payload: { documentId: string; revision: number }) => (
@@ -2161,7 +2243,7 @@ describe('App import and preview pipeline', () => {
     let latestRenderCall = workerState.render.mock.calls.at(-1)?.[0] as {
       lightSourceBias: [number, number, number];
     };
-    expect(latestRenderCall.lightSourceBias).toEqual([0.82, 0.87, 1]);
+    expect(latestRenderCall.lightSourceBias).toEqual([1, 1, 1]);
 
     fireEvent.click(within(openProfiles()).getByRole('button', { name: 'Generic B&W' }));
     await flushMicrotasks();
@@ -2173,7 +2255,7 @@ describe('App import and preview pipeline', () => {
     latestRenderCall = workerState.render.mock.calls.at(-1)?.[0] as {
       lightSourceBias: [number, number, number];
     };
-    expect(latestRenderCall.lightSourceBias).toEqual([1, 0.94, 0.88]);
+    expect(latestRenderCall.lightSourceBias).toEqual([1, 1, 1]);
 
     fireEvent.click(within(openProfiles()).getByRole('button', { name: 'Fuji Provia 100F' }));
     await flushMicrotasks();
@@ -2204,7 +2286,9 @@ describe('App import and preview pipeline', () => {
     });
     await flushMicrotasks();
 
-    expect(within(openDevelop()).getByText('Current Light Source: cs-lite-cool')).toBeInTheDocument();
+    fireEvent.click(within(openProfiles()).getByRole('button', { name: 'Fuji Provia 100F' }));
+    await flushMicrotasks();
+    expect(within(openDevelop()).getByText('Current Light Source: cs-lite-warm')).toBeInTheDocument();
 
     fireEvent.click(within(openDevelop()).getByRole('button', { name: 'Select Auto Light Source' }));
     await flushMicrotasks();
@@ -2446,7 +2530,7 @@ describe('App import and preview pipeline', () => {
     expect(screen.queryByText('Preview')).not.toBeInTheDocument();
   });
 
-  it('switches CS-LITE to the white mode when black-and-white conversion is enabled', async () => {
+  it('keeps a negative on Auto when black-and-white conversion is enabled', async () => {
     localStorage.setItem('darkslide_default_light_source', 'cs-lite');
     workerState.decode.mockResolvedValue(createDecodedImage(300, 200));
     workerState.render.mockImplementation(async (payload: { documentId: string; revision: number }) => (
@@ -2472,7 +2556,7 @@ describe('App import and preview pipeline', () => {
     const latestRenderCall = workerState.render.mock.calls.at(-1)?.[0] as {
       lightSourceBias: [number, number, number];
     };
-    expect(latestRenderCall.lightSourceBias).toEqual([1, 0.94, 0.88]);
+    expect(latestRenderCall.lightSourceBias).toEqual([1, 1, 1]);
   });
 
   it('keeps color-channel processing active when a color profile is converted to black and white', async () => {
@@ -2758,8 +2842,9 @@ describe('App import and preview pipeline', () => {
     });
     await flushMicrotasks();
 
-    expect(screen.getByText('RAW import underway')).toBeInTheDocument();
-    expect(screen.getByText(/Decoding the RAW file and preparing the first preview\./)).toBeInTheDocument();
+    expect(screen.getByText('Opening scan.nef')).toBeInTheDocument();
+    expect(screen.getByText('Decoding the RAW file')).toBeInTheDocument();
+    expect(screen.getByRole('progressbar', { name: 'Opening scan.nef' })).toBeInTheDocument();
   });
 
   it('ignores stale imports that resolve after a newer file wins', async () => {
@@ -4034,9 +4119,16 @@ describe('App import and preview pipeline', () => {
     expect(workerState.detectDust).toHaveBeenCalledTimes(1);
     expect(workerState.detectDust.mock.calls[0]?.[0]).toMatchObject({
       documentId: expect.any(String),
-      isColor: true,
       mode: 'both',
     });
+
+    // The choice holds for the next scan, and going back does not search again.
+    await uploadFile(createFile('next-scan.tiff', 'image/tiff'));
+    await flushMicrotasks();
+    await act(async () => { vi.runOnlyPendingTimers(); });
+    await flushMicrotasks();
+    expect(workerState.detectDust).toHaveBeenCalledTimes(2);
+    expect(workerState.detectDust.mock.calls[1]?.[0].documentId).not.toBe(workerState.detectDust.mock.calls[0]?.[0].documentId);
   });
 
   it('falls back to a plain 2d context when WebKit rejects willReadFrequently', async () => {
@@ -4147,14 +4239,18 @@ describe('App import and preview pipeline', () => {
     expect(frames[0]).toHaveAttribute('aria-current', 'true');
   });
 
-  it('imports a folder up to the open-frame limit and says what was left out', async () => {
+  it('imports a folder up to the open-frame limit, pictures every frame and says what was left out', async () => {
     fileBridgeState.isDesktopShell.mockReturnValue(true);
-    fileBridgeState.openImageFolder.mockResolvedValue(Array.from({ length: 10 }, (_, index) => ({
+    fileBridgeState.openImageFolder.mockResolvedValue(Array.from({ length: 42 }, (_, index) => ({
       file: createFile(`frame-${String(index + 1).padStart(2, '0')}.tiff`, 'image/tiff'),
       path: `/scans/frame-${index + 1}.tiff`,
       size: 12,
     })));
-    workerState.decode.mockResolvedValue(createDecodedImage(64, 48));
+    // A real scan takes a moment, so the interface updates in between.
+    workerState.decode.mockImplementation(async () => {
+      await new Promise((resolve) => { window.setTimeout(resolve, 1); });
+      return createDecodedImage(64, 48);
+    });
     workerState.render.mockImplementation(async (payload: { documentId: string; revision: number }) => (
       createRenderResult(payload.documentId, payload.revision, 64, 48)
     ));
@@ -4173,17 +4269,21 @@ describe('App import and preview pipeline', () => {
     });
     await flushMicrotasks();
 
-    expect(workerState.decode).toHaveBeenCalledTimes(8);
-    expect(screen.getAllByRole('button', { name: /^Frame \d+:/ })).toHaveLength(8);
-    // The last import settles after its first render.
-    for (let step = 0; step < 5; step += 1) {
+    // Each import settles after its first render.
+    for (let step = 0; step < 60; step += 1) {
       await act(async () => {
         vi.runOnlyPendingTimers();
       });
       await flushMicrotasks();
     }
+    expect(workerState.decode).toHaveBeenCalledTimes(40);
+    expect(screen.getAllByRole('button', { name: /^Frame \d+:/ })).toHaveLength(40);
+    const pictured = workerState.render.mock.calls.flatMap(([payload]) => (
+      (payload as { background?: boolean; documentId: string }).background ? [payload.documentId] : []
+    ));
+    expect(new Set(pictured).size).toBe(40);
     unsubscribe();
-    expect(toastTitles).toContain('Opened the first 8 of 10 scans');
+    expect(toastTitles).toContain('Opened the first 40 of 42 scans');
   });
 
   it('opens files through the native dialog when running in the desktop shell', async () => {
@@ -4309,6 +4409,8 @@ describe('App import and preview pipeline', () => {
     expect(fileBridgeState.openImageFileByPath).toHaveBeenNthCalledWith(2, '/Users/tester/dock-two.jpg');
     expect(workerState.decode).toHaveBeenCalledTimes(2);
     expect(screen.getByLabelText('Filename')).toHaveValue('dock-two');
+    // Both come from one folder, so they are one roll.
+    expect(JSON.parse(window.localStorage.getItem('darkslide_rolls_v2')!).rolls).toHaveLength(1);
   });
 
   it('returns to ready when a native export is cancelled', async () => {

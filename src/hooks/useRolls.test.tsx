@@ -1,4 +1,4 @@
-import { act, render, waitFor } from '@testing-library/react';
+import { act, render, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { useRolls } from './useRolls';
 import { Roll } from '../types';
@@ -79,5 +79,21 @@ describe('useRolls', () => {
     expect(hookValue?.rolls.get(rollId)?.filmBaseSampleProfileId).toBe('adobe-rgb');
     const stored = JSON.parse(localStorage.getItem('darkslide_rolls_v2')!);
     expect(stored.rolls[0].filmBaseSampleProfileId).toBe('adobe-rgb');
+  });
+
+  it('keeps one roll per folder while many scans open in one go', () => {
+    const { result } = renderHook(() => useRolls());
+    // A long import keeps the callbacks of the render it started in.
+    const { ensureRollForDirectory, updateRoll, getRollById } = result.current;
+    const [first, second, other] = ['/scans/ani', '/scans/ani', '/scans/kars'].map((folder) => {
+      let roll!: Roll;
+      act(() => { roll = ensureRollForDirectory(folder); });
+      return roll;
+    });
+    expect(second.id).toBe(first.id);
+    expect(other.id).not.toBe(first.id);
+    expect(result.current.rolls.size).toBe(2);
+    act(() => updateRoll(first.id, { keepFramesSeparate: true }));
+    expect(getRollById(first.id)?.keepFramesSeparate).toBe(true);
   });
 });

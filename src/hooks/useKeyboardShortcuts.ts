@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { useEvent } from './useEvent';
+import { isModalOpen } from './useModalA11y';
 
 export type ShortcutDefinition = {
   key: string;
@@ -8,6 +9,8 @@ export type ShortcutDefinition = {
   shift?: boolean;
   handler: () => void;
   when?: () => boolean;
+  /** Also works while a dialog is open. */
+  inDialogs?: boolean;
 };
 
 export type ShortcutMap = Record<string, ShortcutDefinition>;
@@ -21,6 +24,16 @@ type UseKeyboardShortcutsOptions = {
   onOpenFiles?: (paths: string[]) => void;
   enableMenuEvents?: boolean;
 };
+
+// Digits need Shift on a French keyboard, and Shift turns brackets and digits
+// into other characters, so these keys also count by their place.
+const KEY_CODES: Record<string, string> = { '[': 'BracketLeft', ']': 'BracketRight' };
+
+function matchesKey(shortcut: ShortcutDefinition, event: KeyboardEvent) {
+  const wanted = shortcut.key.toLowerCase();
+  if (wanted === event.key.toLowerCase()) return true;
+  return event.code !== '' && event.code === (/^\d$/.test(wanted) ? `Digit${wanted}` : KEY_CODES[wanted]);
+}
 
 function isEditableTarget(target: EventTarget | null) {
   const element = target instanceof HTMLElement ? target : null;
@@ -57,10 +70,10 @@ export function useKeyboardShortcuts({
       // A focused control (e.g. arrow-nudging the crop box) already used it.
       if (paused || event.defaultPrevented) return;
       const entries = Object.values(getShortcuts());
-      const key = event.key.toLowerCase();
+      const inDialog = isModalOpen();
 
       for (const shortcut of entries) {
-        if (shortcut.key.toLowerCase() !== key) {
+        if (!matchesKey(shortcut, event) || (inDialog && !shortcut.inDialogs)) {
           continue;
         }
 

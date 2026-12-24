@@ -6,7 +6,7 @@ import { CONTACT_SHEET_MAX_COLUMNS, ContactSheetCellSize } from '../utils/contac
 import { isDesktopShell } from '../utils/fileBridge';
 import { ColorProfileId } from '../types';
 import { Slider } from './Slider';
-import { FIELD_LABEL, PANEL_BUTTON, SECTION_TITLE, SEGMENT_TRACK, SELECT_INPUT, segmentItem } from './ui';
+import { FIELD_LABEL, PANEL_BUTTON, SECTION_TITLE, segmentTrack, SELECT_INPUT, segmentItem, PRIMARY_BUTTON } from './ui';
 
 const CELL_SIZES: Array<{ label: string; value: ContactSheetCellSize }> = [
   { label: 'Small', value: 256 },
@@ -45,7 +45,7 @@ export const ContactSheetPane = memo(function ContactSheetPane({ sheet }: Contac
             <h2 className={SECTION_TITLE}>
               <LayoutGrid size={12} /> Frames
             </h2>
-            <div role="radiogroup" aria-label="Contact sheet source" className={`${SEGMENT_TRACK} grid-cols-2`}>
+            <div role="radiogroup" aria-label="Contact sheet source" {...segmentTrack(2, sheet.source === 'frames' ? 0 : 1)}>
               {([
                 { id: 'frames', label: 'Open frames' },
                 { id: 'files', label: sheet.files.length > 0 ? `Files (${sheet.files.length})` : 'Files' },
@@ -66,7 +66,7 @@ export const ContactSheetPane = memo(function ContactSheetPane({ sheet }: Contac
 
             {sheet.source === 'frames' ? (
               <div className="mt-2.5 space-y-2">
-                <div role="radiogroup" aria-label="Frames on the sheet" className={`${SEGMENT_TRACK} grid-cols-2`}>
+                <div role="radiogroup" aria-label="Frames on the sheet" {...segmentTrack(2, sheet.scope === 'selected' ? 0 : 1)}>
                   {([
                     { id: 'selected', label: `Selected${sheet.selectedCount > 1 ? ` (${sheet.selectedCount})` : ''}`, disabled: sheet.selectedCount < 2 },
                     { id: 'all', label: `All (${sheet.frameCount})`, disabled: false },
@@ -185,7 +185,7 @@ export const ContactSheetPane = memo(function ContactSheetPane({ sheet }: Contac
               </div>
             </div>
             <p className={`mb-1.5 ${FIELD_LABEL}`}>Cell Size</p>
-            <div role="radiogroup" aria-label="Cell size" className={`${SEGMENT_TRACK} mb-3 grid-cols-3`}>
+            <div role="radiogroup" aria-label="Cell size" {...segmentTrack(CELL_SIZES.length, CELL_SIZES.findIndex((option) => option.value === layout.cellMaxDimension), 'mb-3')}>
               {CELL_SIZES.map((option) => (
                 <button
                   key={option.value}
@@ -253,7 +253,7 @@ export const ContactSheetPane = memo(function ContactSheetPane({ sheet }: Contac
             <h2 className={SECTION_TITLE}>
               <Download size={12} /> Output
             </h2>
-            <div role="radiogroup" aria-label="Contact sheet format" className={`${SEGMENT_TRACK} mb-3 grid-cols-2`}>
+            <div role="radiogroup" aria-label="Contact sheet format" {...segmentTrack(2, layout.format === 'image/jpeg' ? 0 : 1, 'mb-3')}>
               {(['image/jpeg', 'image/png'] as const).map((format) => (
                 <button
                   key={format}
@@ -321,7 +321,7 @@ export const ContactSheetPane = memo(function ContactSheetPane({ sheet }: Contac
           onClick={() => void sheet.generate()}
           disabled={busy || sheet.cells.length === 0}
           aria-busy={busy}
-          className="flex w-full items-center justify-center gap-2 rounded-lg bg-zinc-100 px-4 py-2.5 text-sm font-semibold text-zinc-950 shadow-lg shadow-black/20 transition-colors hover:bg-white disabled:opacity-50"
+          className={`${PRIMARY_BUTTON} flex w-full items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm`}
         >
           {busy ? <Loader2 size={15} className="shrink-0 animate-spin" /> : <Download size={15} className="shrink-0" />}
           <span className="whitespace-nowrap">

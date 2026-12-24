@@ -10,9 +10,21 @@ const calibration = { scaleR: 0.88, scaleG: 1, scaleB: 0.61, source: 'film-stock
 const neutral = createDefaultSettings({ blackPoint: 0, whitePoint: 255, contrast: 0, highlightProtection: 0, filmBaseSample: base, densityBalance: calibration });
 
 function convert(data: Float32Array, settings: ConversionSettings, profile: ColorProfileId, bias: [number, number, number], flare: [number, number, number] | null = null) {
-  return processFloatRaster({ width: data.length / 3, height: 1, data }, settings, true, 'processed',
-    undefined, undefined, undefined, undefined, undefined, undefined, 0, 0, 0,
-    profile, profile, null, 'negative', null, flare, bias).data;
+  return processFloatRaster({ width: data.length / 3, height: 1, data }, {
+    settings,
+    isColor: true,
+    comparisonMode: 'processed',
+    labSaturationBias: 0,
+    labTemperatureBias: 0,
+    highlightDensityEstimate: 0,
+    inputProfileId: profile,
+    outputProfileId: profile,
+    profileId: null,
+    filmType: 'negative',
+    residualBaseOffset: null,
+    flareFloor: flare,
+    lightSourceBias: bias,
+  }).data;
 }
 
 describe('RAW radiometric accuracy', () => {
@@ -36,8 +48,21 @@ describe('RAW radiometric accuracy', () => {
     const data = convert(new Float32Array([base.r / 255, base.g / 255, base.b / 255]), neutral, profile, bias, [2, 3, 1]);
     for (const value of data) expect(value).toBeLessThan(0.000001);
     // The GPU receives the same corrected reference, including fractional RGB.
-    const uniforms = buildProcessingUniforms(neutral, true, 'processed', undefined, undefined, undefined,
-      undefined, 0, 0, 0, profile, profile, null, 'negative', null, [2, 3, 1], bias);
+    const uniforms = buildProcessingUniforms({
+      settings: neutral,
+      isColor: true,
+      comparisonMode: 'processed',
+      labSaturationBias: 0,
+      labTemperatureBias: 0,
+      highlightDensityEstimate: 0,
+      inputProfileId: profile,
+      outputProfileId: profile,
+      profileId: null,
+      filmType: 'negative',
+      residualBaseOffset: null,
+      flareFloor: [2, 3, 1],
+      lightSourceBias: bias,
+    });
     expect(uniforms[76]).toBeCloseTo(-Math.log10(decodeProfileChannel(profile,
       applyLightSourceCorrection(base.r / 255 - (2 / 255) * 0.5, bias[0], profile))), 6);
     expect(Array.from(uniforms.slice(80, 83))).toEqual(Array.from(new Float32Array([calibration.scaleR, calibration.scaleG, calibration.scaleB])));
@@ -58,19 +83,43 @@ describe('RAW radiometric accuracy', () => {
 
   it('retains base precision when an automatic reference is transformed to a different output space', () => {
     const data = new Float32Array([base.r / 255, base.g / 255, base.b / 255]);
-    const result = processFloatRaster({ width: 1, height: 1, data }, { ...neutral, filmBaseSample: null }, true, 'processed',
-      undefined, undefined, undefined, undefined, undefined, undefined, 0, 0, 0,
-      'srgb', 'adobe-rgb', null, 'negative', null, null, [1, 1, 1],
-      { sample: base, source: 'outer-border', confidence: 1, rejectedCandidates: 0, clamped: false });
+    const result = processFloatRaster({ width: 1, height: 1, data }, {
+      settings: { ...neutral, filmBaseSample: null },
+      isColor: true,
+      comparisonMode: 'processed',
+      labSaturationBias: 0,
+      labTemperatureBias: 0,
+      highlightDensityEstimate: 0,
+      inputProfileId: 'srgb',
+      outputProfileId: 'adobe-rgb',
+      profileId: null,
+      filmType: 'negative',
+      residualBaseOffset: null,
+      flareFloor: null,
+      lightSourceBias: [1, 1, 1],
+      estimatedFilmBaseSample: { sample: base, source: 'outer-border', confidence: 1, rejectedCandidates: 0, clamped: false },
+    });
     for (const value of result.data) expect(value).toBeLessThan(0.000001);
   });
 
   it.each<ColorProfileId>(['display-p3', 'adobe-rgb', 'linear'])('retains a manually picked sRGB base when exporting to %s', (output) => {
     const settings = { ...neutral, filmBaseSampleProfileId: 'srgb' as const };
     const data = new Float32Array([base.r / 255, base.g / 255, base.b / 255]);
-    const result = processFloatRaster({ width: 1, height: 1, data }, settings, true, 'processed',
-      undefined, undefined, undefined, undefined, undefined, undefined, 0, 0, 0,
-      'srgb', output, null, 'negative', null, null, [1, 0.94, 0.88]);
+    const result = processFloatRaster({ width: 1, height: 1, data }, {
+      settings,
+      isColor: true,
+      comparisonMode: 'processed',
+      labSaturationBias: 0,
+      labTemperatureBias: 0,
+      highlightDensityEstimate: 0,
+      inputProfileId: 'srgb',
+      outputProfileId: output,
+      profileId: null,
+      filmType: 'negative',
+      residualBaseOffset: null,
+      flareFloor: null,
+      lightSourceBias: [1, 0.94, 0.88],
+    });
     for (const value of result.data) expect(value).toBeLessThan(0.000001);
   });
 

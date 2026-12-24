@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { applyDustRemoval } from './dustRemoval';
+import { DEFAULT_DUST_REMOVAL } from '../constants';
+import type { DustMark } from '../types';
+import { applyDustRemoval, applyDustRemoval16 } from './dustRemoval';
 
 const clampInt = (value: number) => Math.max(0, Math.min(255, Math.round(value)));
 
@@ -295,5 +297,115 @@ describe('applyDustRemoval', () => {
     expect(imageData.data[sampleAfterIndex]).toBeGreaterThan(sampleBefore + 40);
     expect(imageData.data[sampleAfterIndex + 1]).toBeGreaterThan(sampleBefore + 40);
     expect(imageData.data[sampleAfterIndex + 2]).toBeGreaterThan(sampleBefore + 40);
+  });
+});
+
+describe('applyDustRemoval16', () => {
+  const width = 160;
+  const height = 120;
+  const marks: DustMark[] = [
+    { id: 'spot', kind: 'spot', source: 'manual', cx: 0.3, cy: 0.4, radius: 0.02 },
+    { id: 'corner', kind: 'spot', source: 'auto', cx: 0.99, cy: 0.99, radius: 0.02 },
+    { id: 'hair', kind: 'path', source: 'auto', radius: 0.008, points: [{ x: 0.5, y: 0.2 }, { x: 0.7, y: 0.5 }, { x: 0.8, y: 0.9 }] },
+  ];
+  const settings = { ...DEFAULT_DUST_REMOVAL, marks };
+  // Smooth tone with grain, on 8-bit steps so both depths see the same picture.
+  const code = (index: number, channel: number) => (
+    90 + Math.round((index % width) / 4) + ((index * 37 + channel * 11) % 9)
+  );
+
+  it('repairs the same way as the 8-bit path, without its rounding', () => {
+    const eight = new ImageData(new Uint8ClampedArray(width * height * 4).fill(255), width, height);
+    const sixteen = new Uint16Array(width * height * 3);
+    for (let index = 0; index < width * height; index += 1) {
+      for (let channel = 0; channel < 3; channel += 1) {
+        eight.data[index * 4 + channel] = code(index, channel);
+        sixteen[index * 3 + channel] = code(index, channel) * 257;
+      }
+    }
+    const untouched = sixteen.slice();
+    applyDustRemoval(eight, settings);
+    const repaired = applyDustRemoval16(sixteen, width, height, settings);
+
+    expect(sixteen).toEqual(untouched);
+    let largest = 0;
+    let changed = 0;
+    let betweenSteps = 0;
+    for (let index = 0; index < width * height; index += 1) {
+      for (let channel = 0; channel < 3; channel += 1) {
+        const value = repaired[index * 3 + channel];
+        largest = Math.max(largest, Math.abs(value / 257 - eight.data[index * 4 + channel]));
+        if (value !== sixteen[index * 3 + channel]) changed += 1;
+        if (value % 257 !== 0) betweenSteps += 1;
+      }
+    }
+    expect(largest).toBeLessThanOrEqual(1);
+    expect(changed).toBeGreaterThan(100);
+    expect(betweenSteps).toBeGreaterThan(100);
+  });
+
+  it('returns the source itself when there is nothing to repair', () => {
+    const source = new Uint16Array(12);
+    expect(applyDustRemoval16(source, 2, 2, DEFAULT_DUST_REMOVAL)).toBe(source);
+  });
+
+  // Even background with grain, 16-bit RGB, plus the same picture with a defect.
+  function pair(defect: (x: number, y: number) => number) {
+    const size = 260;
+    const [clean, dirty] = [new Uint16Array(size * size * 3), new Uint16Array(size * size * 3)];
+    let state = 11;
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        const value = 34000 + (state / 4294967296 - 0.5) * 2400;
+        for (let channel = 0; channel < 3; channel += 1) {
+          clean[(y * size + x) * 3 + channel] = value;
+          dirty[(y * size + x) * 3 + channel] = value - 16000 * defect(x, y);
+        }
+      }
+    }
+    return { size, clean, dirty };
+  }
+
+  // Largest difference from the clean picture in 5 x 5 blocks, where grain
+  // averages out and anything left behind or pasted beside the defect remains.
+  function worstTrace(size: number, clean: Uint16Array, repaired: Uint16Array) {
+    let worst = 0;
+    for (let y = 2; y < size - 2; y += 1) {
+      for (let x = 2; x < size - 2; x += 1) {
+        let sum = 0;
+        for (let j = -2; j <= 2; j += 1) for (let i = -2; i <= 2; i += 1) {
+          const index = ((y + j) * size + x + i) * 3;
+          sum += repaired[index] - clean[index];
+        }
+        worst = Math.max(worst, Math.abs(sum) / 25);
+      }
+    }
+    return worst;
+  }
+
+  const edge = (distance: number, radius: number) => 1 / (1 + Math.exp((distance - radius) / 0.4));
+
+  it('leaves no ring on or around a detected speck', () => {
+    const { size, clean, dirty } = pair((x, y) => edge(Math.hypot(x - 130, y - 130), 4));
+    const repair = (source: 'auto' | 'manual', suggested?: true) => worstTrace(size, clean, applyDustRemoval16(dirty, size, size, {
+      ...DEFAULT_DUST_REMOVAL, marks: [{ id: 'a', kind: 'spot', cx: 130 / size, cy: 130 / size, radius: 8 / Math.hypot(size, size), source, suggested }],
+    }));
+    expect(worstTrace(size, clean, dirty)).toBeGreaterThan(10000);
+    expect(repair('auto')).toBeLessThan(900);
+    expect(repair('manual', true)).toBe(repair('auto'));
+  });
+
+  it('leaves nothing on or beside a tightly curved hair', () => {
+    const { size, clean, dirty } = pair((x, y) => (y < 130 ? edge(Math.abs(Math.hypot(x - 130, y - 130) - 40), 1.6) : 0));
+    const points = Array.from({ length: 19 }, (_, index) => {
+      const angle = Math.PI * (1 + index / 18);
+      return { x: (130 + Math.cos(angle) * 40) / size, y: (130 + Math.sin(angle) * 40) / size };
+    });
+    const repaired = applyDustRemoval16(dirty, size, size, {
+      ...DEFAULT_DUST_REMOVAL, marks: [{ id: 'a', kind: 'path', points, radius: 4.5 / Math.hypot(size, size), source: 'auto' }],
+    });
+    expect(worstTrace(size, clean, dirty)).toBeGreaterThan(8000);
+    expect(worstTrace(size, clean, repaired)).toBeLessThan(900);
   });
 });

@@ -35,8 +35,8 @@ describe('exportNotifications', () => {
       cancelled: false,
     });
 
-    expect(notificationSpy).toHaveBeenCalledWith('Batch Finished', {
-      body: '3 files exported successfully.',
+    expect(notificationSpy).toHaveBeenCalledWith('Export Finished', {
+      body: '3 images exported successfully.',
     });
   });
 
@@ -59,7 +59,7 @@ describe('exportNotifications', () => {
       cancelled: false,
     });
 
-    expect(notificationSpy).toHaveBeenCalledWith('Batch Finished', {
+    expect(notificationSpy).toHaveBeenCalledWith('Export Finished', {
       body: '2 exported, 1 failed.',
     });
   });

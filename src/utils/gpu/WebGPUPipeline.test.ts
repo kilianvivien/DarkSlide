@@ -89,10 +89,10 @@ describe('GPU spatial filter submission', () => {
     expect(pipeline).not.toBeNull();
     const args: Parameters<WebGPUPipeline['processPreviewImage']> = [
       new ImageData(new Uint8ClampedArray([128, 128, 128, 255]), 1, 1),
-      createDefaultSettings({ noiseReduction: { enabled: denoise, luminanceStrength: 25 }, sharpen: { enabled: true, radius: 3, amount: 150 } }),
-      true, 'processed',
+      { settings: createDefaultSettings({ noiseReduction: { enabled: denoise, luminanceStrength: 25 }, sharpen: { enabled: true, radius: 3, amount: 150 } }),
+        isColor: true, comparisonMode: 'processed' },
     ];
-    args[23] = 'document-a|geometry-1';
+    args[2] = 'document-a|geometry-1';
     await pipeline!.processPreviewImage(...args);
     expect(submitted).toEqual([
       ...(denoise ? [
@@ -105,10 +105,10 @@ describe('GPU spatial filter submission', () => {
       { name: 'sharpenFragment', factor: 1.5 },
     ]);
     expect(writes).toHaveBeenCalledTimes(1);
-    args[1] = createDefaultSettings({ exposure: 20 });
+    args[1].settings = createDefaultSettings({ exposure: 20 });
     await pipeline!.processPreviewImage(...args);
     expect(writes).toHaveBeenCalledTimes(1);
-    args[23] = 'document-b|geometry-1';
+    args[2] = 'document-b|geometry-1';
     await pipeline!.processPreviewImage(...args);
     expect(writes).toHaveBeenCalledTimes(2);
     pipeline!.destroy();
@@ -163,8 +163,8 @@ describe('GPU job serialization', () => {
     const pipeline = (await WebGPUPipeline.create())!;
     const image = () => new ImageData(new Uint8ClampedArray([128, 128, 128, 255]), 1, 1);
 
-    const first = pipeline.processPreviewImage(image(), createDefaultSettings(), true, 'processed');
-    const second = pipeline.processPreviewImage(image(), createDefaultSettings(), true, 'processed');
+    const first = pipeline.processPreviewImage(image(), { settings: createDefaultSettings(), isColor: true, comparisonMode: 'processed' });
+    const second = pipeline.processPreviewImage(image(), { settings: createDefaultSettings(), isColor: true, comparisonMode: 'processed' });
     await vi.waitFor(() => expect(pendingMaps).toHaveLength(1));
     pendingMaps[0]();
     await expect(first).resolves.toBeInstanceOf(ImageData);

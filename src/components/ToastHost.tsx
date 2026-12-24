@@ -54,13 +54,25 @@ function ToastCard({ toast }: { toast: Toast }) {
       transition={{ type: 'spring', stiffness: 320, damping: 28 }}
       role={toast.level === 'error' || toast.level === 'warning' ? 'alert' : 'status'}
       aria-live={toast.level === 'error' ? 'assertive' : 'polite'}
-      className={`pointer-events-auto flex w-80 max-w-[calc(100vw-2rem)] gap-3 rounded-xl border px-3.5 py-3 shadow-xl shadow-black/40 backdrop-blur ${styles.container}`}
+      className={`pointer-events-auto flex w-full gap-3 rounded-xl border px-3.5 py-3 shadow-xl shadow-black/40 backdrop-blur ${styles.container}`}
     >
       <Icon size={16} className={`mt-0.5 shrink-0 ${styles.iconColor}`} />
       <div className="min-w-0 flex-1">
         <p className="text-[13px] font-semibold leading-tight">{toast.title}</p>
         {toast.message && (
           <p className="mt-1 text-[12px] leading-snug text-zinc-400">{toast.message}</p>
+        )}
+        {toast.action && (
+          <button
+            type="button"
+            onClick={() => {
+              toast.action?.run();
+              dismissToast(toast.id);
+            }}
+            className="mt-2 rounded-md border border-zinc-700 px-2 py-1 text-[12px] font-medium text-zinc-200 transition-colors hover:bg-zinc-800"
+          >
+            {toast.action.label}
+          </button>
         )}
         {toast.diagnosticId && (
           <button
@@ -86,22 +98,17 @@ function ToastCard({ toast }: { toast: Toast }) {
   );
 }
 
+/** Goes in the notification stack, so that all notices share one place. */
 export function ToastHost() {
   const [toasts, setToasts] = useState<readonly Toast[]>(() => getToasts());
 
   useEffect(() => subscribeToasts(setToasts), []);
 
-  if (toasts.length === 0) {
-    return null;
-  }
-
   return (
-    <div className="pointer-events-none fixed right-4 top-[4.25rem] z-[60] flex flex-col items-end gap-2">
-      <AnimatePresence initial={false}>
-        {toasts.map((toast) => (
-          <ToastCard key={toast.id} toast={toast} />
-        ))}
-      </AnimatePresence>
-    </div>
+    <AnimatePresence initial={false}>
+      {toasts.map((toast) => (
+        <ToastCard key={toast.id} toast={toast} />
+      ))}
+    </AnimatePresence>
   );
 }

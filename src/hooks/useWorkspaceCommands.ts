@@ -11,11 +11,12 @@ import {
   openDirectory,
   openImageFolder,
   openMultipleImageFiles,
+  readDroppedFiles,
   openInExternalEditor,
   saveExportBlob,
   saveExportBlobDetailed,
   saveToDirectory,
-  writeTextFileByPath,
+  writeSidecar,
 } from '../utils/fileBridge';
 import { getCanvas2dContext, getNativePathFromFile, getOpenInEditorErrorContext, getResolvedInputProfileId, TransientNoticeState, waitForNextPaint } from '../utils/appHelpers';
 import { savePreferences, UserPreferences } from '../utils/preferenceStore';
@@ -47,7 +48,7 @@ import {
   Roll,
   EditorTool,
 } from '../types';
-import { buildSidecarFile, getSidecarPathForExport, serializeSidecar } from '../utils/sidecarSettings';
+import { buildSidecarFile, serializeSidecar } from '../utils/sidecarSettings';
 import { sanitizeFilenameBase } from '../utils/imagePipeline';
 import { normalizeExportOptions } from '../utils/exportOptions';
 
@@ -205,6 +206,9 @@ type UseWorkspaceCommandsOptions = {
   getErrorCode: (error: unknown) => string | null;
   resolveRollId: (nativePath: string | null | undefined, fileName: string) => string | null;
   getRollById: (rollId: string | null) => Roll | null;
+  pictureFrame: (document: WorkspaceDocument, isSavedEdit?: boolean) => Promise<void>;
+  /** Called with the frames that opened after several scans were picked. */
+  onFramesOpened: (documentIds: string[]) => Promise<void>;
 };
 
 export function useWorkspaceCommands({
@@ -299,6 +303,8 @@ export function useWorkspaceCommands({
   getErrorCode,
   resolveRollId,
   getRollById,
+  pictureFrame,
+  onFramesOpened,
   isPickingFilmBase,
   activePointPicker,
 }: UseWorkspaceCommandsOptions) {
@@ -404,6 +410,7 @@ export function useWorkspaceCommands({
     setTransientNotice,
     resolveRollId,
     getRollById,
+    pictureFrame,
   });
 
   const handleSettingsChange = useCallback((newSettings: Partial<ConversionSettings>) => {
@@ -749,12 +756,13 @@ export function useWorkspaceCommands({
     }
 
     const batch = entries.slice(0, MAX_OPEN_TABS);
-    let firstId: string | null = null;
-    for (const entry of batch) {
-      const documentId = await importFile(entry.file, entry.path ?? null, entry.size);
-      firstId ??= documentId;
+    const openedIds: string[] = [];
+    for (const [index, entry] of batch.entries()) {
+      const documentId = await importFile(entry.file, entry.path ?? null, entry.size, { index, total: batch.length });
+      if (documentId) openedIds.push(documentId);
     }
-    if (firstId) setActiveTabId(firstId);
+    if (openedIds.length > 0) setActiveTabId(openedIds[0]);
+    void onFramesOpened(openedIds);
     if (entries.length > batch.length) {
       // A toast, so frame notices raised by the imports do not replace it.
       pushToast({
@@ -763,7 +771,7 @@ export function useWorkspaceCommands({
         message: `DarkSlide keeps ${MAX_OPEN_TABS} frames open at a time. Convert Files and the Contact sheet can take the whole folder.`,
       });
     }
-  }, [importFile, setActiveTabId, setBlockingOverlay]);
+  }, [importFile, onFramesOpened, setActiveTabId, setBlockingOverlay]);
 
   const handleFileChange = useCallback(async (event: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.target.files ?? []);
@@ -832,15 +840,15 @@ export function useWorkspaceCommands({
   const handleMaxResidentDocsChange = useCallback((value: MaxResidentDocs) => {
     setMaxResidentDocs(value);
     saveMaxResidentDocs(value);
-    void workerClientRef.current?.trimResidentDocuments(value, activeTabId).then(() => {
-      void refreshRenderBackendDiagnostics();
-    }).catch(() => {
-      // Ignore trimming failures triggered from settings changes.
-    });
+    workerClientRef.current?.trimResidentDocuments(value, activeTabId);
+    void refreshRenderBackendDiagnostics();
   }, [activeTabId, refreshRenderBackendDiagnostics, setMaxResidentDocs, workerClientRef]);
 
   const handleProfileChange = useCallback((profile: FilmProfile) => {
-    const { settings: nextSettings, lightSourceId, labStyleId } = resolveProfileApplication(profile, documentState);
+    const { settings: nextSettings, lightSourceId, labStyleId } = resolveProfileApplication(profile, documentState, {
+      profile: activeProfile,
+      defaultLightSourceId: window.localStorage.getItem('darkslide_default_light_source'),
+    });
     appendDiagnostic({
       level: 'info',
       code: 'PRESET_APPLIED',
@@ -866,7 +874,7 @@ export function useWorkspaceCommands({
     }));
     resetHistory(createHistoryEntry(nextSettings, labStyleId));
     savePreferences({ ...prefsSnapshotRef.current, lastProfileId: profile.id });
-  }, [documentState, prefsSnapshotRef, resetHistory, updateDocument]);
+  }, [activeProfile, documentState, prefsSnapshotRef, resetHistory, updateDocument]);
 
   const handleSavePreset = useCallback((name: string, metadata?: {
     filmStock?: string;
@@ -977,9 +985,7 @@ export function useWorkspaceCommands({
         pushToast({
           level: 'warning',
           title: 'Exported at 8-bit',
-          message: result.bitDepthDowngradeReason === 'dust-removal'
-            ? '16-bit RAW export is not available when dust removal is active yet, so the file was saved at 8-bit.'
-            : '16-bit output is not available for this render yet, so the file was saved at 8-bit.',
+          message: 'This scan has no 16-bit data to export, so the file was saved at 8-bit.',
         });
       }
 
@@ -1019,8 +1025,14 @@ export function useWorkspaceCommands({
             } : undefined,
             lightSourceProfileId: documentState.lightSourceId ?? null,
             labStyleId: documentState.labStyleId ?? null,
+            analysis: documentState.estimatedFilmBase ? {
+              filmBase: documentState.estimatedFilmBase,
+              densityBalance: documentState.estimatedDensityBalance ?? null,
+              flare: documentState.estimatedFlare ?? [0, 0, 0],
+              ...(documentState.conversionUpdate?.active === 'saved' ? { legacy: true as const } : {}),
+            } : undefined,
           });
-          await writeTextFileByPath(getSidecarPathForExport(saved.path), serializeSidecar(sidecar));
+          await writeSidecar(saved.path, serializeSidecar(sidecar));
         }
 
         appendDiagnostic({ level: 'info', code: 'EXPORT_SUCCESS', message: result.filename, context: { format: exportOptions.format } });
@@ -1513,9 +1525,9 @@ export function useWorkspaceCommands({
 
   const handleDrop = useCallback(async (event: React.DragEvent<HTMLDivElement>) => {
     event.preventDefault();
-    const files = Array.from(event.dataTransfer.files ?? []);
+    const files = await readDroppedFiles(event.dataTransfer, (file) => isSupportedFile(file) || isRawFile(file));
     await importFiles(files.map((file) => ({ file, path: getNativePathFromFile(file) })));
-  }, [importFiles]);
+  }, [importFiles, isRawFile, isSupportedFile]);
 
   const handleSelectTab = useCallback((tabId: string) => {
     setActiveTabId(tabId);
@@ -1539,6 +1551,7 @@ export function useWorkspaceCommands({
 
   return {
     importFile,
+    importFiles,
     handleSettingsChange,
     handleLabStyleChange,
     handleSidebarTabChange,

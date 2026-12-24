@@ -62,6 +62,10 @@ jobs:
           esac
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
+      - name: Verify the full local scan bench before publishing
+        if: steps.release.outputs.tag != ''
+        run: node evaluation/bench/release.mjs --verify
+
       - name: Create GitHub release
         if: steps.release.outputs.tag != ''
         shell: bash
@@ -134,6 +138,9 @@ jobs:
           npm run build:kernels
           npm run typecheck
           npm run test
+
+      - name: Compare WGSL with Rust on all bench tiles
+        run: npm run bench:gpu
 
       # With the signing key present, the build also writes the updater
       # bundles (.app.tar.gz, AppImage, NSIS/MSI) and their .sig files; the

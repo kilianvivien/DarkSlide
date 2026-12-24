@@ -1,19 +1,12 @@
 import {
   ColorProfileId,
-  ColorMatrix,
   ConversionSettings,
   CubeLut,
-  CurvePoint,
-  DensityBalance,
-  FilmBaseSample,
-  FilmBaseEstimate,
-  FilmProfileType,
   InputProfileSpec,
-  MaskTuning,
   ReadTileResult,
-  TonalCharacter,
 } from '../../types';
 import {
+  type ConversionRecipe,
   buildCurveLutBuffer,
   buildProcessingUniforms,
   FLOAT_CURVE_TABLE_SIZE,
@@ -502,30 +495,11 @@ export class WebGPUPipeline {
 
   private async runImagePipelineExclusive(
     imageData: ImageData,
-    settings: ConversionSettings,
-    isColor: boolean,
-    applyProcessing: boolean,
-    maskTuning?: MaskTuning,
-    colorMatrix?: ColorMatrix,
-    tonalCharacter?: TonalCharacter,
-    labStyleToneCurve?: CurvePoint[],
-    labStyleChannelCurves?: { r?: CurvePoint[]; g?: CurvePoint[]; b?: CurvePoint[] },
-    labTonalCharacterOverride?: Partial<TonalCharacter>,
-    labSaturationBias = 0,
-    labTemperatureBias = 0,
-    highlightDensityEstimate = 0,
-    inputProfileId: InputProfileSpec = 'srgb',
-    outputProfileId: ColorProfileId = 'srgb',
-    profileId: string | null = null,
-    filmType: FilmProfileType = 'negative',
-    estimatedFilmBaseSample: FilmBaseSample | FilmBaseEstimate | null = null,
-    estimatedDensityBalance: DensityBalance | null = null,
-    residualBaseOffset: [number, number, number] | null = null,
-    flareFloor: [number, number, number] | null = null,
-    lightSourceBias: [number, number, number] = [1, 1, 1],
-    cubeLut: CubeLut | null = null,
+    conversion: ConversionRecipe,
     sourceKey?: string,
   ) {
+    const { settings, labStyleToneCurve, labStyleChannelCurves, cubeLut = null } = conversion;
+    const applyProcessing = conversion.comparisonMode === 'processed';
     this.assertUsable();
 
     const expandedWidth = imageData.width;
@@ -568,28 +542,7 @@ export class WebGPUPipeline {
       this.uploadedSourceKey = sourceKey ?? null;
     }
 
-    const processingUniforms = buildProcessingUniforms(
-      settings,
-      isColor,
-      applyProcessing ? 'processed' : 'original',
-      maskTuning,
-      colorMatrix,
-      tonalCharacter,
-      labTonalCharacterOverride,
-      labSaturationBias,
-      labTemperatureBias,
-      highlightDensityEstimate,
-      inputProfileId,
-      outputProfileId,
-      profileId,
-      filmType,
-      residualBaseOffset,
-      flareFloor,
-      lightSourceBias,
-      estimatedFilmBaseSample,
-      estimatedDensityBalance,
-      cubeLut,
-    );
+    const processingUniforms = buildProcessingUniforms(conversion);
     const processingUniformsHash = hashFloat32Array(processingUniforms);
     if (processingUniformsHash !== this.lastProcessingUniformsHash) {
       this.device.queue.writeBuffer(
@@ -714,116 +667,11 @@ export class WebGPUPipeline {
     return new ImageData(this.extractPixels(expandedWidth, expandedHeight), expandedWidth, expandedHeight);
   }
 
-  private async processImageData(
-    imageData: ImageData,
-    settings: ConversionSettings,
-    isColor: boolean,
-    comparisonMode: 'processed' | 'original',
-    maskTuning?: MaskTuning,
-    colorMatrix?: ColorMatrix,
-    tonalCharacter?: TonalCharacter,
-    labStyleToneCurve?: CurvePoint[],
-    labStyleChannelCurves?: { r?: CurvePoint[]; g?: CurvePoint[]; b?: CurvePoint[] },
-    labTonalCharacterOverride?: Partial<TonalCharacter>,
-    labSaturationBias = 0,
-    labTemperatureBias = 0,
-    highlightDensityEstimate = 0,
-    inputProfileId: InputProfileSpec = 'srgb',
-    outputProfileId: ColorProfileId = 'srgb',
-    profileId: string | null = null,
-    filmType: FilmProfileType = 'negative',
-    estimatedFilmBaseSample?: FilmBaseSample | FilmBaseEstimate | null,
-    estimatedDensityBalance?: DensityBalance | null,
-    residualBaseOffset: [number, number, number] | null = null,
-    flareFloor: [number, number, number] | null = null,
-    lightSourceBias: [number, number, number] = [1, 1, 1],
-    cubeLut: CubeLut | null = null,
-    sourceKey?: string,
-  ) {
-    if (comparisonMode === 'original') {
+  async processPreviewImage(imageData: ImageData, conversion: ConversionRecipe, sourceKey?: string) {
+    if (conversion.comparisonMode === 'original') {
       return copyWholeImage(imageData.data, imageData.width, imageData.height);
     }
-
-    return this.runImagePipeline(
-      imageData,
-      settings,
-      isColor,
-      true,
-      maskTuning,
-      colorMatrix,
-      tonalCharacter,
-      labStyleToneCurve,
-      labStyleChannelCurves,
-      labTonalCharacterOverride,
-      labSaturationBias,
-      labTemperatureBias,
-      highlightDensityEstimate,
-      inputProfileId,
-      outputProfileId,
-      profileId,
-      filmType,
-      estimatedFilmBaseSample,
-      estimatedDensityBalance,
-      residualBaseOffset,
-      flareFloor,
-      lightSourceBias,
-      cubeLut,
-      sourceKey,
-    );
-  }
-
-  async processPreviewImage(
-    imageData: ImageData,
-    settings: ConversionSettings,
-    isColor: boolean,
-    comparisonMode: 'processed' | 'original',
-    maskTuning?: MaskTuning,
-    colorMatrix?: ColorMatrix,
-    tonalCharacter?: TonalCharacter,
-    labStyleToneCurve?: CurvePoint[],
-    labStyleChannelCurves?: { r?: CurvePoint[]; g?: CurvePoint[]; b?: CurvePoint[] },
-    labTonalCharacterOverride?: Partial<TonalCharacter>,
-    labSaturationBias = 0,
-    labTemperatureBias = 0,
-    highlightDensityEstimate = 0,
-    inputProfileId: InputProfileSpec = 'srgb',
-    outputProfileId: ColorProfileId = 'srgb',
-    profileId: string | null = null,
-    filmType: FilmProfileType = 'negative',
-    estimatedFilmBaseSample?: FilmBaseSample | FilmBaseEstimate | null,
-    estimatedDensityBalance?: DensityBalance | null,
-    residualBaseOffset: [number, number, number] | null = null,
-    flareFloor: [number, number, number] | null = null,
-    lightSourceBias: [number, number, number] = [1, 1, 1],
-    cubeLut: CubeLut | null = null,
-    sourceKey?: string,
-  ) {
-    return this.processImageData(
-      imageData,
-      settings,
-      isColor,
-      comparisonMode,
-      maskTuning,
-      colorMatrix,
-      tonalCharacter,
-      labStyleToneCurve,
-      labStyleChannelCurves,
-      labTonalCharacterOverride,
-      labSaturationBias,
-      labTemperatureBias,
-      highlightDensityEstimate,
-      inputProfileId,
-      outputProfileId,
-      profileId,
-      filmType,
-      estimatedFilmBaseSample,
-      estimatedDensityBalance,
-      residualBaseOffset,
-      flareFloor,
-      lightSourceBias,
-      cubeLut,
-      sourceKey,
-    );
+    return this.runImagePipeline(imageData, conversion, sourceKey);
   }
 
   async convertImageColorProfile(
@@ -836,83 +684,13 @@ export class WebGPUPipeline {
       return copyWholeImage(imageData.data, imageData.width, imageData.height);
     }
 
-    return this.runImagePipeline(
-      imageData,
-      settings,
-      true,
-      false,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      0,
-      0,
-      0,
-      inputProfileId,
-      outputProfileId,
-      null,
-      'negative',
-      undefined,
-      null,
-      null,
-      null,
-      [1, 1, 1],
-      null,
-    );
+    return this.runImagePipeline(imageData, {
+      settings, isColor: true, comparisonMode: 'original', inputProfileId, outputProfileId,
+    });
   }
 
-  async processTile(
-    tile: ReadTileResult,
-    settings: ConversionSettings,
-    isColor: boolean,
-    comparisonMode: 'processed' | 'original',
-    maskTuning?: MaskTuning,
-    colorMatrix?: ColorMatrix,
-    tonalCharacter?: TonalCharacter,
-    labStyleToneCurve?: CurvePoint[],
-    labStyleChannelCurves?: { r?: CurvePoint[]; g?: CurvePoint[]; b?: CurvePoint[] },
-    labTonalCharacterOverride?: Partial<TonalCharacter>,
-    labSaturationBias = 0,
-    labTemperatureBias = 0,
-    highlightDensityEstimate = 0,
-    inputProfileId: InputProfileSpec = 'srgb',
-    outputProfileId: ColorProfileId = 'srgb',
-    profileId: string | null = null,
-    filmType: FilmProfileType = 'negative',
-    estimatedFilmBaseSample?: FilmBaseSample | FilmBaseEstimate | null,
-    estimatedDensityBalance?: DensityBalance | null,
-    residualBaseOffset: [number, number, number] | null = null,
-    flareFloor: [number, number, number] | null = null,
-    lightSourceBias: [number, number, number] = [1, 1, 1],
-    cubeLut: CubeLut | null = null,
-  ) {
-    const processed = await this.processImageData(
-      tile.imageData,
-      settings,
-      isColor,
-      comparisonMode,
-      maskTuning,
-      colorMatrix,
-      tonalCharacter,
-      labStyleToneCurve,
-      labStyleChannelCurves,
-      labTonalCharacterOverride,
-      labSaturationBias,
-      labTemperatureBias,
-      highlightDensityEstimate,
-      inputProfileId,
-      outputProfileId,
-      profileId,
-      filmType,
-      estimatedFilmBaseSample,
-      estimatedDensityBalance,
-      residualBaseOffset,
-      flareFloor,
-      lightSourceBias,
-      cubeLut,
-    );
+  async processTile(tile: ReadTileResult, conversion: ConversionRecipe) {
+    const processed = await this.processPreviewImage(tile.imageData, conversion);
     return copyTrimmedTile(
       processed.data,
       processed.width,

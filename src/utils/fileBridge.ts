@@ -1,6 +1,9 @@
+import { withActivity } from './activityStore';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { RAW_EXTENSIONS, SUPPORTED_EXTENSIONS } from '../constants';
 import type { ExportFormat } from '../types';
+import { readBlobBytes } from './binaryEncoding';
+import { type ExportFile, NativeExportFile } from './nativeExport';
 import { getFileExtension } from './imagePipeline';
 import { trackCreateObjectURL, trackRevokeObjectURL } from './blobUrlTracker';
 import { isRawExtension } from './rawImport';
@@ -39,6 +42,9 @@ const PRESET_BACKUP_FILTER = {
   extensions: ['darkslide-library'],
 };
 
+// Start of the desktop error for a path the user has not chosen; see file_access.rs.
+const NOT_ALLOWED = 'DarkSlide needs your permission to use';
+
 const BROWSER_DIRECTORY_PREFIX = '[browser-dir] ';
 
 let selectedBrowserDirectoryHandle: FileSystemDirectoryHandle | null = null;
@@ -52,14 +58,9 @@ function getFileName(path: string) {
   return path.split(/[\\/]/).pop() ?? 'darkslide-import';
 }
 
-function joinPath(parent: string, child: string) {
-  return parent.endsWith('/') ? `${parent}${child}` : `${parent}/${child}`;
-}
-
-function isSupportedImportPath(path: string) {
-  const extension = getFileExtension(path).toLowerCase();
-  return SUPPORTED_EXTENSIONS.includes(extension as typeof SUPPORTED_EXTENSIONS[number])
-    || RAW_EXTENSIONS.includes(extension as typeof RAW_EXTENSIONS[number]);
+// Tauri rejects with the plain string returned by the Rust command.
+function isNotAllowed(error: unknown) {
+  return (error instanceof Error ? error.message : String(error)).startsWith(NOT_ALLOWED);
 }
 
 function triggerBrowserDownload(blob: Blob, filename: string) {
@@ -111,47 +112,17 @@ export interface SaveExportResult {
   path: string | null;
 }
 
-async function openDesktopFile(path: string): Promise<NativeOpenFileResult> {
-  const { readFile, stat } = await import('@tauri-apps/plugin-fs');
-  const fileName = getFileName(path);
-  const extension = getFileExtension(fileName);
-
-  if (isRawExtension(extension)) {
-    const metadata = await stat(path);
-    return {
-      file: new File([], fileName, { type: 'application/octet-stream' }),
-      path,
-      size: typeof metadata.size === 'number' ? metadata.size : 0,
-    };
-  }
-
-  const bytes = await readFile(path);
-  return {
-    file: new File([bytes], fileName, { type: getMimeTypeForFile(fileName) }),
-    path,
-    size: bytes.byteLength,
-  };
-}
-
-type DesktopFileSystem = Pick<typeof import('@tauri-apps/plugin-fs'), 'readFile' | 'stat'>;
-
 /**
  * A file reference whose bytes are read only when `arrayBuffer()` is called.
  * Multi-file and folder opens return these so a roll of large scans is not
  * held in memory all at once before the first one is processed.
  */
-async function openDesktopFileReference(path: string, fileSystem: DesktopFileSystem): Promise<NativeOpenFileResult> {
+async function openDesktopFileReference(path: string): Promise<NativeOpenFileResult> {
   const fileName = getFileName(path);
-  const extension = getFileExtension(fileName);
-  let size = 0;
-  try {
-    const metadata = await fileSystem.stat(path);
-    size = typeof metadata?.size === 'number' ? metadata.size : 0;
-  } catch {
-    // The size is informational; reading the file later reports real errors.
-  }
+  // The size is informational; reading the file later reports real errors.
+  const size = await invoke<number>('file_size_by_path', { path }).catch(() => 0);
 
-  if (isRawExtension(extension)) {
+  if (isRawExtension(getFileExtension(fileName))) {
     // RAW files are decoded natively from their path.
     return {
       file: new File([], fileName, { type: 'application/octet-stream' }),
@@ -165,10 +136,7 @@ async function openDesktopFileReference(path: string, fileSystem: DesktopFileSys
     size: { configurable: true, value: size },
     arrayBuffer: {
       configurable: true,
-      value: async () => {
-        const bytes = await fileSystem.readFile(path);
-        return bytes.slice().buffer;
-      },
+      value: () => invoke<ArrayBuffer>('read_file_by_path', { path }),
     },
   });
 
@@ -200,7 +168,7 @@ export async function openImageFile(): Promise<NativeOpenFileResult | null> {
     return null;
   }
 
-  return openDesktopFile(selected);
+  return openImageFileByPath(selected);
 }
 
 export async function openMultipleImageFiles(): Promise<NativeOpenFileResult[]> {
@@ -225,8 +193,7 @@ export async function openMultipleImageFiles(): Promise<NativeOpenFileResult[]> 
     return [];
   }
 
-  const fileSystem = await import('@tauri-apps/plugin-fs');
-  return Promise.all(selected.map((path) => openDesktopFileReference(path, fileSystem)));
+  return Promise.all(selected.map((path) => openDesktopFileReference(path)));
 }
 
 export async function pickRawFilePath(title: string): Promise<string | null> {
@@ -250,49 +217,65 @@ export async function openImageFolder(): Promise<NativeOpenFileResult[]> {
     return [];
   }
 
-  const [{ open }, { readDir, readFile, stat }] = await Promise.all([
-    import('@tauri-apps/plugin-dialog'),
-    import('@tauri-apps/plugin-fs'),
-  ]);
-
+  const { open } = await import('@tauri-apps/plugin-dialog');
   const selected = await open({
     title: 'Open Folder of Scans',
     directory: true,
     multiple: false,
+    recursive: true,
   });
 
   if (!selected || Array.isArray(selected)) {
     return [];
   }
 
-  const collectPaths = async (dirPath: string): Promise<string[]> => {
-    const entries = await readDir(dirPath);
-    const nestedPaths = await Promise.all(entries.map(async (entry) => {
-      if (!entry.name) {
-        return [] as string[];
-      }
+  const paths = await invoke<string[]>('list_folder_images', { path: selected });
+  return Promise.all(paths.map((path) => openDesktopFileReference(path)));
+}
 
-      const entryPath = joinPath(dirPath, entry.name);
-      if (entry.isDirectory) {
-        return collectPaths(entryPath);
-      }
+/**
+ * Scans dropped on the desktop window. A folder gives every scan inside it;
+ * other files come back as they are, so the caller can say why it refuses them.
+ */
+export async function openDroppedFiles(paths: string[]): Promise<NativeOpenFileResult[]> {
+  const found = await Promise.all(paths.map(async (path) => {
+    if (ALL_DIALOG_EXTENSIONS.some((extension) => path.toLowerCase().endsWith(`.${extension}`))) return [path];
+    return invoke<string[]>('list_folder_images', { path }).catch(() => [path]);
+  }));
+  return Promise.all(found.flat().map((path) => openDesktopFileReference(path)));
+}
 
-      return isSupportedImportPath(entryPath) ? [entryPath] : [];
-    }));
+/** Files dropped in the browser, with the scans of any dropped folder. */
+export async function readDroppedFiles(data: DataTransfer, isScan: (file: File) => boolean): Promise<File[]> {
+  // The entries are only readable during the event, before the first await.
+  const entries = Array.from(data.items ?? []).map((item) => item.webkitGetAsEntry?.() ?? null);
+  const plain = Array.from(data.files ?? []);
+  if (!entries.some((entry) => entry?.isDirectory)) return plain;
 
-    return nestedPaths.flat();
+  const walk = async (entry: FileSystemEntry): Promise<File[]> => {
+    if (entry.name.startsWith('.')) return [];
+    if (entry.isFile) {
+      return [await new Promise<File>((resolve, reject) => { (entry as FileSystemFileEntry).file(resolve, reject); })];
+    }
+    const reader = (entry as FileSystemDirectoryEntry).createReader();
+    const files: File[] = [];
+    // Each call gives at most 100 entries.
+    for (;;) {
+      const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => { reader.readEntries(resolve, reject); });
+      if (batch.length === 0) return files;
+      for (const child of batch.sort((left, right) => left.name.localeCompare(right.name))) files.push(...await walk(child));
+    }
   };
-
-  const filePaths = (await collectPaths(selected)).sort((left, right) => left.localeCompare(right));
-  return Promise.all(filePaths.map((path) => openDesktopFileReference(path, { readFile, stat })));
+  const files: File[] = [];
+  for (const entry of entries) {
+    if (entry) files.push(...(entry.isDirectory ? (await walk(entry)).filter(isScan) : await walk(entry)));
+  }
+  return files;
 }
 
 export async function openImageFileByPath(path: string): Promise<NativeOpenFileResult | null> {
   if (!isDesktopShell()) return null;
 
-  // Use Rust commands directly instead of the FS plugin so that files
-  // opened in a previous session (stored in recent files) remain accessible
-  // even though the dialog-granted FS scope has expired.
   const fileName = getFileName(path);
   const extension = getFileExtension(fileName);
 
@@ -313,12 +296,19 @@ export async function openImageFileByPath(path: string): Promise<NativeOpenFileR
   };
 }
 
-export async function saveExportBlobDetailed(blob: Blob, filename: string, format: ExportFormat): Promise<SaveExportResult> {
+/** Frees an export the desktop engine still holds and nobody will save. */
+async function discardNativeExport(file: ExportFile) {
+  if (file instanceof NativeExportFile) await invoke('discard_finished_export', { id: file.id }).catch(() => undefined);
+}
+
+function requireBlob(file: ExportFile) {
+  if (file instanceof NativeExportFile) throw new Error('This export can only be saved by the desktop app.');
+  return file;
+}
+
+export async function saveExportBlobDetailed(blob: ExportFile, filename: string, format: ExportFormat): Promise<SaveExportResult> {
   if (isDesktopShell()) {
-    const [{ save }, { writeFile }] = await Promise.all([
-      import('@tauri-apps/plugin-dialog'),
-      import('@tauri-apps/plugin-fs'),
-    ]);
+    const { save } = await import('@tauri-apps/plugin-dialog');
 
     const selected = await save({
       title: 'Export Image',
@@ -327,19 +317,27 @@ export async function saveExportBlobDetailed(blob: Blob, filename: string, forma
     });
 
     if (!selected) {
+      await discardNativeExport(blob);
       return { status: 'cancelled', path: null };
     }
 
-    const bytes = new Uint8Array(await blob.arrayBuffer());
-    await writeFile(selected, bytes);
+    await withActivity('save', `Saving ${filename}`, 'Writing to disk', async () => {
+      if (blob instanceof NativeExportFile) {
+        await invoke('save_finished_export_as', { id: blob.id, path: selected }).catch((error) => discardNativeExport(blob).then(() => { throw error; }));
+        return;
+      }
+      await invoke('save_file_binary', await readBlobBytes(blob), {
+        headers: { 'x-darkslide-path': encodeURIComponent(selected) },
+      });
+    });
     return { status: 'saved', path: selected };
   }
 
-  triggerBrowserDownload(blob, filename);
+  triggerBrowserDownload(requireBlob(blob), filename);
   return { status: 'saved', path: filename };
 }
 
-export async function saveExportBlob(blob: Blob, filename: string, format: ExportFormat) {
+export async function saveExportBlob(blob: ExportFile, filename: string, format: ExportFormat) {
   const result = await saveExportBlobDetailed(blob, filename, format);
   return result.status;
 }
@@ -359,14 +357,47 @@ export async function openDirectory(): Promise<string | null> {
     return `${BROWSER_DIRECTORY_PREFIX}${directory.name}`;
   }
 
-  const { open } = await import('@tauri-apps/plugin-dialog');
-  const selected = await open({
-    title: 'Choose Output Folder',
-    directory: true,
-    multiple: false,
-  });
+  return chooseDesktopFolder('Choose Output Folder');
+}
 
-  return typeof selected === 'string' ? selected : null;
+async function chooseDesktopFolder(title: string, defaultPath?: string): Promise<string | null> {
+  const { open } = await import('@tauri-apps/plugin-dialog');
+  const selected = await open({ title, defaultPath, directory: true, multiple: false });
+  if (typeof selected !== 'string') return null;
+  // Lets exports still go there after a restart.
+  await invoke('remember_export_folder', { path: selected });
+  return selected;
+}
+
+// Export folders saved by 1.3 were never recorded on the desktop side, so the
+// first export to one asks to confirm it. Later files follow the same answer.
+const confirmedFolders = new Map<string, string>();
+
+async function saveToDesktopFolder(file: ExportFile, filename: string, dirPath: string): Promise<string> {
+  const bytes = file instanceof NativeExportFile ? null : await readBlobBytes(file);
+  const write = async (directory: string) => {
+    const result = await withActivity('save', `Saving ${filename}`, 'Writing to disk', () => (
+      file instanceof NativeExportFile
+        ? invoke<SaveBlobToDirectoryResult>('save_finished_export', { id: file.id, directory, filename })
+        : invoke<SaveBlobToDirectoryResult>('save_blob_to_directory_binary', bytes!, {
+          headers: {
+            'x-darkslide-filename': encodeURIComponent(filename),
+            'x-darkslide-directory': encodeURIComponent(directory),
+          },
+        })
+    ));
+    return result.savedPath;
+  };
+
+  try {
+    return await write(confirmedFolders.get(dirPath) ?? dirPath);
+  } catch (error) {
+    if (!isNotAllowed(error)) throw error;
+    const confirmed = await chooseDesktopFolder('Confirm Export Folder', dirPath);
+    if (!confirmed) throw error;
+    confirmedFolders.set(dirPath, confirmed);
+    return write(confirmed);
+  }
 }
 
 export async function getDesktopDownloadsDirectory(): Promise<string | null> {
@@ -378,16 +409,10 @@ export async function getDesktopDownloadsDirectory(): Promise<string | null> {
   return downloadDir();
 }
 
-export async function saveToDirectory(blob: Blob, filename: string, dirPath: string): Promise<string> {
+export async function saveToDirectory(blob: ExportFile, filename: string, dirPath: string): Promise<string> {
   if (isDesktopShell()) {
-    const bytes = new Uint8Array(await blob.arrayBuffer());
-    const result = await invoke<SaveBlobToDirectoryResult>('save_blob_to_directory_binary', bytes, {
-      headers: {
-        'x-darkslide-filename': encodeURIComponent(filename),
-        'x-darkslide-directory': encodeURIComponent(dirPath),
-      },
-    });
-    return result.savedPath;
+    return saveToDesktopFolder(blob, filename, dirPath)
+      .catch((error) => discardNativeExport(blob).then(() => { throw error; }));
   }
 
   const picker = (window as Window & {
@@ -411,7 +436,7 @@ export async function saveToDirectory(blob: Blob, filename: string, dirPath: str
       } catch {
         const handle = await directory.getFileHandle(candidateName, { create: true });
         const writable = await handle.createWritable();
-        await writable.write(blob);
+        await writable.write(requireBlob(blob));
         await writable.close();
         return `${BROWSER_DIRECTORY_PREFIX}${directory.name}/${candidateName}`;
       }
@@ -420,16 +445,13 @@ export async function saveToDirectory(blob: Blob, filename: string, dirPath: str
     throw new Error('Could not determine a unique filename for the batch export.');
   }
 
-  triggerBrowserDownload(blob, filename);
+  triggerBrowserDownload(requireBlob(blob), filename);
   return filename;
 }
 
 export async function savePresetFile(json: string, filename: string): Promise<'saved' | 'cancelled'> {
   if (isDesktopShell()) {
-    const [{ save }, { writeTextFile }] = await Promise.all([
-      import('@tauri-apps/plugin-dialog'),
-      import('@tauri-apps/plugin-fs'),
-    ]);
+    const { save } = await import('@tauri-apps/plugin-dialog');
 
     const selected = await save({
       title: 'Export Preset',
@@ -441,7 +463,7 @@ export async function savePresetFile(json: string, filename: string): Promise<'s
       return 'cancelled';
     }
 
-    await writeTextFile(selected, json);
+    await invoke('write_text_file_by_path', { path: selected, content: json });
     return 'saved';
   }
 
@@ -454,10 +476,7 @@ export async function openPresetFile(): Promise<{ content: string; fileName: str
     return null;
   }
 
-  const [{ open }, { readTextFile }] = await Promise.all([
-    import('@tauri-apps/plugin-dialog'),
-    import('@tauri-apps/plugin-fs'),
-  ]);
+  const { open } = await import('@tauri-apps/plugin-dialog');
 
   const selected = await open({
     title: 'Import Preset',
@@ -475,17 +494,14 @@ export async function openPresetFile(): Promise<{ content: string; fileName: str
   }
 
   return {
-    content: await readTextFile(selected),
+    content: await invoke<string>('read_text_file_by_path', { path: selected }),
     fileName: getFileName(selected),
   };
 }
 
 export async function saveCubeLutFile(text: string, filename: string): Promise<'saved' | 'cancelled'> {
   if (isDesktopShell()) {
-    const [{ save }, { writeTextFile }] = await Promise.all([
-      import('@tauri-apps/plugin-dialog'),
-      import('@tauri-apps/plugin-fs'),
-    ]);
+    const { save } = await import('@tauri-apps/plugin-dialog');
 
     const selected = await save({
       title: 'Export LUT',
@@ -497,7 +513,7 @@ export async function saveCubeLutFile(text: string, filename: string): Promise<'
       return 'cancelled';
     }
 
-    await writeTextFile(selected, text);
+    await invoke('write_text_file_by_path', { path: selected, content: text });
     return 'saved';
   }
 
@@ -507,10 +523,7 @@ export async function saveCubeLutFile(text: string, filename: string): Promise<'
 
 export async function savePresetBackupFile(json: string, filename: string): Promise<'saved' | 'cancelled'> {
   if (isDesktopShell()) {
-    const [{ save }, { writeTextFile }] = await Promise.all([
-      import('@tauri-apps/plugin-dialog'),
-      import('@tauri-apps/plugin-fs'),
-    ]);
+    const { save } = await import('@tauri-apps/plugin-dialog');
 
     const selected = await save({
       title: 'Export Preset Backup',
@@ -522,7 +535,7 @@ export async function savePresetBackupFile(json: string, filename: string): Prom
       return 'cancelled';
     }
 
-    await writeTextFile(selected, json);
+    await invoke('write_text_file_by_path', { path: selected, content: json });
     return 'saved';
   }
 
@@ -535,10 +548,7 @@ export async function openPresetBackupFile(): Promise<{ content: string; fileNam
     return null;
   }
 
-  const [{ open }, { readTextFile }] = await Promise.all([
-    import('@tauri-apps/plugin-dialog'),
-    import('@tauri-apps/plugin-fs'),
-  ]);
+  const { open } = await import('@tauri-apps/plugin-dialog');
 
   const selected = await open({
     title: 'Import Preset Backup',
@@ -552,30 +562,29 @@ export async function openPresetBackupFile(): Promise<{ content: string; fileNam
   }
 
   return {
-    content: await readTextFile(selected),
+    content: await invoke<string>('read_text_file_by_path', { path: selected }),
     fileName: getFileName(selected),
   };
 }
 
-export async function readTextFileByPath(path: string): Promise<string> {
-  if (isDesktopShell()) {
-    return invoke<string>('read_text_file_by_path', { path });
-  }
-
-  throw new Error('Reading text files by path requires the desktop app.');
+/** Contents of the settings files saved next to a scan, most specific first. */
+export async function readSidecars(sourcePath: string): Promise<string[]> {
+  return isDesktopShell() ? invoke<string[]>('read_sidecars', { sourcePath }) : [];
 }
 
-export async function writeTextFileByPath(path: string, content: string): Promise<void> {
-  if (isDesktopShell()) {
-    await invoke('write_text_file_by_path', { path, content });
-    return;
-  }
+/** Saves the settings next to an image that has just been exported. */
+export async function writeSidecar(exportPath: string, content: string): Promise<void> {
+  if (!isDesktopShell()) throw new Error('Saving settings files requires the desktop app.');
+  await invoke('write_sidecar', { exportPath, content });
+}
 
-  throw new Error('Writing text files by path requires the desktop app.');
+/** Withdraws access to files opened earlier, except the ones listed. */
+export async function forgetOpenedFiles(keep: string[]): Promise<void> {
+  if (isDesktopShell()) await invoke('forget_opened_files', { keep });
 }
 
 export async function openInExternalEditor(
-  blob: Blob,
+  blob: ExportFile,
   filename: string,
   editorPath: string | null,
   outputDirectoryPath: string | null,
@@ -727,7 +736,7 @@ export async function confirmDeleteRoll(name: string, frameInfo: string): Promis
 
 export async function confirmRestartForUpdate(unsavedFrameCount: number): Promise<boolean> {
   const frames = unsavedFrameCount === 1 ? '1 open frame has' : `${unsavedFrameCount} open frames have`;
-  const message = `${frames} edits that have not been exported. Restarting closes ${unsavedFrameCount === 1 ? 'it' : 'them'} and those edits are lost.`;
+  const message = `${frames} edits that have not been exported. DarkSlide will offer to reopen ${unsavedFrameCount === 1 ? 'it' : 'them'} with those edits after the restart.`;
 
   if (isDesktopShell()) {
     const { ask } = await import('@tauri-apps/plugin-dialog');

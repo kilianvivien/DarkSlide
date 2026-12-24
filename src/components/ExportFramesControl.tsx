@@ -1,6 +1,8 @@
+import { useActivity } from '../hooks/useActivity';
+import { ProgressBar } from './ProgressBar';
 import { memo, useEffect, useState } from 'react';
 import { Download, Loader2, X } from 'lucide-react';
-import { SEGMENT_TRACK, segmentItem } from './ui';
+import { segmentTrack, segmentItem, PRIMARY_BUTTON } from './ui';
 
 export type ExportScope = 'current' | 'selected' | 'all';
 
@@ -10,7 +12,15 @@ export interface FrameExportProgress {
   currentName: string | null;
 }
 
+export interface FailedFrame {
+  id: string;
+  name: string;
+  message: string;
+}
+
 interface ExportFramesControlProps {
+  failures?: FailedFrame[];
+  onRetryFailed?: () => void;
   selectedCount: number;
   totalCount: number;
   isExporting: boolean;
@@ -22,9 +32,11 @@ interface ExportFramesControlProps {
 
 /**
  * The Export panel's main action. Every frame is exported with its own look;
- * the panel's format, size and colour settings apply to all of them.
+ * the panel's format, quality and color settings apply to all of them.
  */
 export const ExportFramesControl = memo(function ExportFramesControl({
+  failures = [],
+  onRetryFailed,
   selectedCount,
   totalCount,
   isExporting,
@@ -50,6 +62,7 @@ export const ExportFramesControl = memo(function ExportFramesControl({
   }, [totalCount]);
 
   const count = scope === 'current' ? 1 : scope === 'selected' ? selectedCount : totalCount;
+  const activity = useActivity('export', 'save');
   const busy = isExporting || progress !== null;
   const options: Array<{ id: ExportScope; label: string; disabled: boolean }> = [
     { id: 'current', label: 'This frame', disabled: false },
@@ -59,7 +72,7 @@ export const ExportFramesControl = memo(function ExportFramesControl({
 
   return (
     <section aria-label="Export frames" className="space-y-2.5">
-      <div role="radiogroup" aria-label="Frames to export" className={`${SEGMENT_TRACK} grid-cols-3`}>
+      <div role="radiogroup" aria-label="Frames to export" {...segmentTrack(options.length, options.findIndex((option) => option.id === scope))}>
         {options.map((option) => (
           <button
             key={option.id}
@@ -93,9 +106,8 @@ export const ExportFramesControl = memo(function ExportFramesControl({
               <X size={11} /> Cancel
             </button>
           </div>
-          <div className="mt-2 h-1 overflow-hidden rounded-full bg-zinc-800">
-            <div className="h-full rounded-full bg-accent-400 transition-all duration-300" style={{ width: `${(progress.done / Math.max(1, progress.total)) * 100}%` }} />
-          </div>
+          {activity && <p className="mt-1 truncate text-[11px] tabular-nums text-zinc-500">{activity.step}</p>}
+          <ProgressBar label="Exporting frames" fraction={(progress.done + (activity?.fraction ?? 0)) / Math.max(1, progress.total)} className="mt-2" />
         </div>
       ) : (
         <button
@@ -103,7 +115,7 @@ export const ExportFramesControl = memo(function ExportFramesControl({
           onClick={() => (scope === 'current' ? onExportCurrent() : onExportFrames(scope))}
           disabled={busy}
           aria-busy={isExporting}
-          className="grid w-full grid-cols-[1rem_auto] items-center justify-center gap-2 rounded-lg bg-zinc-100 px-4 py-2.5 text-sm font-semibold text-zinc-950 shadow-lg shadow-black/20 transition-colors hover:bg-white disabled:opacity-50"
+          className={`${PRIMARY_BUTTON} grid w-full grid-cols-[1rem_auto] items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm`}
         >
           {isExporting ? <Loader2 size={15} className="shrink-0 animate-spin" /> : <Download size={15} className="shrink-0" />}
           <span className="whitespace-nowrap">
@@ -111,9 +123,29 @@ export const ExportFramesControl = memo(function ExportFramesControl({
           </span>
         </button>
       )}
+      {failures.length > 0 && !progress && (
+        <div role="alert" className="rounded-lg border border-red-900/50 bg-red-950/20 p-3 text-[11px]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-red-200">{failures.length === 1 ? '1 frame was' : `${failures.length} frames were`} not exported</span>
+            <button
+              type="button"
+              onClick={onRetryFailed}
+              disabled={busy}
+              className="shrink-0 rounded-md border border-zinc-700 px-2 py-1 text-zinc-200 transition-colors hover:bg-zinc-800 disabled:opacity-40"
+            >
+              Retry
+            </button>
+          </div>
+          <ul className="mt-1.5 max-h-24 space-y-1 overflow-y-auto text-zinc-400">
+            {failures.map((frame) => (
+              <li key={frame.id} className="break-words"><span className="text-zinc-200">{frame.name}</span> · {frame.message}</li>
+            ))}
+          </ul>
+        </div>
+      )}
       {scope !== 'current' && !progress && (
         <p className="text-[10px] leading-relaxed text-zinc-500">
-          Each frame keeps its own look and file name; the Custom Export format, size and colour settings apply to all of them.
+          Each frame keeps its own look and file name; the Custom Export format, quality and color settings apply to all of them.
         </p>
       )}
     </section>

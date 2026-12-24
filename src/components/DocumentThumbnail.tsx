@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { LAB_STYLE_PROFILES_MAP } from '../constants';
+import { resolveLabStyle } from '../constants';
 import { FilmProfile, LightSourceProfile, WorkspaceDocument } from '../types';
 import { getResolvedInputProfileId } from '../utils/appHelpers';
 import { computeHighlightDensity } from '../utils/imagePipeline';
@@ -37,7 +37,7 @@ export function DocumentThumbnail({
 
     const renderThumbnail = async () => {
       try {
-        const labStyle = document.labStyleId ? LAB_STYLE_PROFILES_MAP[document.labStyleId] ?? null : null;
+        const labStyle = resolveLabStyle(document.labStyleId, profile, document.settings);
         const result = await workerClient.render({
           documentId: document.id,
           settings: document.settings,

@@ -1,5 +1,6 @@
 import { createDefaultSettings, FILM_PROFILES, FILM_STOCK_DENSITY_PRESETS, resolveLightSourceIdForProfile } from '../constants';
-import type { ConversionSettings, FilmProfile, ScannerType, WorkspaceDocument } from '../types';
+import type { ConversionSettings, FilmProfile, ScannerType, StartupTone, WorkspaceDocument } from '../types';
+import { clamp } from './math';
 import { isRawWorkspaceDocument } from './pipelineIntent';
 
 export function preserveProfileCalibration(settings: ConversionSettings, profile: FilmProfile): ConversionSettings {
@@ -14,16 +15,74 @@ export function preserveProfileCalibration(settings: ConversionSettings, profile
 
 const BUILTIN_PROFILE_IDS = new Set(FILM_PROFILES.map((profile) => profile.id));
 
-// The built-in profiles' red/green/blue balances were tuned on RAW decoded
-// through the camera matrix with a fixed stock density preset. A RAW is now
-// inverted in camera-native RGB with a density balance measured on the scan,
-// and stacking those gains on top of it tinted every frame warm. A preset the
-// user saved keeps the balances they chose.
-export function withCameraRawChannelGains(settings: ConversionSettings, profile: Pick<FilmProfile, 'id'>): ConversionSettings {
+// The built-in profiles' red/green/blue balances were tuned on top of a fixed
+// stock density preset. Scans now use a density balance measured on the film,
+// and stacking those gains on top of it tinted every frame. A preset the user
+// saved keeps the balances they chose.
+export function withNeutralChannelGains(settings: ConversionSettings, profile: Pick<FilmProfile, 'id'>): ConversionSettings {
   if (!BUILTIN_PROFILE_IDS.has(profile.id)) {
     return settings;
   }
   return { ...settings, redBalance: 1, greenBalance: 1, blueBalance: 1 };
+}
+
+/** False for edits made on a TIFF or JPEG before 1.4: they keep the fixed balance of their preset. */
+export function usesMeasuredBalance(document: Pick<WorkspaceDocument, 'source' | 'rawImportProfile' | 'estimatedDensityBalance' | 'conversionUpdate'>) {
+  if (isRawWorkspaceDocument(document)) return true;
+  const balance = document.estimatedDensityBalance;
+  return Boolean(balance) && balance?.source !== 'auto-histogram' && document.conversionUpdate?.active !== 'saved';
+}
+
+const gainsOf = ({ redBalance, greenBalance, blueBalance }: ConversionSettings) => ({ redBalance, greenBalance, blueBalance });
+const sameGains = (left: ConversionSettings, right: ConversionSettings) => (
+  left.redBalance === right.redBalance && left.greenBalance === right.greenBalance && left.blueBalance === right.blueBalance
+);
+
+/** Settings and state for showing a 1.3 edit with its own analysis or today's. Gains the user changed stay. */
+export function switchConversion(document: WorkspaceDocument, profile: FilmProfile, active: 'saved' | 'current'): Pick<WorkspaceDocument, 'settings' | 'conversionUpdate'> {
+  const { settings, conversionUpdate } = document;
+  if (!conversionUpdate) return { settings, conversionUpdate };
+  const neutral = withNeutralChannelGains(settings, profile);
+  const { savedGains } = conversionUpdate;
+  if (active === 'saved') {
+    return {
+      settings: savedGains && sameGains(settings, neutral) ? { ...settings, ...savedGains } : settings,
+      conversionUpdate: { ...conversionUpdate, active, savedGains: undefined },
+    };
+  }
+  const isPresetGain = conversionUpdate.current.densityBalance?.source === 'camera-measured'
+    && sameGains(settings, profile.defaultSettings) && !sameGains(settings, neutral);
+  return isPresetGain
+    ? { settings: neutral, conversionUpdate: { ...conversionUpdate, active, savedGains: gainsOf(settings) } }
+    : { settings, conversionUpdate: { ...conversionUpdate, active } };
+}
+
+const NO_FITTED_TONE: StartupTone = { exposure: 0, blackPoint: 0 };
+
+// Moves settings to another negative: takes out the tone fitted to the one
+// they came from and adds the new one's. Settings without a fitted part are
+// meant exactly as they are.
+export function refitTone(settings: ConversionSettings, tone: StartupTone | null | undefined): ConversionSettings {
+  if (!settings.fittedTone) return settings;
+  const next = tone ?? NO_FITTED_TONE;
+  return {
+    ...settings,
+    exposure: clamp(settings.exposure - settings.fittedTone.exposure + next.exposure, -100, 100),
+    blackPoint: clamp(settings.blackPoint - settings.fittedTone.blackPoint + next.blackPoint, 0, 80),
+    contrast: clamp(settings.contrast - (settings.fittedTone.contrast ?? 0) + (next.contrast ?? 0), -100, 100),
+    saturation: clamp(settings.saturation - (settings.fittedTone.saturation ?? 0) + (next.saturation ?? 0), 0, 200),
+    fittedTone: { ...next },
+  };
+}
+
+// Adds the exposure and black point fitted to this negative to a built-in
+// preset. A preset saved from a fitted negative gets the same treatment; one
+// saved by 1.3 is applied exactly as saved, and a LUT does its own conversion.
+export function withStartupTone(settings: ConversionSettings, profile: FilmProfile, tone: StartupTone | null | undefined): ConversionSettings {
+  if (!BUILTIN_PROFILE_IDS.has(profile.id) || profile.lut || (profile.filmType ?? 'negative') !== 'negative') {
+    return refitTone(settings, tone);
+  }
+  return refitTone({ ...settings, fittedTone: settings.fittedTone ?? NO_FITTED_TONE }, tone);
 }
 
 export function buildProfileSettingsForDocument(profile: FilmProfile, document: WorkspaceDocument | null) {
@@ -31,8 +90,9 @@ export function buildProfileSettingsForDocument(profile: FilmProfile, document: 
   const isRawStartup = Boolean(rawProfile && profile.id === rawProfile.id);
   let next = createDefaultSettings(structuredClone(isRawStartup ? rawProfile!.defaultSettings : profile.defaultSettings));
 
+  if (!isRawStartup) next = withStartupTone(next, profile, document?.startupTone);
+  if (document && !isRawStartup && usesMeasuredBalance(document)) next = withNeutralChannelGains(next, profile);
   if (document && isRawWorkspaceDocument(document) && !isRawStartup) {
-    next = withCameraRawChannelGains(next, profile);
     // An automatic estimate stays in worker analysis, with its confidence.
     // Only an explicitly picked/shared reference can be carried forward.
     if ((profile.filmType ?? 'negative') === 'negative') {
@@ -54,6 +114,7 @@ export function buildProfileSettingsForDocument(profile: FilmProfile, document: 
   }
   if (document && profile.includesImageRepairs === false && next.dustRemoval) {
     next.dustRemoval.marks = structuredClone(document.settings.dustRemoval?.marks ?? []);
+    next.dustRemoval.dismissed = structuredClone(document.settings.dustRemoval?.dismissed);
   }
   return next;
 }
@@ -61,13 +122,30 @@ export function buildProfileSettingsForDocument(profile: FilmProfile, document: 
 // Everything applying a profile changes on a document. A profile that names a
 // light source or lab style sets it (null clears it); one that leaves the key
 // out keeps the document's, adapting a CS-Lite light source to the film type.
-export function resolveProfileApplication(profile: FilmProfile, document: WorkspaceDocument | null) {
+// Only slides use the default light source, so `previous` tells when a scan
+// becomes a slide or stops being one.
+export function resolveProfileApplication(
+  profile: FilmProfile,
+  document: WorkspaceDocument | null,
+  previous?: { profile: FilmProfile; defaultLightSourceId: string | null },
+) {
+  const isSlide = profile.filmType === 'slide';
+  let lightSourceId = document?.lightSourceId;
+  if (previous && isSlide !== (previous.profile.filmType === 'slide')) {
+    lightSourceId = isSlide ? lightSourceId ?? previous.defaultLightSourceId : null;
+  }
+  const settings = buildProfileSettingsForDocument(profile, document);
+  if (document && !profile.isCustom) {
+    // A built-in look says nothing about framing or repairs, so they stay.
+    const { crop, rotation, levelAngle, dustRemoval } = structuredClone(document.settings);
+    Object.assign(settings, { crop, rotation, levelAngle, dustRemoval });
+  }
   const hasOwn = (key: 'lightSourceId' | 'labStyleId') => Object.prototype.hasOwnProperty.call(profile, key);
   return {
-    settings: buildProfileSettingsForDocument(profile, document),
+    settings,
     lightSourceId: hasOwn('lightSourceId')
       ? (profile.lightSourceId ?? null)
-      : resolveLightSourceIdForProfile(profile, document?.lightSourceId),
+      : resolveLightSourceIdForProfile(profile, lightSourceId),
     labStyleId: hasOwn('labStyleId')
       ? (profile.labStyleId ?? null)
       : (document?.labStyleId ?? null),
@@ -80,14 +158,18 @@ export function createPresetRecipe(
   metadata: { id: string; name: string; filmStock?: string; scannerType?: ScannerType | null; folderId?: string | null; saveFraming?: boolean },
   tags: string[],
 ): FilmProfile {
-  const settings = preserveProfileCalibration(document.settings, profile);
+  // The look only: the exposure this one negative needed stays with it.
+  const settings = refitTone(preserveProfileCalibration(document.settings, profile), null);
   if (!metadata.saveFraming) {
     settings.crop = { x: 0, y: 0, width: 1, height: 1, aspectRatio: null };
     settings.rotation = 0;
     settings.levelAngle = 0;
   }
   // Repair coordinates belong to the source image, never to a reusable look.
-  if (settings.dustRemoval) settings.dustRemoval.marks = [];
+  if (settings.dustRemoval) {
+    settings.dustRemoval.marks = [];
+    delete settings.dustRemoval.dismissed;
+  }
   return {
     ...structuredClone(profile),
     id: metadata.id,

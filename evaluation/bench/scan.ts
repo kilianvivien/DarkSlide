@@ -3,16 +3,16 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 import { DEFAULT_DUST_REMOVAL, FILM_PROFILES } from '../../src/constants';
-import type { ColorMatrix, DensityBalance, DustMark, FilmBaseEstimate } from '../../src/types';
-import { detectDustMarks } from '../../src/utils/dustDetection';
+import type { ColorMatrix, DensityBalance, DustMark, FilmBaseEstimate, FilmProfile } from '../../src/types';
+import { findDust } from '../../src/utils/dustEvidence';
 import { estimateFlare } from '../../src/utils/flareEstimation';
 import {
   applyCrushGuard, applyInversionStage, asCameraMeasuredBalance, composeCameraColorMatrix, computeHighlightDensity,
   computeRawDensityBalance, computeResidualBaseOffset, getFilmBaseBalance, processFloatRaster, resolveDensityInversionParams,
 } from '../../src/utils/imagePipeline';
-import { withCameraRawChannelGains } from '../../src/utils/presetRecipe';
+import { withNeutralChannelGains, withStartupTone } from '../../src/utils/presetRecipe';
 import {
-  computeBrightPercentileSample, decodeRawIpcPayload, estimateFilmBase16, estimateRawStartupExposure,
+  computeBrightPercentileSample, decodeRawIpcPayload, estimateFilmBase16, estimateStartupTone,
 } from '../../src/utils/rawImport';
 
 type Box = [number, number, number, number];
@@ -93,12 +93,12 @@ function analyse(r: Raster) {
   const raw = estimateFilmBase16(r.d, r.w, r.h);
   const preview = reduce(r, Math.max(1, Math.round(Math.max(r.w, r.h) / 512)));
   const flarePreview = reduce(r, Math.max(1, Math.round(Math.max(r.w, r.h) / 1024)));
-  const flare = estimateFlare(flarePreview.data, flarePreview.width, flarePreview.height);
-  if (!raw) return { base: null, balance: null, flare, exposure: 0, preview: flarePreview };
+  if (!raw) return { base: null, balance: null, flare: [0, 0, 0] as Triple, startup: { exposure: 0, blackPoint: 0 }, preview: flarePreview };
   const guarded = applyCrushGuard(raw, preview, computeBrightPercentileSample(preview.data, preview.width, preview.height, 4),
     computeRawDensityBalance(r.d, r.w, r.h, raw.sample), 'srgb');
+  const flare = estimateFlare(flarePreview.data, flarePreview.width, flarePreview.height, guarded.estimate.sample);
   return { base: guarded.estimate, balance: asCameraMeasuredBalance(guarded.densityBalance), flare,
-    exposure: estimateRawStartupExposure(r.d, r.w, r.h, 65535, raw), preview: flarePreview };
+    startup: estimateStartupTone(r.d, r.w, r.h, 3, 65535, guarded.estimate), preview: flarePreview };
 }
 type Analysis = ReturnType<typeof analyse>;
 
@@ -128,25 +128,40 @@ function describe(a: Analysis, reference: Triple | null) {
   if (!a.base) return { source: 'none' };
   const code = [a.base.sample.r, a.base.sample.g, a.base.sample.b] as Triple;
   const error = reference ? code.map((v, c) => density(v) - reference[c]) : null;
-  return { base: code, source: a.base.source, confidence: round(a.base.confidence, 2), flare: a.flare, exposure: a.exposure,
+  return { base: code, source: a.base.source, confidence: round(a.base.confidence, 2), flare: a.flare, startup: a.startup,
     balance: a.balance && [round(a.balance.scaleR), round(a.balance.scaleB), a.balance.source],
     ...(error ? { error: error.map((v) => round(v)), worst: round(Math.max(...error.map(Math.abs))), cast: round(Math.max(...error) - Math.min(...error)) } : {}) };
 }
 
-function profileFor(scan: Scan) {
-  const profile = FILM_PROFILES.find((entry) => entry.id === (scan.film === 'bw' ? 'generic-bw' : 'generic-color'))!;
-  const settings = withCameraRawChannelGains(structuredClone(profile.defaultSettings), profile);
+function profileFor(scan: Scan, profile = FILM_PROFILES.find((entry) => entry.id === (scan.film === 'bw' ? 'generic-bw' : 'generic-color'))!) {
+  const settings = withNeutralChannelGains(structuredClone(profile.defaultSettings), profile);
   return { profile, settings, isColor: profile.type === 'color' };
 }
 
-function render(r: Raster, scan: Scan, a: Analysis, cameraMatrix: ColorMatrix | null) {
-  const { profile, settings, isColor } = profileFor(scan);
-  settings.exposure += a.exposure;
-  const small = reduceFloat(r, 6);
+function render(r: Raster, scan: Scan, a: Analysis, cameraMatrix: ColorMatrix | null, preset?: FilmProfile, small = reduceFloat(r, 6)) {
+  const { profile, settings: look, isColor } = profileFor(scan, preset);
+  const settings = withStartupTone(look, profile, a.startup);
   const residual = computeResidualBaseOffset(a.preview, settings, isColor, 'negative', 'srgb', 'srgb', [1, 1, 1], a.flare, profile.id, a.base, a.balance);
-  const run = (highlight: number, custom = settings) => processFloatRaster({ ...small, data: small.data.slice() }, custom, isColor, 'processed', profile.maskTuning,
-    composeCameraColorMatrix(profile.colorMatrix, cameraMatrix), profile.tonalCharacter, undefined, undefined, undefined, 0, 0, highlight,
-    'srgb', 'srgb', profile.id, 'negative', residual, a.flare, [1, 1, 1], a.base, a.balance);
+  const run = (highlight: number, custom = settings) => processFloatRaster({ ...small, data: small.data.slice() }, {
+    settings: custom,
+    isColor,
+    comparisonMode: 'processed',
+    maskTuning: profile.maskTuning,
+    colorMatrix: composeCameraColorMatrix(profile.colorMatrix, cameraMatrix),
+    tonalCharacter: profile.tonalCharacter,
+    labSaturationBias: 0,
+    labTemperatureBias: 0,
+    highlightDensityEstimate: highlight,
+    inputProfileId: 'srgb',
+    outputProfileId: 'srgb',
+    profileId: profile.id,
+    filmType: 'negative',
+    residualBaseOffset: residual,
+    flareFloor: a.flare,
+    lightSourceBias: [1, 1, 1],
+    estimatedFilmBaseSample: a.base,
+    estimatedDensityBalance: a.balance,
+  });
   const image = run(0);
   const out = new Uint8ClampedArray(small.width * small.height * 4).fill(255);
   const histogram = { r: new Array(256).fill(0), g: new Array(256).fill(0), b: new Array(256).fill(0), l: new Array(256).fill(0) };
@@ -162,6 +177,24 @@ function render(r: Raster, scan: Scan, a: Analysis, cameraMatrix: ColorMatrix | 
   const at = (q: number) => Math.round(luma[Math.floor((luma.length - 1) * q)]);
   return { image: new ImageData(out, small.width, small.height), tone: { p1: at(0.01), p50: at(0.5), p99: at(0.99) } };
 }
+// How a preset opens this scan: tone, lost shadows and highlights, and the
+// colour of the middle tones (red and blue against green).
+function presetLook(image: ImageData) {
+  const luma: number[] = [];
+  const red: number[] = [];
+  const blue: number[] = [];
+  for (let i = 0; i < image.data.length; i += 4) {
+    const [r, g, b] = [image.data[i], image.data[i + 1], image.data[i + 2]];
+    const l = 0.299 * r + 0.587 * g + 0.114 * b;
+    luma.push(l);
+    if (l > 40 && l < 215) { red.push(r - g); blue.push(b - g); }
+  }
+  const at = (list: number[], q: number) => list.sort((x, y) => x - y)[Math.floor((list.length - 1) * q)] ?? 0;
+  const share = (test: (l: number) => boolean) => round((100 * luma.filter(test).length) / luma.length, 1);
+  return { crushed: share((l) => l <= 4), blown: share((l) => l >= 251), p5: Math.round(at(luma, 0.05)), p50: Math.round(at(luma, 0.5)), p95: Math.round(at(luma, 0.95)),
+    red: Math.round(at(red, 0.5)), blue: Math.round(at(blue, 0.5)) };
+}
+
 function reduceFloat(r: Raster, k: number) {
   const width = Math.floor(r.w / k);
   const height = Math.floor(r.h / k);
@@ -174,7 +207,7 @@ function reduceFloat(r: Raster, k: number) {
   return { width, height, data };
 }
 
-// Mirrors handleDustDetect: an 8-bit positive at about 3072 px, no camera matrix.
+// The picture the dust sheets are drawn from.
 function dustPositive(r: Raster, scan: Scan, a: Analysis, k: number) {
   const { profile, settings, isColor } = profileFor(scan);
   const residual = computeResidualBaseOffset(a.preview, settings, isColor, 'negative', 'srgb', 'srgb', [1, 1, 1], a.flare, profile.id, a.base, a.balance);
@@ -275,6 +308,34 @@ function visibleDefects(clean: Raster, dirty: Raster, defects: Defect[], base: T
   });
 }
 
+// The stricter test: noticeable with the whole frame about 2000 px wide, at
+// 8% of the tone range and well above the detail around it.
+function noticeableDefects(clean: Raster, dirty: Raster, defects: Defect[], base: Triple) {
+  const box = Math.max(1, Math.round(Math.max(clean.w, clean.h) / 2000));
+  const tone = (r: Raster, cx: number, cy: number) => {
+    let sum = 0;
+    for (let j = 0; j < box; j += 1) for (let i = 0; i < box; i += 1) {
+      const x = Math.max(0, Math.min(r.w - 1, Math.round(cx) + i - (box >> 1)));
+      const y = Math.max(0, Math.min(r.h - 1, Math.round(cy) + j - (box >> 1)));
+      sum += 1 - Math.min(1, decode(r.d[(y * r.w + x) * 3 + 1] / 65535) * 10 ** base[1]) ** (1 / 2.2);
+    }
+    return sum / box ** 2;
+  };
+  return defects.flatMap((defect) => {
+    const step = Math.max(1, Math.floor(defect.points.length / 24));
+    const points = defect.points.filter((_, i) => i % step === 0);
+    const signal = points.reduce((sum, p) => sum + Math.abs(tone(dirty, p.x, p.y) - tone(clean, p.x, p.y)), 0) / points.length;
+    const ring = points.flatMap((p) => Array.from({ length: 16 }, (_, a) => {
+      const reach = defect.radius + (a % 2 ? 4 : 2) * box;
+      return tone(clean, p.x + Math.cos(a * 0.3927) * reach, p.y + Math.sin(a * 0.3927) * reach);
+    }));
+    const mean = ring.reduce((sum, v) => sum + v, 0) / ring.length;
+    const deviation = Math.sqrt(ring.reduce((sum, v) => sum + (v - mean) ** 2, 0) / ring.length);
+    // Smooth ground, such as a sky: where dust is most annoying.
+    return signal > Math.max(0.08, deviation * 3) ? [{ defect, smooth: deviation < 0.015 }] : [];
+  });
+}
+
 function covers(mark: DustMark, x: number, y: number, w: number, h: number, slack: number) {
   const diagonal = Math.hypot(w, h);
   const reach = mark.radius * diagonal + slack;
@@ -337,13 +398,16 @@ const [fx0, fy0, fx1, fy1] = scan.frame.map((v) => v * 12);
 const margin = 60;
 const boxes: Record<string, Box> = { 'trim-3%': [0.03, 0.03, 0.97, 0.97].map((v, i) => Math.round(v * (i % 2 ? full.h : full.w))) as Box, 'picture-only': [fx0 + margin, fy0 + margin, fx1 - margin, fy1 - margin] };
 let picture = full;
+let croppedTone = null;
 for (const [name, box] of Object.entries(boxes)) {
   const cut = crop(full, ...box);
   const a = analyse(cut);
   variants[name] = { baseVisible: inside(...box), ...describe(a, reference.density) };
   if (name === 'picture-only') {
     picture = cut;
-    writePng(`${outDir}/${scan.id}-cropped.png`, render(cut, scan, a, raw.cameraColorMatrix ?? null).image);
+    const cropped = render(cut, scan, a, raw.cameraColorMatrix ?? null);
+    croppedTone = cropped.tone;
+    writePng(`${outDir}/${scan.id}-cropped.png`, cropped.image);
   }
 }
 
@@ -355,25 +419,45 @@ const manualBalance: DensityBalance | null = asCameraMeasuredBalance(computeRawD
 const picked = render(picture, scan, { ...asIs, base: manualBase, balance: manualBalance }, raw.cameraColorMatrix ?? null);
 writePng(`${outDir}/${scan.id}-reference-base.png`, picked.image);
 
-const k = 2;
-const maxRadius = DEFAULT_DUST_REMOVAL.autoMaxRadius * (3072 / 2048);
-const positive = dustPositive(picture, scan, asIs, k);
+const presetSmall = reduceFloat(picture, 20);
+const presetLooks = (a: Analysis, matrix: ColorMatrix | null) => Object.fromEntries(FILM_PROFILES
+  .filter((profile) => (profile.filmType ?? 'negative') === 'negative' && (profile.type === 'bw') === (scan.film === 'bw'))
+  .map((profile) => [profile.id, presetLook(render(picture, scan, a, matrix, profile, presetSmall).image)]));
+const presets = presetLooks(asIs, raw.cameraColorMatrix ?? null);
+// The same pixels treated as a TIFF or JPEG, which have no camera matrix.
+const presetsAsRaster = presetLooks(asIs, null);
+
+const detect = (r: Raster, sensitivity: number) => findDust({ data: r.d, width: r.w, height: r.h, channels: 3 },
+  { sensitivity, maxRadius: DEFAULT_DUST_REMOVAL.autoMaxRadius, mode: 'both', filmBase: asIs.base?.sample ?? null });
+const positive = dustPositive(picture, scan, asIs, 2);
 const start = performance.now();
-const real = detectDustMarks(positive, 50, maxRadius, 'both');
+const real = detect(picture, 50);
 const detectMs = Math.round(performance.now() - start);
-markSheet(`${outDir}/${scan.id}-marks.png`, positive, real);
+const repairs = real.filter((mark) => !mark.review);
+const review = real.filter((mark) => mark.review);
+markSheet(`${outDir}/${scan.id}-marks.png`, positive, repairs);
+markSheet(`${outDir}/${scan.id}-review.png`, positive, review);
 const defects = makeDefects(picture, scan.id);
 const dirty = inject(picture, defects);
 const visible = visibleDefects(picture, dirty, defects, reference.density);
-const dirtyPositive = dustPositive(dirty, scan, asIs, k);
+// Per kind: found at all, repaired without asking, number of visible defects;
+// then the same three for the noticeable ones, and for those on smooth ground.
+const noticeable = new Map(noticeableDefects(picture, dirty, visible, reference.density).map((n) => [n.defect, n.smooth]));
 const recall: Record<string, unknown> = {};
-for (const sensitivity of [50, 80]) {
-  const marks = detectDustMarks(dirtyPositive, sensitivity, maxRadius, 'both');
+const levels: Record<string, number[]> = {};
+for (const sensitivity of [20, 50, 80]) {
+  const clean = sensitivity === 50 ? real : detect(picture, sensitivity);
+  levels[sensitivity] = [clean.filter((mark) => !mark.review).length, clean.filter((mark) => mark.review).length];
+  const marks = detect(dirty, sensitivity);
+  const repaired = marks.filter((mark) => !mark.review);
+  const count = (pool: Defect[], list: DustMark[]) => pool.filter((d) => isFound(d, list, picture.w, picture.h)).length;
   recall[sensitivity] = Object.fromEntries((['speck', 'hair', 'scratch'] as const).map((kind) => {
     const pool = visible.filter((d) => d.kind === kind);
-    return [kind, [pool.filter((d) => isFound(d, marks, picture.w, picture.h)).length, pool.length]];
+    const clear = pool.filter((d) => noticeable.has(d));
+    const smooth = clear.filter((d) => noticeable.get(d));
+    return [kind, [count(pool, marks), count(pool, repaired), pool.length, count(clear, marks), count(clear, repaired), clear.length, count(smooth, marks), count(smooth, repaired), smooth.length]];
   }));
 }
 writeFileSync(`${outDir}/${scan.id}.json`, JSON.stringify({ id: scan.id, film: scan.film, format: scan.format, split: scan.split, note: scan.note,
-  reference, variants, tone: { auto: auto.tone, reference: picked.tone },
-  dust: { injected: defects.length, visible: visible.length, recall, marksOnScan: real.length, strokesOnScan: real.filter((m) => m.kind !== 'spot').length, marksAt80: detectDustMarks(positive, 80, maxRadius, 'both').length, detectMs } }, null, 1));
+  reference, variants, presets, presetsAsRaster, tone: { auto: auto.tone, reference: picked.tone, cropped: croppedTone },
+  dust: { injected: defects.length, visible: visible.length, recall, levels, repairsOnScan: repairs.length, reviewOnScan: review.length, detectMs } }, null, 1));

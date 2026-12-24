@@ -117,4 +117,17 @@ describe('DustOverlay', () => {
       expect.objectContaining({ id: 'm1' }),
     ]);
   });
+
+  it('repairs a suggestion on click and dismisses it on alt-click', () => {
+    const { overlay, onChange } = setupOverlay([
+      { id: 'maybe', kind: 'spot', cx: 0.5, cy: 0.5, radius: 0.002, source: 'auto', review: true },
+    ]);
+    expect(screen.getByTestId('dust-review-mark')).toBeTruthy();
+
+    fireEvent.mouseDown(overlay, { button: 0, clientX: 100, clientY: 50 });
+    expect(onChange.mock.calls[0]?.[0]).toEqual([{ id: 'maybe', kind: 'spot', cx: 0.5, cy: 0.5, radius: 0.002, source: 'manual', suggested: true }]);
+
+    fireEvent.mouseDown(overlay, { button: 0, altKey: true, clientX: 100, clientY: 50 });
+    expect(onChange.mock.calls[1]?.[0]).toEqual([]);
+  });
 });

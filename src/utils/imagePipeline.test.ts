@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createDefaultSettings, FILM_PROFILES } from '../constants';
-import { applyContrast, applyCrushGuard, applyToneStage, buildFloatCurveTables, buildProcessingUniforms, composeCameraColorMatrix, computeDensityBalance, computeResidualBaseOffset, createCenteredAspectCrop, createCurveLut, FLOAT_CURVE_TABLE_SIZE, FloatRgbRaster, getCropPixelBounds, getRotatedDimensions, getTransformedDimensions, getInversionWorkingProfile, processFloatRaster, processImageData, resolveDensityInversionParams, resolveEffectiveSettings, resolveToneStageParams, rotateCropClockwise, wouldBaseCrushImage } from './imagePipeline';
+import { RASTER_BALANCE_LIMIT, applyContrast, applyCrushGuard, applyToneStage, buildFloatCurveTables, buildProcessingUniforms, composeCameraColorMatrix, computeDensityBalance, measureDensityBalance, computeRawDensityBalance, computeResidualBaseOffset, createCenteredAspectCrop, createCurveLut, FLOAT_CURVE_TABLE_SIZE, FloatRgbRaster, getCropPixelBounds, getRotatedDimensions, getTransformedDimensions, getInversionWorkingProfile, processFloatRaster, processImageData, resolveDensityInversionParams, resolveEffectiveSettings, resolveToneStageParams, rotateCropClockwise, wouldBaseCrushImage } from './imagePipeline';
 import { ColorMatrix, FilmBaseEstimate } from '../types';
 import { convertRgbBetweenProfiles, decodeProfileChannel, encodeProfileChannel } from './colorProfiles';
 
@@ -134,14 +134,14 @@ describe('adjustment group toggles', () => {
     };
     const render = (settings: typeof adjusted) => {
       const image = createGrid(4, [[40, 90, 140], [200, 120, 90], [30, 180, 210], [128, 128, 128]]);
-      processImageData(image, settings, true, 'processed');
+      processImageData(image, { settings, isColor: true, comparisonMode: 'processed' });
       return Array.from(image.data);
     };
 
     expect(render(disabled)).toEqual(render(neutralSliders));
     expect(render(disabled)).not.toEqual(render(adjusted));
-    expect(buildProcessingUniforms(disabled, true, 'processed'))
-      .toEqual(buildProcessingUniforms(neutralSliders, true, 'processed'));
+    expect(buildProcessingUniforms({ settings: disabled, isColor: true, comparisonMode: 'processed' }))
+      .toEqual(buildProcessingUniforms({ settings: neutralSliders, isColor: true, comparisonMode: 'processed' }));
   });
 });
 
@@ -157,15 +157,19 @@ describe('processImageData', () => {
     const withoutSample = createPixel(30, 80, 130);
     const withSample = createPixel(220, 110, 55);
 
-    processImageData(withoutSample, baseSettings, false, 'processed');
+    processImageData(withoutSample, { settings: baseSettings, isColor: false, comparisonMode: 'processed' });
     processImageData(withSample, {
+      settings: {
       ...baseSettings,
       filmBaseSample: {
         r: 220,
         g: 110,
         b: 55,
       },
-    }, false, 'processed');
+    },
+      isColor: false,
+      comparisonMode: 'processed',
+    });
 
     const [plainR, plainG, plainB] = withoutSample.data;
     const [sampledR, sampledG, sampledB] = withSample.data;
@@ -183,6 +187,7 @@ describe('processImageData', () => {
     const unbalanced = createPixel(30, 80, 130);
 
     processImageData(balanced, {
+      settings: {
       ...neutralSettings,
       filmBaseSample: {
         r: 220,
@@ -192,9 +197,13 @@ describe('processImageData', () => {
       redBalance: 0.5,
       greenBalance: 1,
       blueBalance: 2,
-    }, true, 'processed');
+    },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
 
     processImageData(unbalanced, {
+      settings: {
       ...neutralSettings,
       filmBaseSample: {
         r: 220,
@@ -204,7 +213,10 @@ describe('processImageData', () => {
       redBalance: 1,
       greenBalance: 1,
       blueBalance: 1,
-    }, true, 'processed');
+    },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
 
     expect(Array.from(balanced.data)).not.toEqual(Array.from(unbalanced.data));
   });
@@ -225,13 +237,21 @@ describe('processImageData', () => {
     ]);
 
     processImageData(crushed, {
+      settings: {
       ...neutralSettings,
       filmBaseSample: darkBase,
-    }, false, 'processed');
+    },
+      isColor: false,
+      comparisonMode: 'processed',
+    });
     processImageData(recovered, {
+      settings: {
       ...neutralSettings,
       filmBaseSample: null,
-    }, false, 'processed');
+    },
+      isColor: false,
+      comparisonMode: 'processed',
+    });
 
     const crushedLuminance = Array.from({ length: 4 }, (_, index) => luminance(crushed, index));
     const recoveredLuminance = Array.from({ length: 4 }, (_, index) => luminance(recovered, index));
@@ -243,11 +263,11 @@ describe('processImageData', () => {
 
 describe('buildProcessingUniforms', () => {
   it('keeps the GPU uniform payload aligned at 92 floats', () => {
-    expect(buildProcessingUniforms(neutralSettings, true, 'processed')).toHaveLength(92);
+    expect(buildProcessingUniforms({ settings: neutralSettings, isColor: true, comparisonMode: 'processed' })).toHaveLength(92);
   });
 
   it('reports no profile LUT by default and an identity domain when one is bound', () => {
-    const withoutLut = buildProcessingUniforms(neutralSettings, true, 'processed');
+    const withoutLut = buildProcessingUniforms({ settings: neutralSettings, isColor: true, comparisonMode: 'processed' });
     expect(withoutLut[84]).toBe(0);
 
     const lut = {
@@ -257,26 +277,24 @@ describe('buildProcessingUniforms', () => {
       data: new Float32Array(17 ** 3 * 3),
     };
     const withLut = buildProcessingUniforms(
-      neutralSettings,
-      true,
-      'processed',
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      0,
-      0,
-      0,
-      'srgb',
-      'srgb',
-      null,
-      'negative',
-      null,
-      null,
-      [1, 1, 1],
-      null,
-      null,
-      lut,
+      {
+        settings: neutralSettings,
+        isColor: true,
+        comparisonMode: 'processed',
+        labSaturationBias: 0,
+        labTemperatureBias: 0,
+        highlightDensityEstimate: 0,
+        inputProfileId: 'srgb',
+        outputProfileId: 'srgb',
+        profileId: null,
+        filmType: 'negative',
+        residualBaseOffset: null,
+        flareFloor: null,
+        lightSourceBias: [1, 1, 1],
+        estimatedFilmBaseSample: null,
+        estimatedDensityBalance: null,
+        cubeLut: lut,
+      },
     );
     expect(withLut[84]).toBe(17);
     expect(Array.from(withLut.slice(85, 88))).toEqual([0, 0, 0]);
@@ -358,6 +376,20 @@ describe('density balance precedence on RAW scans', () => {
 });
 
 describe('computeDensityBalance', () => {
+  it('excludes rejected samples from both density spreads and thin-band offsets', () => {
+    const base = { r: 235, g: 210, b: 185 };
+    const even = Uint16Array.from({ length: 64 * 64 * 3 }, (_, i) => {
+      const t = (Math.floor(i / 3) % 128) / 128;
+      return Math.round([35 + 185 * t, 25 + 155 * t, 28 + 135 * t][i % 3]);
+    });
+    const samples = { even, grid: even, columns: 64, rows: 64, channelMax: 255 };
+    const reference = measureDensityBalance(samples, base);
+    expect(reference.source).toBe('auto-histogram');
+    const withBlackBorder = new Uint16Array(even.length * 2);
+    withBlackBorder.set(even);
+    expect(measureDensityBalance({ ...samples, even: withBlackBorder }, base)).toEqual(reference);
+  });
+
   it('measures a camera scan whose blue channel sits below 2% linear', () => {
     // Img2637 (Kodak Gold, CS-Lite, NEF): clear base ~109/99/42, so every
     // image pixel's blue is under 2% linear. An absolute floor used to reject
@@ -445,6 +477,45 @@ describe('computeDensityBalance', () => {
     expect(balance.scaleB).not.toBeCloseTo(1, 3);
   });
 
+  it('takes magenta out of the highlights on thin film only', () => {
+    // Densities per channel above a clear base; the last patch is the brightest.
+    const film = (tones: number[][]) => {
+      const data = new Uint16Array(200 * 200 * 3);
+      for (let pixel = 0; pixel < 200 * 200; pixel += 1) {
+        const tone = pixel % 50 === 0 ? tones[tones.length - 1] : tones[pixel % (tones.length - 1)];
+        tone.forEach((density, channel) => {
+          data[pixel * 3 + channel] = Math.round(encodeProfileChannel('srgb', 0.5 * 10 ** -density) * 65535);
+        });
+      }
+      const code = encodeProfileChannel('srgb', 0.5) * 255;
+      return computeRawDensityBalance(data, 200, 200, { r: code, g: code, b: code });
+    };
+    const tones = (scale: number, highlight: number[]) => (
+      [...[0.05, 0.1, 0.15, 0.2, 0.25, 0.3].map((density) => [density * scale, density * scale, density * scale]), highlight]
+    );
+    const magenta = film(tones(1, [0.45, 0.4, 0.45]));
+    expect(magenta.scaleR).toBeCloseTo(1 - 0.05 / 0.45, 2);
+    expect(magenta.scaleB).toBeCloseTo(1 - 0.05 / 0.45, 2);
+    const warm = film(tones(1, [0.45, 0.4, 0.35]));
+    expect([warm.scaleR, warm.scaleB]).toEqual([expect.closeTo(1, 2), expect.closeTo(1, 2)]);
+    const normal = film(tones(3, [1.35, 1.2, 1.35]));
+    expect([normal.scaleR, normal.scaleB]).toEqual([expect.closeTo(1, 2), expect.closeTo(1, 2)]);
+  });
+
+  it('accepts the flat red channel of a converted TIFF, but not on a RAW', () => {
+    // Img1875 (CineStill 400D) as a TIFF: red spans under half of green's range.
+    const imageData = createGrid(40, Array.from({ length: 16 }, (_, i) => {
+      const density = 0.2 + i * 0.06;
+      const encode = (value: number) => Math.round(255 * (value <= 0.0031308 ? value * 12.92 : 1.055 * value ** (1 / 2.4) - 0.055));
+      return [encode(0.7 * 10 ** (-density / 2.4)), encode(0.6 * 10 ** -density), encode(0.55 * 10 ** (-density / 0.7))] as [number, number, number];
+    }));
+    const base = { r: 217, g: 203, b: 195 };
+    expect(computeDensityBalance(imageData, base).source).toBe('clamp-rejected');
+    const balance = computeDensityBalance(imageData, base, 'srgb', RASTER_BALANCE_LIMIT);
+    expect(balance.source).toBe('auto-histogram');
+    expect(balance.scaleR).toBeCloseTo(2.4, 0);
+  });
+
   it('rejects a clamp-boundary blue scale as untrustworthy (Img2188 shape)', () => {
     // A dim/expired-negative shape where the blue channel's density range
     // dwarfs green's, so the raw blue scale falls below the 0.4 clamp boundary.
@@ -497,7 +568,7 @@ describe('applyCrushGuard (decode-time demotion, Img2322 shape)', () => {
     };
     const conservative = { r: 200, g: 200, b: 200 };
 
-    const guarded = applyCrushGuard(crushingEstimate, denseFrame, conservative, null, 'srgb');
+    const guarded = applyCrushGuard(crushingEstimate, denseFrame, () => conservative, null, 'srgb');
 
     expect(guarded.estimate.clamped).toBe(true);
     expect(guarded.estimate.source).toBe('low-confidence');
@@ -518,7 +589,9 @@ describe('applyCrushGuard (decode-time demotion, Img2322 shape)', () => {
     const healthyEstimate: FilmBaseEstimate = {
       sample: { r: 200, g: 190, b: 175 }, source: 'outer-border', confidence: 0.8, rejectedCandidates: 0, clamped: false,
     };
-    const guarded = applyCrushGuard(healthyEstimate, denseFrame, { r: 210, g: 210, b: 210 }, null, 'srgb');
+    const fallback = vi.fn(() => ({ r: 210, g: 210, b: 210 }));
+    const guarded = applyCrushGuard(healthyEstimate, denseFrame, fallback, null, 'srgb');
+    expect(fallback).not.toHaveBeenCalled();
     expect(guarded.estimate).toBe(healthyEstimate);
     expect(guarded.estimate.clamped).toBe(false);
   });
@@ -666,8 +739,9 @@ describe('black and white conversion', () => {
     const neutral = createPixel(30, 190, 220);
     const redBoosted = createPixel(30, 190, 220);
 
-    processImageData(neutral, neutralSettings, true, 'processed');
+    processImageData(neutral, { settings: neutralSettings, isColor: true, comparisonMode: 'processed' });
     processImageData(redBoosted, {
+      settings: {
       ...neutralSettings,
       blackAndWhite: {
         enabled: true,
@@ -676,7 +750,10 @@ describe('black and white conversion', () => {
         blueMix: 0,
         tone: 0,
       },
-    }, true, 'processed');
+    },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
 
     expect(luminance(redBoosted)).toBeGreaterThan(luminance(neutral));
   });
@@ -685,6 +762,7 @@ describe('black and white conversion', () => {
     const toned = createPixel(120, 120, 120);
 
     processImageData(toned, {
+      settings: {
       ...neutralSettings,
       blackAndWhite: {
         enabled: true,
@@ -693,7 +771,10 @@ describe('black and white conversion', () => {
         blueMix: 0,
         tone: 100,
       },
-    }, true, 'processed');
+    },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
 
     expect(toned.data[0]).toBeGreaterThan(toned.data[1]);
     expect(toned.data[1]).toBeGreaterThan(toned.data[2]);
@@ -707,9 +788,9 @@ describe('exposure slider', () => {
     const mid = createPixel(200, 200, 200);
     const high = createPixel(200, 200, 200);
 
-    processImageData(low, { ...neutralSettings, exposure: -50 }, true, 'processed');
-    processImageData(mid, { ...neutralSettings, exposure: 0 }, true, 'processed');
-    processImageData(high, { ...neutralSettings, exposure: 50 }, true, 'processed');
+    processImageData(low, { settings: { ...neutralSettings, exposure: -50 }, isColor: true, comparisonMode: 'processed' });
+    processImageData(mid, { settings: { ...neutralSettings, exposure: 0 }, isColor: true, comparisonMode: 'processed' });
+    processImageData(high, { settings: { ...neutralSettings, exposure: 50 }, isColor: true, comparisonMode: 'processed' });
 
     expect(luminance(low)).toBeLessThan(luminance(mid));
     expect(luminance(mid)).toBeLessThan(luminance(high));
@@ -722,9 +803,9 @@ describe('contrast slider', () => {
     const medium = createPixel(200, 200, 200);
     const high = createPixel(200, 200, 200);
 
-    processImageData(none, { ...neutralSettings, contrast: 0 }, true, 'processed');
-    processImageData(medium, { ...neutralSettings, contrast: 40 }, true, 'processed');
-    processImageData(high, { ...neutralSettings, contrast: 80 }, true, 'processed');
+    processImageData(none, { settings: { ...neutralSettings, contrast: 0 }, isColor: true, comparisonMode: 'processed' });
+    processImageData(medium, { settings: { ...neutralSettings, contrast: 40 }, isColor: true, comparisonMode: 'processed' });
+    processImageData(high, { settings: { ...neutralSettings, contrast: 80 }, isColor: true, comparisonMode: 'processed' });
 
     expect(luminance(high)).toBeLessThan(luminance(medium));
     expect(luminance(medium)).toBeLessThan(luminance(none));
@@ -732,13 +813,13 @@ describe('contrast slider', () => {
 
   it('leaves midpoint pixel unchanged at contrast=0', () => {
     const pixel = createPixel(127, 127, 127);
-    processImageData(pixel, { ...neutralSettings, contrast: 0 }, true, 'processed');
+    processImageData(pixel, { settings: { ...neutralSettings, contrast: 0 }, isColor: true, comparisonMode: 'processed' });
     expect(midpointDeviation(pixel)).toBeLessThanOrEqual(2);
   });
 
   it('keeps pixels finite when contrast exceeds the unsafe formula bound', () => {
     const pixel = createPixel(127, 127, 127);
-    processImageData(pixel, { ...neutralSettings, contrast: 259 }, true, 'processed');
+    processImageData(pixel, { settings: { ...neutralSettings, contrast: 259 }, isColor: true, comparisonMode: 'processed' });
     expect(Array.from(pixel.data).every(Number.isFinite)).toBe(true);
   });
 });
@@ -748,8 +829,8 @@ describe('shadowRecovery and midtoneContrast sliders', () => {
     const dark = createPixel(235, 235, 235);
     const recovered = createPixel(235, 235, 235);
 
-    processImageData(dark, { ...neutralSettings, shadowRecovery: 0 }, true, 'processed');
-    processImageData(recovered, { ...neutralSettings, shadowRecovery: 80 }, true, 'processed');
+    processImageData(dark, { settings: { ...neutralSettings, shadowRecovery: 0 }, isColor: true, comparisonMode: 'processed' });
+    processImageData(recovered, { settings: { ...neutralSettings, shadowRecovery: 80 }, isColor: true, comparisonMode: 'processed' });
 
     expect(luminance(recovered)).toBeGreaterThan(luminance(dark));
   });
@@ -758,8 +839,8 @@ describe('shadowRecovery and midtoneContrast sliders', () => {
     const base = createPixel(127, 127, 127);
     const boosted = createPixel(127, 127, 127);
 
-    processImageData(base, { ...neutralSettings, midtoneContrast: 0 }, true, 'processed');
-    processImageData(boosted, { ...neutralSettings, midtoneContrast: 60 }, true, 'processed');
+    processImageData(base, { settings: { ...neutralSettings, midtoneContrast: 0 }, isColor: true, comparisonMode: 'processed' });
+    processImageData(boosted, { settings: { ...neutralSettings, midtoneContrast: 60 }, isColor: true, comparisonMode: 'processed' });
 
     expect(midpointDeviation(boosted)).toBeGreaterThanOrEqual(midpointDeviation(base));
   });
@@ -768,19 +849,31 @@ describe('shadowRecovery and midtoneContrast sliders', () => {
 describe('blackPoint and whitePoint sliders', () => {
   it('blackPoint=20 maps a dark pixel (~20) to near zero', () => {
     const pixel = createPixel(235, 235, 235);
-    processImageData(pixel, { ...neutralSettings, blackPoint: 20, whitePoint: 255 }, true, 'processed');
+    processImageData(pixel, {
+      settings: { ...neutralSettings, blackPoint: 20, whitePoint: 255 },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
     expect(luminance(pixel)).toBeLessThan(5);
   });
 
   it('blackPoint=0 leaves a dark pixel at its natural level', () => {
     const pixel = createPixel(235, 235, 235);
-    processImageData(pixel, { ...neutralSettings, blackPoint: 0, whitePoint: 255 }, true, 'processed');
+    processImageData(pixel, {
+      settings: { ...neutralSettings, blackPoint: 0, whitePoint: 255 },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
     expect(luminance(pixel)).toBeCloseTo(21, 0);
   });
 
   it('whitePoint=200 clips a bright pixel to full', () => {
     const pixel = createPixel(50, 50, 50);
-    processImageData(pixel, { ...neutralSettings, blackPoint: 0, whitePoint: 200 }, true, 'processed');
+    processImageData(pixel, {
+      settings: { ...neutralSettings, blackPoint: 0, whitePoint: 200 },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
     expect(luminance(pixel)).toBe(255);
   });
 });
@@ -790,8 +883,16 @@ describe('highlightProtection slider', () => {
     const unprotected = createPixel(30, 30, 30);
     const protected_ = createPixel(30, 30, 30);
 
-    processImageData(unprotected, { ...neutralSettings, highlightProtection: 0 }, true, 'processed');
-    processImageData(protected_, { ...neutralSettings, highlightProtection: 80 }, true, 'processed');
+    processImageData(unprotected, {
+      settings: { ...neutralSettings, highlightProtection: 0 },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
+    processImageData(protected_, {
+      settings: { ...neutralSettings, highlightProtection: 80 },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
 
     expect(luminance(protected_)).toBeLessThan(luminance(unprotected));
   });
@@ -800,8 +901,16 @@ describe('highlightProtection slider', () => {
     const unprotected = createPixel(230, 230, 230);
     const protected_ = createPixel(230, 230, 230);
 
-    processImageData(unprotected, { ...neutralSettings, highlightProtection: 0 }, true, 'processed');
-    processImageData(protected_, { ...neutralSettings, highlightProtection: 80 }, true, 'processed');
+    processImageData(unprotected, {
+      settings: { ...neutralSettings, highlightProtection: 0 },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
+    processImageData(protected_, {
+      settings: { ...neutralSettings, highlightProtection: 80 },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
 
     expect(luminance(protected_)).toBe(luminance(unprotected));
   });
@@ -811,7 +920,7 @@ describe('saturation slider', () => {
   it('saturation=0 produces a grayscale result', () => {
     // Colored pixel (after inversion): red-shifted
     const pixel = createPixel(50, 180, 180);
-    processImageData(pixel, { ...neutralSettings, saturation: 0 }, true, 'processed');
+    processImageData(pixel, { settings: { ...neutralSettings, saturation: 0 }, isColor: true, comparisonMode: 'processed' });
     // After saturation=0: r, g, b should all equal the luminance of the pixel
     expect(pixel.data[0]).toBe(pixel.data[1]);
     expect(pixel.data[1]).toBe(pixel.data[2]);
@@ -822,8 +931,8 @@ describe('saturation slider', () => {
     const normal = createPixel(150, 50, 150);
     const vivid = createPixel(150, 50, 150);
 
-    processImageData(normal, { ...neutralSettings, saturation: 100 }, true, 'processed');
-    processImageData(vivid, { ...neutralSettings, saturation: 200 }, true, 'processed');
+    processImageData(normal, { settings: { ...neutralSettings, saturation: 100 }, isColor: true, comparisonMode: 'processed' });
+    processImageData(vivid, { settings: { ...neutralSettings, saturation: 200 }, isColor: true, comparisonMode: 'processed' });
 
     // Green channel (index 1) should be further from gray at saturation=200
     const grayNormal = luminance(normal);
@@ -840,8 +949,8 @@ describe('temperature and tint sliders', () => {
     const warm = createPixel(127, 127, 127);
     const neutral = createPixel(127, 127, 127);
 
-    processImageData(neutral, { ...neutralSettings, temperature: 0 }, true, 'processed');
-    processImageData(warm, { ...neutralSettings, temperature: 15 }, true, 'processed');
+    processImageData(neutral, { settings: { ...neutralSettings, temperature: 0 }, isColor: true, comparisonMode: 'processed' });
+    processImageData(warm, { settings: { ...neutralSettings, temperature: 15 }, isColor: true, comparisonMode: 'processed' });
 
     expect(warm.data[0]).toBeGreaterThan(neutral.data[0]); // red up
     expect(warm.data[2]).toBeLessThan(neutral.data[2]);    // blue down
@@ -851,8 +960,8 @@ describe('temperature and tint sliders', () => {
     const tinted = createPixel(127, 127, 127);
     const neutral = createPixel(127, 127, 127);
 
-    processImageData(neutral, { ...neutralSettings, tint: 0 }, true, 'processed');
-    processImageData(tinted, { ...neutralSettings, tint: 15 }, true, 'processed');
+    processImageData(neutral, { settings: { ...neutralSettings, tint: 0 }, isColor: true, comparisonMode: 'processed' });
+    processImageData(tinted, { settings: { ...neutralSettings, tint: 15 }, isColor: true, comparisonMode: 'processed' });
 
     expect(tinted.data[1]).toBeGreaterThan(neutral.data[1]); // green up
   });
@@ -861,8 +970,8 @@ describe('temperature and tint sliders', () => {
     const clamped = createPixel(127, 127, 127);
     const extreme = createPixel(127, 127, 127);
 
-    processImageData(clamped, { ...neutralSettings, tint: 255 }, true, 'processed');
-    processImageData(extreme, { ...neutralSettings, tint: 999 }, true, 'processed');
+    processImageData(clamped, { settings: { ...neutralSettings, tint: 255 }, isColor: true, comparisonMode: 'processed' });
+    processImageData(extreme, { settings: { ...neutralSettings, tint: 999 }, isColor: true, comparisonMode: 'processed' });
 
     expect(Array.from(extreme.data)).toEqual(Array.from(clamped.data));
   });
@@ -880,8 +989,12 @@ describe('curves', () => {
       blue: [{ x: 0, y: 0 }, { x: 255, y: 255 }],
     };
 
-    processImageData(identity, neutralSettings, true, 'processed');
-    processImageData(darkened, { ...neutralSettings, curves: darkenedCurves }, true, 'processed');
+    processImageData(identity, { settings: neutralSettings, isColor: true, comparisonMode: 'processed' });
+    processImageData(darkened, {
+      settings: { ...neutralSettings, curves: darkenedCurves },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
 
     expect(luminance(darkened)).toBeLessThan(luminance(identity));
   });
@@ -892,14 +1005,15 @@ describe('color science profile hooks', () => {
     const withoutMatrix = createPixel(215, 185, 150);
     const withMatrix = createPixel(215, 185, 150);
 
-    processImageData(withoutMatrix, neutralSettings, true, 'processed');
+    processImageData(withoutMatrix, { settings: neutralSettings, isColor: true, comparisonMode: 'processed' });
     processImageData(
       withMatrix,
-      neutralSettings,
-      true,
-      'processed',
-      undefined,
-      [0.5, 0.5, 0, 0.5, 0.5, 0, 0.5, 0.5, 0],
+      {
+        settings: neutralSettings,
+        isColor: true,
+        comparisonMode: 'processed',
+        colorMatrix: [0.5, 0.5, 0, 0.5, 0.5, 0, 0.5, 0.5, 0],
+      },
     );
 
     const spreadWithout = Math.max(withoutMatrix.data[0], withoutMatrix.data[1], withoutMatrix.data[2])
@@ -914,15 +1028,15 @@ describe('color science profile hooks', () => {
     const flat = createPixel(200, 200, 200);
     const lifted = createPixel(200, 200, 200);
 
-    processImageData(flat, neutralSettings, true, 'processed');
+    processImageData(flat, { settings: neutralSettings, isColor: true, comparisonMode: 'processed' });
     processImageData(
       lifted,
-      neutralSettings,
-      true,
-      'processed',
-      undefined,
-      undefined,
-      { shadowLift: 0.2, highlightRolloff: 0.5, midtoneAnchor: 0 },
+      {
+        settings: neutralSettings,
+        isColor: true,
+        comparisonMode: 'processed',
+        tonalCharacter: { shadowLift: 0.2, highlightRolloff: 0.5, midtoneAnchor: 0 },
+      },
     );
 
     expect(luminance(lifted)).toBeGreaterThan(luminance(flat));
@@ -936,9 +1050,13 @@ describe('noise reduction', () => {
     const imageData = createGrid(4, [[220, 220, 220], [30, 30, 30]]);
 
     processImageData(imageData, {
+      settings: {
       ...neutralSettings,
       noiseReduction: { enabled: true, luminanceStrength: 80 },
-    }, true, 'processed');
+    },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
 
     // Compute variance between adjacent pixels
     let totalDiff = 0;
@@ -962,14 +1080,22 @@ describe('sharpen', () => {
     const withSharpen = createGrid(4, [[220, 220, 220], [30, 30, 30]]);
 
     processImageData(withoutSharpen, {
+      settings: {
       ...neutralSettings,
       sharpen: { enabled: false, radius: 1.0, amount: 0 },
-    }, true, 'processed');
+    },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
 
     processImageData(withSharpen, {
+      settings: {
       ...neutralSettings,
       sharpen: { enabled: true, radius: 0.5, amount: 150 },
-    }, true, 'processed');
+    },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
 
     // With sharpen: bright pixels pushed brighter, dark pushed darker → higher total range
     const maxWithout = Math.max(...Array.from(withoutSharpen.data).filter((_, i) => i % 4 !== 3));
@@ -1060,9 +1186,13 @@ describe('processFloatRaster tonal resolution', () => {
   it('keeps far more than 256 distinct levels through a non-trivial curve', () => {
     const raster = createFloatRamp(65536);
     processFloatRaster(raster, {
+      settings: {
       ...neutralSettings,
       curves: nonTrivialCurves,
-    }, true, 'processed');
+    },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
 
     const distinct = new Set<number>();
     for (let i = 0; i < 65536; i++) {
@@ -1079,10 +1209,14 @@ describe('processFloatRaster spatial ops', () => {
     const untouched = createFloatGrid(4, [[220, 220, 220], [30, 30, 30]]);
 
     processFloatRaster(raster, {
+      settings: {
       ...neutralSettings,
       noiseReduction: { enabled: true, luminanceStrength: 80 },
-    }, true, 'processed');
-    processFloatRaster(untouched, neutralSettings, true, 'processed');
+    },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
+    processFloatRaster(untouched, { settings: neutralSettings, isColor: true, comparisonMode: 'processed' });
 
     const adjacentDiff = (r: FloatRgbRaster) => {
       let total = 0;
@@ -1104,13 +1238,21 @@ describe('processFloatRaster spatial ops', () => {
     const withoutSharpen = createFloatGrid(4, [[220, 220, 220], [30, 30, 30]]);
 
     processFloatRaster(withSharpen, {
+      settings: {
       ...neutralSettings,
       sharpen: { enabled: true, radius: 0.5, amount: 150 },
-    }, true, 'processed');
+    },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
     processFloatRaster(withoutSharpen, {
+      settings: {
       ...neutralSettings,
       sharpen: { enabled: false, radius: 1.0, amount: 0 },
-    }, true, 'processed');
+    },
+      isColor: true,
+      comparisonMode: 'processed',
+    });
 
     const range = (r: FloatRgbRaster) => {
       let min = Infinity;
@@ -1135,8 +1277,8 @@ describe('processFloatRaster spatial ops', () => {
 
     const imageData = createGrid(4, pixels);
     const raster = createFloatGrid(4, pixels);
-    processImageData(imageData, settings, true, 'processed');
-    processFloatRaster(raster, settings, true, 'processed');
+    processImageData(imageData, { settings, isColor: true, comparisonMode: 'processed' });
+    processFloatRaster(raster, { settings, isColor: true, comparisonMode: 'processed' });
 
     for (let i = 0; i < 16; i++) {
       for (let c = 0; c < 3; c++) {
@@ -1162,12 +1304,14 @@ describe('profile round-trips', () => {
       const imageData = createGrid(2, testImagePixels);
       processImageData(
         imageData,
-        profile.defaultSettings,
-        profile.type === 'color',
-        'processed',
-        profile.maskTuning,
-        profile.colorMatrix,
-        profile.tonalCharacter,
+        {
+          settings: profile.defaultSettings,
+          isColor: profile.type === 'color',
+          comparisonMode: 'processed',
+          maskTuning: profile.maskTuning,
+          colorMatrix: profile.colorMatrix,
+          tonalCharacter: profile.tonalCharacter,
+        },
       );
 
       // Snapshot the RGBA output so regressions are caught
@@ -1260,7 +1404,18 @@ describe('linear-light exposure and white balance', () => {
   });
   const renderSlide = (pixels: Array<[number, number, number]>, overrides: Parameters<typeof createDefaultSettings>[0]) => {
     const raster = createFloatGrid(2, pixels);
-    processFloatRaster(raster, positiveSettings(overrides), true, 'processed', undefined, undefined, undefined, undefined, undefined, undefined, 0, 0, 0, 'srgb', 'srgb', null, 'slide');
+    processFloatRaster(raster, {
+      settings: positiveSettings(overrides),
+      isColor: true,
+      comparisonMode: 'processed',
+      labSaturationBias: 0,
+      labTemperatureBias: 0,
+      highlightDensityEstimate: 0,
+      inputProfileId: 'srgb',
+      outputProfileId: 'srgb',
+      profileId: null,
+      filmType: 'slide',
+    });
     return raster.data;
   };
 
@@ -1289,7 +1444,11 @@ describe('linear-light exposure and white balance', () => {
   });
 
   it('puts exposure and white balance gains in the GPU uniforms', () => {
-    const uniforms = buildProcessingUniforms(positiveSettings({ exposure: 25, temperature: 40 }), true, 'processed');
+    const uniforms = buildProcessingUniforms({
+      settings: positiveSettings({ exposure: 25, temperature: 40 }),
+      isColor: true,
+      comparisonMode: 'processed',
+    });
     const [gainR, gainG, gainB] = [uniforms[16], uniforms[7], uniforms[17]];
     expect(gainR / gainB).toBeCloseTo(4, 5);
     expect(0.2126 * gainR + 0.7152 * gainG + 0.0722 * gainB).toBeCloseTo(2, 5);
@@ -1339,8 +1498,16 @@ describe('Display P3 negative conversion', () => {
     const settings = { ...neutralSettings, flareCorrection: 0, filmBaseSample: { r: 222, g: 160, b: 72 }, filmBaseSampleProfileId: 'display-p3' as const };
     const source = Float32Array.from([176 / 255, 85 / 255, 24 / 255]);
     const run = (data: Float32Array, input: 'display-p3' | 'srgb', output: 'display-p3' | 'srgb') => processFloatRaster(
-      { width: 1, height: 1, data }, settings, true, 'processed', undefined, undefined, undefined,
-      undefined, undefined, undefined, 0, 0, 0, input, output,
+      { width: 1, height: 1, data }, {
+      settings,
+      isColor: true,
+      comparisonMode: 'processed',
+      labSaturationBias: 0,
+      labTemperatureBias: 0,
+      highlightDensityEstimate: 0,
+      inputProfileId: input,
+      outputProfileId: output,
+    },
     ).data;
     const invertedP3 = run(source.slice(), 'display-p3', 'display-p3');
     const expected = convertRgbBetweenProfiles(...Array.from(invertedP3) as [number, number, number], 'display-p3', 'srgb');

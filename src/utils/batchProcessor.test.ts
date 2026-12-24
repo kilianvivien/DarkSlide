@@ -298,7 +298,7 @@ describe('runBatch auto-analysis', () => {
     }));
   });
 
-  it('runs highlight analysis for file entries before export', async () => {
+  it('lets export measure highlights without rendering a discarded file preview', async () => {
     const sharedSettings = createDefaultSettings();
     const profile = FILM_PROFILES.find((candidate) => candidate.id === 'generic-color') ?? FILM_PROFILES[0];
     const workerClient = {
@@ -354,11 +354,8 @@ describe('runBatch auto-analysis', () => {
       { autoCrop: false },
     ));
 
-    expect(workerClient.render).toHaveBeenCalled();
-    expect(workerClient.render).toHaveBeenCalledWith(expect.objectContaining({ profileId: profile.id }));
-    expect(workerClient.export).toHaveBeenCalledWith(expect.objectContaining({
-      highlightDensityEstimate: expect.closeTo(0.31, 2),
-    }));
+    expect(workerClient.render).not.toHaveBeenCalled();
+    expect(workerClient.export).toHaveBeenCalledWith(expect.objectContaining({ profileId: profile.id }));
   });
 
   it('keeps the color-channel pipeline for a B&W-toggled color profile', async () => {
@@ -421,7 +418,7 @@ describe('runBatch auto-analysis', () => {
     // pipeline (isColor: true) so channel balance, the B&W mixer, residual base
     // correction, and density balance match the single-image preview/export.
     expect(workerClient.export).toHaveBeenCalledWith(expect.objectContaining({ isColor: true }));
-    expect(workerClient.render).toHaveBeenCalledWith(expect.objectContaining({ isColor: true }));
+    expect(workerClient.render).not.toHaveBeenCalled();
     expect(workerClient.autoAnalyze).toHaveBeenCalledWith(expect.objectContaining({ isColor: true }));
   });
 
@@ -528,8 +525,99 @@ describe('runBatch auto-crop and file entries', () => {
       { autoMode: 'off' },
     ));
 
-    expect(workerClient.decode).toHaveBeenCalledWith(expect.objectContaining({ size: 123_456 }));
+    expect(workerClient.decode).toHaveBeenCalledWith(expect.objectContaining({ size: 123_456 }), undefined, expect.any(Function));
     // The second file is not read until the first one has been exported.
     expect(order.indexOf('read:b.tiff')).toBeGreaterThan(order.indexOf('export'));
   });
+
+  it('gives each file its own fitted tone, not the one of the current frame', async () => {
+    const profile = FILM_PROFILES.find((candidate) => candidate.id === 'generic-color')!;
+    const exported: Array<{ exposure: number; blackPoint: number }> = [];
+    const workerClient = {
+      detectFrame: vi.fn(async () => null),
+      computeFlare: vi.fn(async () => null),
+      export: vi.fn(async (payload: { settings: { exposure: number; blackPoint: number } }) => {
+        exported.push({ exposure: payload.settings.exposure, blackPoint: payload.settings.blackPoint });
+        return { blob: new Blob(['ok'], { type: 'image/jpeg' }), filename: 'frame.jpg' };
+      }),
+      evictPreviews: vi.fn(async () => ({ evicted: true })),
+    };
+    const entries = [{ exposure: 50, blackPoint: 10 }, { exposure: 0, blackPoint: 0 }].map((startupTone, index): BatchJobEntry => ({
+      id: `doc-${index}`, kind: 'open-tab', documentId: `doc-${index}`, sourceMetadata: createSourceMetadata(`doc-${index}`),
+      filename: `doc-${index}.tiff`, size: 1, status: 'pending', startupTone,
+    }));
+    const run = (settings: ReturnType<typeof createDefaultSettings>) => collectEvents(runBatch(
+      workerClient as never, entries, settings, profile, null, DEFAULT_COLOR_MANAGEMENT, null, DEFAULT_EXPORT_OPTIONS, null, { cancelled: false },
+    ));
+    // Fitted at 50, then raised by 4 by the user.
+    await run(createDefaultSettings({ exposure: 54, blackPoint: 10, fittedTone: { exposure: 50, blackPoint: 10 } }));
+    expect(exported).toEqual([{ exposure: 54, blackPoint: 10 }, { exposure: 4, blackPoint: 0 }]);
+    // Settings without a fitted part, such as a 1.3 preset, go to all as they are.
+    exported.length = 0;
+    await run(createDefaultSettings({ exposure: 12, blackPoint: 2 }));
+    expect(exported).toEqual([{ exposure: 12, blackPoint: 2 }, { exposure: 12, blackPoint: 2 }]);
+  });
+
+  it('carries on after a damaged file, then retries it as part of the same roll', async () => {
+    const profile = FILM_PROFILES.find((candidate) => candidate.id === 'generic-color') ?? FILM_PROFILES[0];
+    let damaged = true;
+    const workerClient = {
+      detectFrame: vi.fn(async () => null),
+      computeFlare: vi.fn(async (id: string): Promise<[number, number, number]> => (id === 'a' ? [0.1, 0.1, 0.1] : [0.3, 0.3, 0.3])),
+      export: vi.fn(async (payload: { documentId: string; flareFloor: unknown }) => {
+        if (payload.documentId === 'b' && damaged) throw new Error('Damaged');
+        return { blob: new Blob(['ok']), filename: 'x.jpg' };
+      }),
+      evictPreviews: vi.fn(async () => ({ evicted: true })),
+    };
+    const entries = ['a', 'b', 'c'].map((id, index): BatchJobEntry => ({
+      id, kind: 'open-tab', documentId: id, sourceMetadata: createSourceMetadata(id), filename: `${id}.tiff`, size: 1, status: 'pending', sequence: index + 1,
+    }));
+    const rollState = { flare: null, autoAnalysis: null };
+    const run = (list: BatchJobEntry[]) => collectEvents(runBatch(
+      workerClient as never, list, createDefaultSettings(), profile, null, DEFAULT_COLOR_MANAGEMENT, null,
+      { ...DEFAULT_EXPORT_OPTIONS, filenameBase: 'roll_{n}' }, null, { cancelled: false }, { flareMode: 'first-frame', rollState },
+    ));
+
+    const first = await run(entries);
+    expect(first.filter((event) => event.type === 'done').map((event) => 'entryId' in event && event.entryId)).toEqual(['a', 'c']);
+    expect(first).toContainEqual({ type: 'error', entryId: 'b', message: 'Damaged' });
+    expect(first.at(-1)).toEqual({ type: 'complete' });
+
+    damaged = false;
+    fileBridgeState.saveExportBlob.mockClear();
+    await run([{ ...entries[1], estimatedFlare: null }]);
+    expect(fileBridgeState.saveExportBlob).toHaveBeenCalledWith(expect.any(Blob), 'roll_2.jpg', DEFAULT_EXPORT_OPTIONS.format);
+    expect(workerClient.export).toHaveBeenLastCalledWith(expect.objectContaining({ flareFloor: [0.1, 0.1, 0.1] }));
+  });
+});
+
+it('compares file traces from the first export and releases them if the batch stops', async () => {
+  const entries = ['a', 'b', 'c', 'd', 'e'].map((id): BatchJobEntry => ({
+    id, kind: 'file', filename: id + '.tiff', size: 1, status: 'pending',
+    file: { type: 'image/tiff', arrayBuffer: async () => new ArrayBuffer(1) } as File,
+  }));
+  const traces = new Set<string>();
+  const cancel = { cancelled: false };
+  const worker = {
+    decode: vi.fn(async ({ documentId }) => ({ metadata: createSourceMetadata(documentId) })),
+    disposeDocument: vi.fn(async (id, opts) => {
+      if (opts?.keepBatchTrace) traces.add(id);
+      else traces.delete(id);
+    }),
+    detectDust: vi.fn(async () => {
+      expect([...traces]).toEqual(['b', 'c', 'd']);
+      return [];
+    }),
+    export: vi.fn(async () => {
+      cancel.cancelled = true;
+      return { blob: new Blob(['ok']), filename: 'a.jpg' };
+    }),
+    evictPreviews: vi.fn(async () => undefined),
+  };
+  await collectEvents(runBatch(worker as never, entries, createDefaultSettings(), FILM_PROFILES[0],
+    null, DEFAULT_COLOR_MANAGEMENT, null, DEFAULT_EXPORT_OPTIONS, null, cancel, { autoDustRemoval: true }));
+  expect(worker.detectDust).toHaveBeenCalledWith(expect.objectContaining({ batchTraceIds: ['a', 'b', 'c', 'd'] }));
+  expect(worker.export).toHaveBeenCalledTimes(1);
+  expect(traces.size).toBe(0);
 });

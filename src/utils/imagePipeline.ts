@@ -22,6 +22,8 @@ import { DENSITY_TO_POSITIVE_GAMMA, FILM_BASE_CONFIDENCE, FILM_STOCK_DENSITY_PRE
 import { convertRgbBetweenProfiles, decodeProfileChannel, encodeProfileChannel, getLinearTransformMatrix, getTransferMode } from './colorProfiles';
 import { sampleCubeLut } from './cubeLut';
 import { clamp } from './math';
+import { HOLDER_STEP, measurePictureArea } from './pictureArea';
+import { sampleScan, type ScanSamples } from './scanSamples';
 import { createLinearGainApplier, isIdentityGains, resolveExposureGain, resolveWhiteBalanceGains, type RgbGains } from './whiteBalance';
 
 const LUMA_R = 0.299;
@@ -32,10 +34,17 @@ const DENSITY_EPSILON = 1e-6;
 // outside this band is treated as a failed measurement, not clamped into it.
 const DENSITY_BALANCE_CLAMP_LOW = 0.4;
 const DENSITY_BALANCE_CLAMP_HIGH = 2;
+// A TIFF or JPEG was already turned into ordinary RGB, which mixes the channels
+// and flattens red, so good film measures a red scale up to about 2.6 there.
+export const RASTER_BALANCE_LIMIT = 3.5;
 // Samples more than 3.0 density above the base are sensor noise or clipped.
 const DENSITY_BALANCE_MAX_TRANSMITTANCE_RATIO = 10 ** -3;
 const DENSITY_BALANCE_MIN_LINEAR = 1e-5;
 const DENSITY_BALANCE_MIN_SPREAD = 0.05;
+// Where the green density of the brightest tones makes a negative thin: fully
+// at or below the first, not at all from the second.
+const THIN_HIGHLIGHT_DENSITY = [0.55, 0.65] as const;
+const THIN_MAX_MAGENTA = 0.06;
 const CAMERA_MEASURED_MAX_OFFSET_RED = 0.12;
 const CAMERA_MEASURED_MAX_OFFSET_BLUE = 0.06;
 let scratchUint8: Uint8ClampedArray | null = null;
@@ -538,7 +547,7 @@ function resolveDensityBalance(
     return { scaleR: 1, scaleG: 1, scaleB: 1, source: 'film-stock-preset' };
   }
 
-  // A balance measured on this RAW scan beats a stock preset, including one
+  // A balance measured on this scan beats a stock preset, including one
   // carried in the settings, but never a balance the user set themselves.
   const cameraMeasured = estimatedDensityBalance?.source === 'camera-measured' ? estimatedDensityBalance : null;
   if (explicitBalance && [explicitBalance.scaleR, explicitBalance.scaleG, explicitBalance.scaleB]
@@ -808,9 +817,10 @@ export function wouldBaseCrushImage(
 export function applyCrushGuard(
   estimate: FilmBaseEstimate,
   imageData: ImageData,
-  conservativeSample: FilmBaseSample,
+  fallback: FilmBaseSample | (() => FilmBaseSample),
   priorDensityBalance: DensityBalance | null,
   outputProfileId: InputProfileSpec = 'srgb',
+  balanceLimit = DENSITY_BALANCE_CLAMP_HIGH,
 ): { estimate: FilmBaseEstimate; densityBalance: DensityBalance | null } {
   // Decode-time analysis is in the source's native color space, including
   // parsed ICC transfer curves. No working-space transform or flare is applied.
@@ -829,6 +839,7 @@ export function applyCrushGuard(
     return { estimate, densityBalance: priorDensityBalance };
   }
 
+  const conservativeSample = typeof fallback === 'function' ? fallback() : fallback;
   const demoted: FilmBaseEstimate = {
     sample: conservativeSample,
     source: 'low-confidence',
@@ -836,11 +847,12 @@ export function applyCrushGuard(
     rejectedCandidates: estimate.rejectedCandidates,
     clamped: true,
   };
-  return { estimate: demoted, densityBalance: computeDensityBalance(imageData, conservativeSample, outputProfileId) };
+  return { estimate: demoted, densityBalance: computeDensityBalance(imageData, conservativeSample, outputProfileId, balanceLimit) };
 }
 
-// RAW scans are inverted in camera-native RGB, so a trustworthy measurement
-// there is labelled for precedence over the stock presets.
+// A trustworthy measurement on the scan is labelled for precedence over the
+// stock presets. Edits made on a TIFF or JPEG before 1.4 carry an unlabelled
+// one and keep the preset they were made with.
 export function asCameraMeasuredBalance(balance: DensityBalance | null): DensityBalance | null {
   return balance?.source === 'auto-histogram' ? { ...balance, source: 'camera-measured' } : balance;
 }
@@ -849,9 +861,10 @@ export function computeDensityBalance(
   imageData: ImageData,
   filmBaseSample: FilmBaseSample,
   profileId: InputProfileSpec = 'srgb',
+  limit = DENSITY_BALANCE_CLAMP_HIGH,
 ): DensityBalance {
   const { data, width, height } = imageData;
-  return computeRasterDensityBalance(data, width, height, 4, 255, filmBaseSample, profileId);
+  return measureDensityBalance(sampleScan(data, width, height, 4, 255), filmBaseSample, profileId, limit);
 }
 
 export function computeRawDensityBalance(
@@ -861,34 +874,54 @@ export function computeRawDensityBalance(
   filmBaseSample: FilmBaseSample,
   profileId: InputProfileSpec = 'srgb',
 ): DensityBalance {
-  return computeRasterDensityBalance(rgb, width, height, 3, 65535, filmBaseSample, profileId);
+  return measureDensityBalance(sampleScan(rgb, width, height, 3, 65535), filmBaseSample, profileId);
 }
 
-function computeRasterDensityBalance(
-  data: ArrayLike<number>,
-  width: number,
-  height: number,
-  channels: 3 | 4,
-  channelMax: number,
-  filmBaseSample: FilmBaseSample,
+// Density above the film base that the brightest 1% of the picture reaches.
+function measureHighlightDensity(
+  samples: ScanSamples,
+  filmBaseGreen: number,
+  base: [number, number, number],
   profileId: InputProfileSpec,
+) {
+  const { grid, columns, channelMax } = samples;
+  const area = measurePictureArea(samples, filmBaseGreen, profileId);
+  const picture: [number[], number[], number[]] = [[], [], []];
+  for (let row = area.top; row <= area.bottom; row += 1) {
+    for (let column = area.left; column <= area.right; column += 1) {
+      if (area.densities[row * columns + column] >= HOLDER_STEP) continue;
+      const index = (row * columns + column) * 3;
+      picture.forEach((list, channel) => {
+        list.push(-Math.log10(Math.max(decodeProfileChannel(profileId, grid[index + channel] / channelMax), DENSITY_EPSILON) / base[channel]));
+      });
+    }
+  }
+  return picture.map((list) => list.sort((first, second) => first - second)[Math.floor((list.length - 1) * 0.99)] ?? 0);
+}
+
+export function measureDensityBalance(
+  samples: ScanSamples,
+  filmBaseSample: FilmBaseSample,
+  profileId: InputProfileSpec = 'srgb',
+  limit = DENSITY_BALANCE_CLAMP_HIGH,
 ): DensityBalance {
+  const { even, channelMax } = samples;
   const baseR = clamp(decodeProfileChannel(profileId, filmBaseSample.r / 255), DENSITY_EPSILON, 1);
   const baseG = clamp(decodeProfileChannel(profileId, filmBaseSample.g / 255), DENSITY_EPSILON, 1);
   const baseB = clamp(decodeProfileChannel(profileId, filmBaseSample.b / 255), DENSITY_EPSILON, 1);
   const floorR = Math.max(DENSITY_BALANCE_MIN_LINEAR, baseR * DENSITY_BALANCE_MAX_TRANSMITTANCE_RATIO);
   const floorG = Math.max(DENSITY_BALANCE_MIN_LINEAR, baseG * DENSITY_BALANCE_MAX_TRANSMITTANCE_RATIO);
   const floorB = Math.max(DENSITY_BALANCE_MIN_LINEAR, baseB * DENSITY_BALANCE_MAX_TRANSMITTANCE_RATIO);
-  const densitiesR: number[] = [];
-  const densitiesG: number[] = [];
-  const densitiesB: number[] = [];
-  const totalPixels = width * height;
-  const sampleStride = Math.max(1, Math.floor(totalPixels / 50_000));
+  // Native numeric sorts avoid a JS callback per comparison in WebKit.
+  const bufferR = new Float64Array(even.length / 3);
+  const bufferG = new Float64Array(bufferR.length);
+  const bufferB = new Float64Array(bufferR.length);
+  let count = 0;
 
-  for (let index = 0; index < data.length; index += channels * sampleStride) {
-    const r = decodeProfileChannel(profileId, data[index] / channelMax);
-    const g = decodeProfileChannel(profileId, data[index + 1] / channelMax);
-    const b = decodeProfileChannel(profileId, data[index + 2] / channelMax);
+  for (let index = 0; index < even.length; index += 3) {
+    const r = decodeProfileChannel(profileId, even[index] / channelMax);
+    const g = decodeProfileChannel(profileId, even[index + 1] / channelMax);
+    const b = decodeProfileChannel(profileId, even[index + 2] / channelMax);
 
     // The noise floor is relative to the base: a camera scan through an
     // orange mask puts the whole blue channel below 2% linear, and an absolute
@@ -901,13 +934,14 @@ function computeRasterDensityBalance(
     const dB = -Math.log10(Math.max(b / baseB, DENSITY_EPSILON));
 
     if (dR > 0 && dG > 0 && dB > 0) {
-      densitiesR.push(dR);
-      densitiesG.push(dG);
-      densitiesB.push(dB);
+      bufferR[count] = dR;
+      bufferG[count] = dG;
+      bufferB[count] = dB;
+      count += 1;
     }
   }
 
-  if (densitiesR.length < 100) {
+  if (count < 100) {
     // Too few usable midtone samples to measure the channel contrast
     // mismatch — stay neutral instead of guessing.
     return {
@@ -918,22 +952,24 @@ function computeRasterDensityBalance(
     };
   }
 
-  densitiesR.sort((left, right) => left - right);
-  densitiesG.sort((left, right) => left - right);
-  densitiesB.sort((left, right) => left - right);
+  // Every percentile, including the thin-film offsets below, must exclude
+  // the unused tail left by rejected pixels.
+  const densitiesR = bufferR.subarray(0, count).sort();
+  const densitiesG = bufferG.subarray(0, count).sort();
+  const densitiesB = bufferB.subarray(0, count).sort();
 
   // Dye contrast is the density *range* each channel spans, not its mean:
   // a mean above the base shifts with every base-estimate error (an auto base
   // a few points off the clear film changed the blue scale by ~15%), while a
   // percentile spread is independent of where density zero sits.
-  const bandMean = (sorted: number[], from: number, to: number) => {
+  const bandMean = (sorted: Float64Array, from: number, to: number) => {
     const start = Math.floor(sorted.length * from);
     const end = Math.max(start + 1, Math.floor(sorted.length * to));
     let sum = 0;
     for (let index = start; index < end; index += 1) sum += sorted[index];
     return sum / (end - start);
   };
-  const spread = (sorted: number[]) => bandMean(sorted, 0.75, 0.95) - bandMean(sorted, 0.05, 0.25);
+  const spread = (sorted: Float64Array) => bandMean(sorted, 0.75, 0.95) - bandMean(sorted, 0.05, 0.25);
   const spreadR = spread(densitiesR);
   const spreadG = spread(densitiesG);
   const spreadB = spread(densitiesB);
@@ -950,30 +986,51 @@ function computeRasterDensityBalance(
   // correction — it is the estimator failing on dim/expired film (diagnosis
   // §"Reject density-balance clamp hits"). Likewise a large tilt from very few
   // usable midtones is untrustworthy. In both cases hold neutral and flag it.
-  const clampHit = rawScaleR < DENSITY_BALANCE_CLAMP_LOW || rawScaleR > DENSITY_BALANCE_CLAMP_HIGH
-    || rawScaleB < DENSITY_BALANCE_CLAMP_LOW || rawScaleB > DENSITY_BALANCE_CLAMP_HIGH;
-  const marginalSamples = densitiesR.length < 1000
+  const clampHit = rawScaleR < DENSITY_BALANCE_CLAMP_LOW || rawScaleR > limit
+    || rawScaleB < DENSITY_BALANCE_CLAMP_LOW || rawScaleB > limit;
+  const marginalSamples = count < 1000
     && (Math.abs(rawScaleR - 1) > 0.25 || Math.abs(rawScaleB - 1) > 0.25);
 
   if (clampHit || marginalSamples) {
     return { scaleR: 1, scaleG: 1, scaleB: 1, source: 'clamp-rejected' };
   }
 
-  const scaleR = clamp(rawScaleR, DENSITY_BALANCE_CLAMP_LOW, DENSITY_BALANCE_CLAMP_HIGH);
-  const scaleB = clamp(rawScaleB, DENSITY_BALANCE_CLAMP_LOW, DENSITY_BALANCE_CLAMP_HIGH);
+  const scaleR = clamp(rawScaleR, DENSITY_BALANCE_CLAMP_LOW, limit);
+  const scaleB = clamp(rawScaleB, DENSITY_BALANCE_CLAMP_LOW, limit);
   // Scaling around the base leaves whatever constant density the channels
   // disagree by at the thin end (a per-channel toe or a base estimate a little
   // off per channel). Record the offset that lines the thin band up with
   // green after scaling; it is relative to `filmBaseSample` and only applied,
   // damped, to camera-measured balances (see resolveDensityInversionParams).
   const lowG = bandMean(densitiesG, 0.05, 0.25);
+  const [topR, topG, topB] = measureHighlightDensity(samples, filmBaseSample.g, [baseR, baseG, baseB], profileId);
+  const [thin, normal] = THIN_HIGHLIGHT_DENSITY;
+  const thinness = topG > 0 ? clamp((normal - topG) / (normal - thin), 0, 1) : 0;
+  // The thin band of a thin negative is a large part of its whole range, so an
+  // offset that adds red or blue there tints the picture. It fades out as film gets
+  // thinner; one that takes red or blue away stays.
+  const settle = (offset: number, limit: number) => (
+    offset > 0 && thinness > 0 ? Math.min(offset, limit) * (1 - thinness) : offset
+  );
+  const offsetR = settle(lowG - scaleR * bandMean(densitiesR, 0.05, 0.25), CAMERA_MEASURED_MAX_OFFSET_RED);
+  const offsetB = settle(lowG - scaleB * bandMean(densitiesB, 0.05, 0.25), CAMERA_MEASURED_MAX_OFFSET_BLUE);
+
+  // On thin film the brightest tones can end up magenta: red and blue both
+  // above green. Light can be warm or cool, but hardly ever that, so the share
+  // they have in common comes off. A warm or a cool highlight keeps its colour.
+  const magenta = thinness > 0 ? thinness * clamp(Math.min(
+    scaleR * topR + clamp(offsetR, -CAMERA_MEASURED_MAX_OFFSET_RED, CAMERA_MEASURED_MAX_OFFSET_RED) - topG,
+    scaleB * topB + clamp(offsetB, -CAMERA_MEASURED_MAX_OFFSET_BLUE, CAMERA_MEASURED_MAX_OFFSET_BLUE) - topG,
+  ), 0, THIN_MAX_MAGENTA) : 0;
+  if (magenta === 0) return { scaleR, scaleG: 1, scaleB, source: 'auto-histogram', offsetR, offsetB };
+
   return {
-    scaleR,
+    scaleR: scaleR - magenta / topR,
     scaleG: 1,
-    scaleB,
+    scaleB: scaleB - magenta / topB,
     source: 'auto-histogram',
-    offsetR: lowG - scaleR * bandMean(densitiesR, 0.05, 0.25),
-    offsetB: lowG - scaleB * bandMean(densitiesB, 0.05, 0.25),
+    offsetR,
+    offsetB,
   };
 }
 
@@ -1262,28 +1319,56 @@ function resolveLinearGains(settings: ConversionSettings, isColor: boolean, labT
   return [red * exposureGain, green * exposureGain, blue * exposureGain];
 }
 
+export interface ConversionRecipe {
+  settings: ConversionSettings;
+  isColor: boolean;
+  comparisonMode: 'processed' | 'original';
+  maskTuning?: MaskTuning;
+  colorMatrix?: ColorMatrix;
+  tonalCharacter?: TonalCharacter;
+  labStyleToneCurve?: CurvePoint[];
+  labStyleChannelCurves?: CurveChannelOverrides;
+  labTonalCharacterOverride?: Partial<TonalCharacter>;
+  labSaturationBias?: number;
+  labTemperatureBias?: number;
+  highlightDensityEstimate?: number;
+  inputProfileId?: InputProfileSpec;
+  outputProfileId?: ColorProfileId;
+  profileId?: string | null;
+  filmType?: FilmProfileType;
+  residualBaseOffset?: ResidualBaseOffset | null;
+  flareFloor?: [number, number, number] | null;
+  lightSourceBias?: [number, number, number];
+  estimatedFilmBaseSample?: FilmBaseSample | FilmBaseEstimate | null;
+  estimatedDensityBalance?: DensityBalance | null;
+  cubeLut?: CubeLut | null;
+}
+
 export function buildProcessingParameters(
-  settings: ConversionSettings,
-  isColor: boolean,
-  comparisonMode: 'processed' | 'original',
-  maskTuning?: MaskTuning,
-  colorMatrix?: ColorMatrix,
-  tonalCharacter?: TonalCharacter,
-  labTonalCharacterOverride?: Partial<TonalCharacter>,
-  labSaturationBias = 0,
-  labTemperatureBias = 0,
-  highlightDensityEstimate = 0,
-  inputProfileId: InputProfileSpec = 'srgb',
-  outputProfileId: ColorProfileId = 'srgb',
-  profileId: string | null = null,
-  filmType: FilmProfileType = 'negative',
-  residualBaseOffset: ResidualBaseOffset | null = null,
-  flareFloor: [number, number, number] | null = null,
-  lightSourceBias: [number, number, number] = [1, 1, 1],
-  estimatedFilmBaseSample: FilmBaseSample | FilmBaseEstimate | null = null,
-  estimatedDensityBalance: DensityBalance | null = null,
-  cubeLut: CubeLut | null = null,
+  conversion: ConversionRecipe,
 ) {
+  const {
+    settings,
+    isColor,
+    comparisonMode,
+    maskTuning,
+    colorMatrix,
+    tonalCharacter,
+    labTonalCharacterOverride,
+    labSaturationBias = 0,
+    labTemperatureBias = 0,
+    highlightDensityEstimate = 0,
+    inputProfileId = 'srgb',
+    outputProfileId = 'srgb',
+    profileId = null,
+    filmType = 'negative',
+    residualBaseOffset = null,
+    flareFloor = null,
+    lightSourceBias = [1, 1, 1],
+    estimatedFilmBaseSample = null,
+    estimatedDensityBalance = null,
+    cubeLut = null,
+  } = conversion;
   const effectiveSettings = resolveEffectiveSettings(settings, maskTuning);
   const effectiveTonalCharacter = tonalCharacter
     ? { ...tonalCharacter, ...labTonalCharacterOverride }
@@ -1432,8 +1517,8 @@ export function buildProcessingParameters(
   ];
 }
 
-export function buildProcessingUniforms(...args: Parameters<typeof buildProcessingParameters>) {
-  return new Float32Array(buildProcessingParameters(...args));
+export function buildProcessingUniforms(conversion: ConversionRecipe) {
+  return new Float32Array(buildProcessingParameters(conversion));
 }
 
 export function buildCurveLutBuffer(
@@ -1441,12 +1526,14 @@ export function buildCurveLutBuffer(
   labStyleToneCurve?: CurvePoint[],
   labStyleChannelCurves?: CurveChannelOverrides,
 ) {
-  const tables = buildFloatCurveTables(settings, labStyleToneCurve, labStyleChannelCurves);
+  return joinCurveTables(buildFloatCurveTables(settings, labStyleToneCurve, labStyleChannelCurves));
+}
+
+function joinCurveTables(tables: ReturnType<typeof buildFloatCurveTables>) {
   const result = new Float32Array(FLOAT_CURVE_TABLE_SIZE * 3);
   result.set(tables.r);
   result.set(tables.g, FLOAT_CURVE_TABLE_SIZE);
   result.set(tables.b, FLOAT_CURVE_TABLE_SIZE * 2);
-
   return result;
 }
 
@@ -1484,6 +1571,14 @@ function buildGaussianKernel(kernelRadius: number) {
   }
   for (let i = 0; i < kernelSize; i++) kernel[i] /= kernelSum;
   return { kernel, size };
+}
+
+const NOISE_REDUCTION_RADIUS = 1.5;
+
+/** How many rows away a converted pixel can depend on. */
+export function getSpatialReach({ noiseReduction, sharpen }: ConversionSettings) {
+  return (noiseReduction.enabled && noiseReduction.luminanceStrength > 0 ? buildGaussianKernel(NOISE_REDUCTION_RADIUS).size : 0)
+    + (sharpen.enabled && sharpen.amount > 0 ? buildGaussianKernel(sharpen.radius).size : 0);
 }
 
 function gaussianBlur1D(
@@ -1608,7 +1703,7 @@ function applyNoiseReductionFloat(raster: FloatRgbRaster, strength: number): voi
   const { data, width, height } = raster;
   const channels = raster.channels ?? 3;
   const factor = strength / 100;
-  const blurred = separableGaussianBlurFloat(data, width, height, channels, 1.5);
+  const blurred = separableGaussianBlurFloat(data, width, height, channels, NOISE_REDUCTION_RADIUS);
   // Same threshold as the 8-bit path's `lumOrig > 0.001`, expressed in 0-1.
   const epsilon = 0.001 / 255;
 
@@ -1643,7 +1738,7 @@ function applyNoiseReduction(imageData: ImageData, strength: number): void {
   if (strength <= 0) return;
   const { data, width, height } = imageData;
   const factor = strength / 100;
-  const blurred = separableGaussianBlur(data, width, height, 1.5);
+  const blurred = separableGaussianBlur(data, width, height, NOISE_REDUCTION_RADIUS);
 
   for (let i = 0; i < data.length; i += 4) {
     const lumOrig = LUMA_R * data[i] + LUMA_G * data[i + 1] + LUMA_B * data[i + 2];
@@ -1671,30 +1766,39 @@ function applySharpen(imageData: ImageData, radius: number, amount: number): voi
 
 export function processImageData(
   imageData: ImageData,
-  settings: ConversionSettings,
-  isColor: boolean,
-  comparisonMode: 'processed' | 'original',
-  maskTuning?: MaskTuning,
-  colorMatrix?: ColorMatrix,
-  tonalCharacter?: TonalCharacter,
-  labStyleToneCurve?: CurvePoint[],
-  labStyleChannelCurves?: CurveChannelOverrides,
-  labTonalCharacterOverride?: Partial<TonalCharacter>,
-  labSaturationBias = 0,
-  labTemperatureBias = 0,
-  highlightDensityEstimate = 0,
-  inputProfileId: InputProfileSpec = 'srgb',
-  outputProfileId: ColorProfileId = 'srgb',
-  profileId: string | null = null,
-  filmType: FilmProfileType = 'negative',
-  residualBaseOffset: ResidualBaseOffset | null = null,
-  flareFloor: [number, number, number] | null = null,
-  lightSourceBias: [number, number, number] = [1, 1, 1],
-  estimatedFilmBaseSample: FilmBaseSample | FilmBaseEstimate | null = null,
-  estimatedDensityBalance: DensityBalance | null = null,
-  cubeLut: CubeLut | null = null,
+  conversion: ConversionRecipe,
 ): HistogramData {
+  const {
+    settings,
+    isColor,
+    comparisonMode,
+    maskTuning,
+    colorMatrix,
+    tonalCharacter,
+    labStyleToneCurve,
+    labStyleChannelCurves,
+    labTonalCharacterOverride,
+    labSaturationBias = 0,
+    labTemperatureBias = 0,
+    highlightDensityEstimate = 0,
+    inputProfileId = 'srgb',
+    outputProfileId = 'srgb',
+    profileId = null,
+    filmType = 'negative',
+    residualBaseOffset = null,
+    flareFloor = null,
+    lightSourceBias = [1, 1, 1],
+    estimatedFilmBaseSample = null,
+    estimatedDensityBalance = null,
+    cubeLut = null,
+  } = conversion;
   const effectiveSettings = resolveEffectiveSettings(settings, maskTuning);
+  const kernels = getImageKernels();
+  const recipe = kernels && buildKernelRecipe(conversion);
+  if (recipe) {
+    kernels.processBytes(imageData.data, recipe.parameters, recipe.curves);
+    return finishBytePreview(imageData, effectiveSettings, comparisonMode);
+  }
   const effectiveTonalCharacter = tonalCharacter
     ? { ...tonalCharacter, ...labTonalCharacterOverride }
     : (labTonalCharacterOverride ? {
@@ -1820,6 +1924,12 @@ export function processImageData(
     data[index + 2] = finalB;
   }
 
+  return finishBytePreview(imageData, effectiveSettings, comparisonMode, histogram);
+}
+
+export function finishBytePreview(imageData: ImageData, effectiveSettings: ConversionSettings,
+  comparisonMode: 'processed' | 'original', histogram = buildEmptyHistogram()) {
+  const { data } = imageData;
   // Spatial operations (after per-pixel pipeline)
   if (comparisonMode === 'processed') {
     if (effectiveSettings.noiseReduction.enabled && effectiveSettings.noiseReduction.luminanceStrength > 0) {
@@ -1842,8 +1952,44 @@ export interface FloatRgbRaster {
   channels?: 3 | 4;
 }
 
+/** A conversion as the Rust kernels take it. */
+export interface KernelRecipe {
+  parameters: Float64Array;
+  curves: Float32Array;
+  /** Strengths in percent; zero leaves a step out. */
+  spatial: { noiseReduction: number; sharpenRadius: number; sharpenAmount: number };
+}
+
+/** Null when only the TypeScript path can convert: parsed ICC inputs and LUTs. */
+export function buildKernelRecipe(
+  conversion: ConversionRecipe,
+): KernelRecipe | null {
+  const {
+    settings,
+    maskTuning,
+    labStyleToneCurve,
+    labStyleChannelCurves,
+    inputProfileId = 'srgb',
+    outputProfileId = 'srgb',
+    cubeLut = null,
+  } = conversion;
+  if (typeof inputProfileId !== 'string' || cubeLut) return null;
+  const effective = resolveEffectiveSettings(settings, maskTuning);
+  const { noiseReduction, sharpen } = effective;
+  return {
+    parameters: new Float64Array([...buildProcessingParameters(conversion),
+      inputProfileId === outputProfileId ? 0 : 1]),
+    curves: joinCurveTables(buildFloatCurveTables(effective, labStyleToneCurve, labStyleChannelCurves)),
+    spatial: {
+      noiseReduction: noiseReduction.enabled ? Math.max(0, noiseReduction.luminanceStrength) : 0,
+      sharpenRadius: sharpen.radius,
+      sharpenAmount: sharpen.enabled ? Math.max(0, sharpen.amount) : 0,
+    },
+  };
+}
+
 // Quantization audit (16-bit export path): pixel data stays floating-point
-// end-to-end — Uint16 source → transformHighDepthRawSource (float bilinear) →
+// end-to-end — Uint16 source → transformHighDepthSource (float bilinear) →
 // this function (float math, 4096-entry float curve tables, unrounded float
 // blurs) → resizeFloatRaster → toUint16Sample (the single intended 16-bit
 // quantization at encode). Remaining 8-bit quantizations are *parameters*
@@ -1852,30 +1998,40 @@ export interface FloatRgbRaster {
 // per-pixel tonal resolution.
 export function processFloatRaster(
   raster: FloatRgbRaster,
-  settings: ConversionSettings,
-  isColor: boolean,
-  comparisonMode: 'processed' | 'original',
-  maskTuning?: MaskTuning,
-  colorMatrix?: ColorMatrix,
-  tonalCharacter?: TonalCharacter,
-  labStyleToneCurve?: CurvePoint[],
-  labStyleChannelCurves?: CurveChannelOverrides,
-  labTonalCharacterOverride?: Partial<TonalCharacter>,
-  labSaturationBias = 0,
-  labTemperatureBias = 0,
-  highlightDensityEstimate = 0,
-  inputProfileId: InputProfileSpec = 'srgb',
-  outputProfileId: ColorProfileId = 'srgb',
-  profileId: string | null = null,
-  filmType: FilmProfileType = 'negative',
-  residualBaseOffset: ResidualBaseOffset | null = null,
-  flareFloor: [number, number, number] | null = null,
-  lightSourceBias: [number, number, number] = [1, 1, 1],
-  estimatedFilmBaseSample: FilmBaseSample | FilmBaseEstimate | null = null,
-  estimatedDensityBalance: DensityBalance | null = null,
-  cubeLut: CubeLut | null = null,
+  conversion: ConversionRecipe,
 ): FloatRgbRaster {
+  const {
+    settings,
+    isColor,
+    comparisonMode,
+    maskTuning,
+    colorMatrix,
+    tonalCharacter,
+    labStyleToneCurve,
+    labStyleChannelCurves,
+    labTonalCharacterOverride,
+    labSaturationBias = 0,
+    labTemperatureBias = 0,
+    highlightDensityEstimate = 0,
+    inputProfileId = 'srgb',
+    outputProfileId = 'srgb',
+    profileId = null,
+    filmType = 'negative',
+    residualBaseOffset = null,
+    flareFloor = null,
+    lightSourceBias = [1, 1, 1],
+    estimatedFilmBaseSample = null,
+    estimatedDensityBalance = null,
+    cubeLut = null,
+  } = conversion;
   const effectiveSettings = resolveEffectiveSettings(settings, maskTuning);
+  const channels = raster.channels ?? 3;
+  const kernels = getImageKernels();
+  const recipe = kernels && buildKernelRecipe(conversion);
+  if (recipe) {
+    kernels.process(raster.data, channels, recipe.parameters, recipe.curves);
+    return finishFloatRaster({ ...raster, channels }, effectiveSettings, comparisonMode);
+  }
   const effectiveTonalCharacter = tonalCharacter
     ? { ...tonalCharacter, ...labTonalCharacterOverride }
     : (labTonalCharacterOverride ? {
@@ -1885,7 +2041,6 @@ export function processFloatRaster(
     } : undefined);
 
   const data = raster.data;
-  const channels = raster.channels ?? 3;
   const curveTables = buildFloatCurveTables(effectiveSettings, labStyleToneCurve, labStyleChannelCurves);
   const toneParams = resolveToneStageParams(effectiveSettings, highlightDensityEstimate, effectiveTonalCharacter);
   const saturationFactor = clamp((effectiveSettings.saturation + labSaturationBias) / 100, 0, 2);
@@ -1912,20 +2067,7 @@ export function processFloatRaster(
     lightSourceBias,
   );
 
-  const kernels = getImageKernels();
-  const useRust = kernels && typeof inputProfileId === 'string' && !cubeLut;
-  if (useRust) {
-    const parameters = new Float64Array([...buildProcessingParameters(settings, isColor, comparisonMode,
-      maskTuning, colorMatrix, tonalCharacter, labTonalCharacterOverride, labSaturationBias, labTemperatureBias,
-      highlightDensityEstimate, inputProfileId, outputProfileId, profileId, filmType, residualBaseOffset,
-      flareFloor, lightSourceBias, estimatedFilmBaseSample, estimatedDensityBalance, null),
-      inputProfileId === outputProfileId ? 0 : 1]);
-    const curves = new Float32Array(curveTables.r.length * 3);
-    curves.set(curveTables.r); curves.set(curveTables.g, curveTables.r.length); curves.set(curveTables.b, curveTables.r.length * 2);
-    kernels.process(data, channels, parameters, curves);
-  }
-
-  for (let pixel = 0; !useRust && pixel < raster.width * raster.height; pixel += 1) {
+  for (let pixel = 0; pixel < raster.width * raster.height; pixel += 1) {
     const index = pixel * channels;
     let r = data[index] ?? 0;
     let g = data[index + 1] ?? 0;
@@ -2011,7 +2153,10 @@ export function processFloatRaster(
     data[index + 2] = clamp(b, 0, 1);
   }
 
-  const result: FloatRgbRaster = { ...raster, channels };
+  return finishFloatRaster({ ...raster, channels }, effectiveSettings, comparisonMode);
+}
+
+function finishFloatRaster(result: FloatRgbRaster, effectiveSettings: ConversionSettings, comparisonMode: ConversionRecipe['comparisonMode']) {
 
   // Spatial operations (after per-pixel pipeline), mirroring processImageData.
   if (comparisonMode === 'processed') {

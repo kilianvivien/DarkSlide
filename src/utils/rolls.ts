@@ -1,3 +1,4 @@
+import type { WorkspaceDocument } from '../types';
 const ROLL_ACCENTS = [
   { dot: 'bg-amber-400', border: 'border-amber-500/40', tint: 'rgba(251, 191, 36, 0.22)' },
   { dot: 'bg-emerald-400', border: 'border-emerald-500/40', tint: 'rgba(52, 211, 153, 0.22)' },
@@ -8,6 +9,11 @@ const ROLL_ACCENTS = [
   { dot: 'bg-orange-400', border: 'border-orange-500/40', tint: 'rgba(251, 146, 60, 0.22)' },
   { dot: 'bg-fuchsia-400', border: 'border-fuchsia-500/40', tint: 'rgba(232, 121, 249, 0.22)' },
 ] as const;
+
+/** Names a frame in a roll. Unlike its id, it is the same after a restart. */
+export function getFrameKey({ source }: Pick<WorkspaceDocument, 'source'>) {
+  return source.nativePath ?? source.name;
+}
 
 export function getRollAccent(rollId: string | null | undefined) {
   if (!rollId) {

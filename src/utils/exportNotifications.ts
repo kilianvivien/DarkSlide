@@ -75,28 +75,28 @@ function getNotificationMessage({
 
   if (cancelled && successCount === 0 && failureCount === 0) {
     return {
-      title: 'Batch Cancelled',
-      body: 'The batch was stopped before any files were exported.',
+      title: 'Export Cancelled',
+      body: 'The export was stopped before any image was saved.',
     };
   }
 
   if (failureCount > 0) {
     return {
-      title: 'Batch Finished',
+      title: 'Export Finished',
       body: `${successCount} exported, ${failureCount} failed.`,
     };
   }
 
   if (cancelled) {
     return {
-      title: 'Batch Finished',
+      title: 'Export Finished',
       body: `${successCount} exported before cancellation.`,
     };
   }
 
   return {
-    title: 'Batch Finished',
-    body: `${successCount} file${successCount === 1 ? '' : 's'} exported successfully.`,
+    title: 'Export Finished',
+    body: `${successCount} image${successCount === 1 ? '' : 's'} exported successfully.`,
   };
 }
 

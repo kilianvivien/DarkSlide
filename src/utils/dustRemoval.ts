@@ -1,8 +1,25 @@
-import { DEFAULT_DUST_REMOVAL, resolveDustRemovalSettings } from '../constants';
 import { DustMark, DustRemovalSettings, PathDustMark, SpotDustMark } from '../types';
+import { getRepairMarks } from './dustReview';
 import { clamp } from './math';
 
 const TAU = Math.PI * 2;
+
+// 8-bit RGBA from a canvas, or 16-bit RGB from the high-depth source. Both are
+// read on a 0-255 scale so the repair behaves the same at either depth.
+type DustPixels = Uint8ClampedArray | Uint16Array;
+
+function strideOf(data: DustPixels) {
+  return data.BYTES_PER_ELEMENT === 2 ? 3 : 4;
+}
+
+function readSample(data: DustPixels, index: number) {
+  return data.BYTES_PER_ELEMENT === 2 ? data[index] / 257 : data[index];
+}
+
+function writeSample(data: DustPixels, index: number, value: number) {
+  const scale = data.BYTES_PER_ELEMENT === 2 ? 257 : 1;
+  data[index] = Math.round(clamp(value, 0, 255) * scale);
+}
 
 type BoundarySample = {
   x: number;
@@ -25,10 +42,6 @@ type PatchStats = MeanColor & {
   gradient: number;
 };
 
-function getEffectiveDustRemoval(settings?: DustRemovalSettings | null) {
-  return resolveDustRemovalSettings(settings ?? DEFAULT_DUST_REMOVAL);
-}
-
 function getMarkRadius(mark: DustMark) {
   return mark.radius;
 }
@@ -37,43 +50,43 @@ function sortMarksLargestFirst(marks: DustMark[]) {
   return [...marks].sort((left, right) => getMarkRadius(right) - getMarkRadius(left));
 }
 
-function computeGradientAt(data: Uint8ClampedArray, width: number, height: number, x: number, y: number) {
+function computeGradientAt(data: DustPixels, width: number, height: number, x: number, y: number) {
   const left = clamp(x - 1, 0, width - 1);
   const right = clamp(x + 1, 0, width - 1);
   const top = clamp(y - 1, 0, height - 1);
   const bottom = clamp(y + 1, 0, height - 1);
 
-  const leftIndex = (y * width + left) * 4;
-  const rightIndex = (y * width + right) * 4;
-  const topIndex = (top * width + x) * 4;
-  const bottomIndex = (bottom * width + x) * 4;
+  const leftIndex = (y * width + left) * strideOf(data);
+  const rightIndex = (y * width + right) * strideOf(data);
+  const topIndex = (top * width + x) * strideOf(data);
+  const bottomIndex = (bottom * width + x) * strideOf(data);
 
   const leftLuma = (
-    data[leftIndex] * 0.299
-    + data[leftIndex + 1] * 0.587
-    + data[leftIndex + 2] * 0.114
+    readSample(data, leftIndex) * 0.299
+    + readSample(data, leftIndex + 1) * 0.587
+    + readSample(data, leftIndex + 2) * 0.114
   ) / 255;
   const rightLuma = (
-    data[rightIndex] * 0.299
-    + data[rightIndex + 1] * 0.587
-    + data[rightIndex + 2] * 0.114
+    readSample(data, rightIndex) * 0.299
+    + readSample(data, rightIndex + 1) * 0.587
+    + readSample(data, rightIndex + 2) * 0.114
   ) / 255;
   const topLuma = (
-    data[topIndex] * 0.299
-    + data[topIndex + 1] * 0.587
-    + data[topIndex + 2] * 0.114
+    readSample(data, topIndex) * 0.299
+    + readSample(data, topIndex + 1) * 0.587
+    + readSample(data, topIndex + 2) * 0.114
   ) / 255;
   const bottomLuma = (
-    data[bottomIndex] * 0.299
-    + data[bottomIndex + 1] * 0.587
-    + data[bottomIndex + 2] * 0.114
+    readSample(data, bottomIndex) * 0.299
+    + readSample(data, bottomIndex + 1) * 0.587
+    + readSample(data, bottomIndex + 2) * 0.114
   ) / 255;
 
   return Math.hypot(rightLuma - leftLuma, bottomLuma - topLuma);
 }
 
 function buildBoundarySamples(
-  data: Uint8ClampedArray,
+  data: DustPixels,
   width: number,
   height: number,
   cx: number,
@@ -94,18 +107,18 @@ function buildBoundarySamples(
         continue;
       }
 
-      const pixelIndex = (y * width + x) * 4;
+      const pixelIndex = (y * width + x) * strideOf(data);
       const normalizedDistance = (sampleRadius - innerRadius) / Math.max(outerRadius - innerRadius, 1);
       samples.push({
         x,
         y,
-        r: data[pixelIndex],
-        g: data[pixelIndex + 1],
-        b: data[pixelIndex + 2],
+        r: readSample(data, pixelIndex),
+        g: readSample(data, pixelIndex + 1),
+        b: readSample(data, pixelIndex + 2),
         luma: (
-          data[pixelIndex] * 0.299
-          + data[pixelIndex + 1] * 0.587
-          + data[pixelIndex + 2] * 0.114
+          readSample(data, pixelIndex) * 0.299
+          + readSample(data, pixelIndex + 1) * 0.587
+          + readSample(data, pixelIndex + 2) * 0.114
         ) / 255,
         gradient: computeGradientAt(data, width, height, x, y),
         weight: 1 - Math.abs(normalizedDistance - 0.5),
@@ -190,7 +203,7 @@ function getBoundaryStats(samples: BoundarySample[]): PatchStats | null {
 }
 
 function computePatchStats(
-  data: Uint8ClampedArray,
+  data: DustPixels,
   width: number,
   height: number,
   cx: number,
@@ -216,10 +229,10 @@ function computePatchStats(
         continue;
       }
 
-      const pixelIndex = (y * width + x) * 4;
-      totalR += data[pixelIndex];
-      totalG += data[pixelIndex + 1];
-      totalB += data[pixelIndex + 2];
+      const pixelIndex = (y * width + x) * strideOf(data);
+      totalR += readSample(data, pixelIndex);
+      totalG += readSample(data, pixelIndex + 1);
+      totalB += readSample(data, pixelIndex + 2);
       totalGradient += computeGradientAt(data, width, height, x, y);
       count += 1;
     }
@@ -238,7 +251,7 @@ function computePatchStats(
 }
 
 function findBestPatch(
-  originalData: Uint8ClampedArray,
+  originalData: DustPixels,
   width: number,
   height: number,
   cx: number,
@@ -287,8 +300,8 @@ function findBestPatch(
 }
 
 function repairSpotMark(
-  data: Uint8ClampedArray,
-  originalData: Uint8ClampedArray,
+  data: DustPixels,
+  originalData: DustPixels,
   width: number,
   height: number,
   mark: SpotDustMark,
@@ -326,6 +339,11 @@ function repairSpotMark(
   const bottom = clamp(Math.ceil(cy + padding), top, Math.max(height - 1, 0));
   const sigma = Math.max(radiusPx * markFeather, 0.5);
   const sigmaSquared = sigma * sigma;
+  // Detected marks are centred and measured, so the whole defect is replaced and
+  // only the rim fades. A plain Gaussian leaves a faint ring of dust.
+  const detected = mark.source === 'auto' || mark.suggested === true;
+  const core = radiusPx * 0.62;
+  const rim = Math.max(radiusPx * 0.22, 0.5);
 
   for (let y = top; y <= bottom; y += 1) {
     for (let x = left; x <= right; x += 1) {
@@ -336,8 +354,10 @@ function repairSpotMark(
         continue;
       }
 
-      const mask = Math.exp(-(distance * distance) / (2 * sigmaSquared));
-      const pixelIndex = (y * width + x) * 4;
+      const mask = detected
+        ? Math.exp(-(Math.max(0, distance - core) ** 2) / (2 * rim * rim))
+        : Math.exp(-(distance * distance) / (2 * sigmaSquared));
+      const pixelIndex = (y * width + x) * strideOf(data);
       const interpolated = interpolateBoundary(boundarySamples, x, y);
       if (!interpolated) {
         continue;
@@ -348,22 +368,22 @@ function repairSpotMark(
       let reconstructed: MeanColor = interpolated;
 
       if (srcX >= 0 && srcY >= 0 && srcX < width && srcY < height && patchStats) {
-        const srcIndex = (srcY * width + srcX) * 4;
+        const srcIndex = (srcY * width + srcX) * strideOf(originalData);
         reconstructed = {
-          r: interpolated.r + (originalData[srcIndex] - patchStats.r),
-          g: interpolated.g + (originalData[srcIndex + 1] - patchStats.g),
-          b: interpolated.b + (originalData[srcIndex + 2] - patchStats.b),
+          r: interpolated.r + (readSample(originalData, srcIndex) - patchStats.r),
+          g: interpolated.g + (readSample(originalData, srcIndex + 1) - patchStats.g),
+          b: interpolated.b + (readSample(originalData, srcIndex + 2) - patchStats.b),
         };
       }
 
-      data[pixelIndex] = clamp(Math.round(data[pixelIndex] * (1 - mask) + reconstructed.r * mask), 0, 255);
-      data[pixelIndex + 1] = clamp(Math.round(data[pixelIndex + 1] * (1 - mask) + reconstructed.g * mask), 0, 255);
-      data[pixelIndex + 2] = clamp(Math.round(data[pixelIndex + 2] * (1 - mask) + reconstructed.b * mask), 0, 255);
+      writeSample(data, pixelIndex, readSample(data, pixelIndex) * (1 - mask) + reconstructed.r * mask);
+      writeSample(data, pixelIndex + 1, readSample(data, pixelIndex + 1) * (1 - mask) + reconstructed.g * mask);
+      writeSample(data, pixelIndex + 2, readSample(data, pixelIndex + 2) * (1 - mask) + reconstructed.b * mask);
     }
   }
 }
 
-function sampleColor(data: Uint8ClampedArray, width: number, height: number, x: number, y: number): MeanColor | null {
+function sampleColor(data: DustPixels, width: number, height: number, x: number, y: number): MeanColor | null {
   if (x < 0 || y < 0 || x >= width || y >= height) {
     return null;
   }
@@ -375,14 +395,14 @@ function sampleColor(data: Uint8ClampedArray, width: number, height: number, x: 
   const tx = x - x0;
   const ty = y - y0;
 
-  const index00 = (y0 * width + x0) * 4;
-  const index10 = (y0 * width + x1) * 4;
-  const index01 = (y1 * width + x0) * 4;
-  const index11 = (y1 * width + x1) * 4;
+  const index00 = (y0 * width + x0) * strideOf(data);
+  const index10 = (y0 * width + x1) * strideOf(data);
+  const index01 = (y1 * width + x0) * strideOf(data);
+  const index11 = (y1 * width + x1) * strideOf(data);
 
   const sampleChannel = (channelOffset: number) => {
-    const top = data[index00 + channelOffset] * (1 - tx) + data[index10 + channelOffset] * tx;
-    const bottom = data[index01 + channelOffset] * (1 - tx) + data[index11 + channelOffset] * tx;
+    const top = readSample(data, index00 + channelOffset) * (1 - tx) + readSample(data, index10 + channelOffset) * tx;
+    const bottom = readSample(data, index01 + channelOffset) * (1 - tx) + readSample(data, index11 + channelOffset) * tx;
     return top * (1 - ty) + bottom * ty;
   };
 
@@ -467,6 +487,64 @@ function getNearestSegmentInfo(path: Array<{ x: number; y: number }>, x: number,
   return best;
 }
 
+// Whether a point lies closer to the path than `limit`.
+function isNearPath(path: Array<{ x: number; y: number }>, x: number, y: number, limit: number) {
+  const limitSquared = limit * limit;
+  for (let index = 1; index < path.length; index += 1) {
+    const start = path[index - 1];
+    const segmentX = path[index].x - start.x;
+    const segmentY = path[index].y - start.y;
+    const lengthSquared = segmentX * segmentX + segmentY * segmentY;
+    if (lengthSquared <= 0) {
+      continue;
+    }
+    const t = clamp(((x - start.x) * segmentX + (y - start.y) * segmentY) / lengthSquared, 0, 1);
+    const dx = x - (start.x + segmentX * t);
+    const dy = y - (start.y + segmentY * t);
+    if (dx * dx + dy * dy < limitSquared) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The parts of one row that can lie within `reach` of the path, as merged
+// [first, last] columns in order. A long diagonal hair covers a sliver of its
+// bounding box, so testing the whole box takes far longer than the repair.
+function rowSpansNearPath(path: Array<{ x: number; y: number }>, y: number, reach: number, left: number, right: number) {
+  const spans: Array<[number, number]> = [];
+  for (let index = 1; index < path.length; index += 1) {
+    const a = path[index - 1];
+    const b = path[index];
+    if (Math.min(a.y, b.y) > y + reach || Math.max(a.y, b.y) < y - reach) {
+      continue;
+    }
+    let x0 = a.x;
+    let x1 = b.x;
+    if (a.y !== b.y) {
+      const at = (rowY: number) => a.x + (b.x - a.x) * clamp((rowY - a.y) / (b.y - a.y), 0, 1);
+      x0 = at(y - reach);
+      x1 = at(y + reach);
+    }
+    const first = Math.max(left, Math.floor(Math.min(x0, x1) - reach));
+    const last = Math.min(right, Math.ceil(Math.max(x0, x1) + reach));
+    if (first <= last) {
+      spans.push([first, last]);
+    }
+  }
+  spans.sort((one, other) => one[0] - other[0]);
+  const merged: Array<[number, number]> = [];
+  for (const span of spans) {
+    const previous = merged[merged.length - 1];
+    if (previous && span[0] <= previous[1] + 1) {
+      previous[1] = Math.max(previous[1], span[1]);
+    } else {
+      merged.push(span);
+    }
+  }
+  return merged;
+}
+
 // Safety multiplier on top of the measured defect half-width when picking the
 // inpaint coverage radius. >1 because measured widths slightly underestimate
 // the visible extent (anti-aliasing on the edges of the defect, sub-pixel feathering).
@@ -491,7 +569,7 @@ type PathDonor = {
 };
 
 function findPathDonor(
-  originalData: Uint8ClampedArray,
+  originalData: DustPixels,
   width: number,
   height: number,
   cx: number,
@@ -598,8 +676,8 @@ function findPathDonor(
 }
 
 function repairPathMark(
-  data: Uint8ClampedArray,
-  originalData: Uint8ClampedArray,
+  data: DustPixels,
+  originalData: DustPixels,
   width: number,
   height: number,
   mark: PathDustMark,
@@ -675,109 +753,126 @@ function repairPathMark(
   const right = clamp(Math.ceil(Math.max(...xs) + padding), left, Math.max(width - 1, 0));
   const bottom = clamp(Math.ceil(Math.max(...ys) + padding), top, Math.max(height - 1, 0));
 
+  // The widest cutoff any pixel below can have.
+  const maxReach = maxHalfWidth + Math.max(maxHalfWidth * 0.6, 0.75) * featherCutoffMultiple;
+
   for (let y = top; y <= bottom; y += 1) {
-    for (let x = left; x <= right; x += 1) {
-      const segment = getNearestSegmentInfo(pixelPath, x, y);
-      if (!segment) {
-        continue;
-      }
+    for (const [first, last] of rowSpansNearPath(pixelPath, y, maxReach, left, right)) {
+      for (let x = first; x <= last; x += 1) {
+        const segment = getNearestSegmentInfo(pixelPath, x, y);
+        if (!segment) {
+          continue;
+        }
 
-      // Interpolate the half-width across the current segment using the
-      // projection parameter so width transitions are smooth along tapered defects.
-      const startHalfWidth = halfWidthsPx[segment.segmentIndex - 1] ?? fallbackRadiusPx;
-      const endHalfWidth = halfWidthsPx[segment.segmentIndex] ?? fallbackRadiusPx;
-      const localHalfWidth = Math.max(
-        startHalfWidth * (1 - segment.t) + endHalfWidth * segment.t,
-        fallbackRadiusPx,
-      );
-      // Feather sigma controls the soft transition outside the core. Scaling
-      // with halfWidth keeps thin and thick defects looking equally smooth.
-      const featherSigma = Math.max(localHalfWidth * 0.6, 0.75);
-      const cutoffDistance = localHalfWidth + featherSigma * featherCutoffMultiple;
-      if (segment.distance > cutoffDistance) {
-        continue;
-      }
-
-      const normalX = -segment.tangentY;
-      const normalY = segment.tangentX;
-      // Sampling offsets must be outside the (widened) defect band so we
-      // never pull defect pixels into the inpaint reference.
-      const sideOffsets = [
-        localHalfWidth * 1.4,
-        localHalfWidth * 1.9,
-        localHalfWidth * 2.35,
-      ];
-      const leftSamples: MeanColor[] = [];
-      const rightSamples: MeanColor[] = [];
-
-      for (const offset of sideOffsets) {
-        const sampleLeft = sampleColor(
-          originalData,
-          width,
-          height,
-          segment.projX - normalX * offset,
-          segment.projY - normalY * offset,
+        // Interpolate the half-width across the current segment using the
+        // projection parameter so width transitions are smooth along tapered defects.
+        const startHalfWidth = halfWidthsPx[segment.segmentIndex - 1] ?? fallbackRadiusPx;
+        const endHalfWidth = halfWidthsPx[segment.segmentIndex] ?? fallbackRadiusPx;
+        const localHalfWidth = Math.max(
+          startHalfWidth * (1 - segment.t) + endHalfWidth * segment.t,
+          fallbackRadiusPx,
         );
-        const sampleRight = sampleColor(
-          originalData,
-          width,
-          height,
-          segment.projX + normalX * offset,
-          segment.projY + normalY * offset,
+        // Feather sigma controls the soft transition outside the core. Scaling
+        // with halfWidth keeps thin and thick defects looking equally smooth.
+        const featherSigma = Math.max(localHalfWidth * 0.6, 0.75);
+        const cutoffDistance = localHalfWidth + featherSigma * featherCutoffMultiple;
+        if (segment.distance > cutoffDistance) {
+          continue;
+        }
+
+        const normalX = -segment.tangentY;
+        const normalY = segment.tangentX;
+        // Sampling offsets must be outside the (widened) defect band so we
+        // never pull defect pixels into the inpaint reference.
+        const sideOffsets = [
+          localHalfWidth * 1.4,
+          localHalfWidth * 1.9,
+          localHalfWidth * 2.35,
+        ];
+        const leftSamples: MeanColor[] = [];
+        const rightSamples: MeanColor[] = [];
+
+        // Several samples along the hair, so that single grains do not turn into
+        // streaks where the sides of a bend converge.
+        for (const offset of sideOffsets) {
+          for (const shift of [-0.7, 0, 0.7]) {
+            for (const side of [-1, 1]) {
+              const sampleX = segment.projX + normalX * offset * side + segment.tangentX * localHalfWidth * shift;
+              const sampleY = segment.projY + normalY * offset * side + segment.tangentY * localHalfWidth * shift;
+              if (isNearPath(pixelPath, sampleX, sampleY, localHalfWidth * 1.2)) {
+                continue;
+              }
+              const sample = sampleColor(originalData, width, height, sampleX, sampleY);
+              if (sample) {
+                (side < 0 ? leftSamples : rightSamples).push(sample);
+              }
+            }
+          }
+        }
+
+        const leftMean = averageColors(leftSamples);
+        const rightMean = averageColors(rightSamples);
+        const smooth = averageColors(
+          [leftMean, rightMean].filter((color): color is MeanColor => color !== null),
         );
-        if (sampleLeft) {
-          leftSamples.push(sampleLeft);
+        if (!smooth) {
+          continue;
         }
-        if (sampleRight) {
-          rightSamples.push(sampleRight);
+
+        // Structure + texture decomposition: `smooth` is the low-frequency
+        // local color, `donor` provides the high-frequency detail (grain,
+        // texture) by copying the offset of a parallel donor pixel from its
+        // own patch mean. Same trick as repairSpotMark uses for spots.
+        const startDonor = donors[segment.segmentIndex - 1];
+        const endDonor = donors[segment.segmentIndex];
+        const donor = (segment.t < 0.5 ? startDonor : endDonor) ?? startDonor;
+        let reconstructed: MeanColor = smooth;
+        if (donor && donor.found) {
+          const srcX = Math.round(x + donor.dx);
+          const srcY = Math.round(y + donor.dy);
+          // On a curved hair the donor pixel can fall on the hair itself, which
+          // would paste a faint copy of it beside the repair.
+          if (!isNearPath(pixelPath, srcX, srcY, localHalfWidth * 1.3) && srcX >= 0 && srcY >= 0 && srcX < width && srcY < height) {
+            const srcIndex = (srcY * width + srcX) * strideOf(originalData);
+            reconstructed = {
+              r: smooth.r + (readSample(originalData, srcIndex) - donor.meanR),
+              g: smooth.g + (readSample(originalData, srcIndex + 1) - donor.meanG),
+              b: smooth.b + (readSample(originalData, srcIndex + 2) - donor.meanB),
+            };
+          }
         }
-      }
 
-      const leftMean = averageColors(leftSamples);
-      const rightMean = averageColors(rightSamples);
-      const smooth = averageColors(
-        [leftMean, rightMean].filter((color): color is MeanColor => color !== null),
-      );
-      if (!smooth) {
-        continue;
-      }
-
-      // Structure + texture decomposition: `smooth` is the low-frequency
-      // local color, `donor` provides the high-frequency detail (grain,
-      // texture) by copying the offset of a parallel donor pixel from its
-      // own patch mean. Same trick as repairSpotMark uses for spots.
-      const startDonor = donors[segment.segmentIndex - 1];
-      const endDonor = donors[segment.segmentIndex];
-      const donor = (segment.t < 0.5 ? startDonor : endDonor) ?? startDonor;
-      let reconstructed: MeanColor = smooth;
-      if (donor && donor.found) {
-        const srcX = Math.round(x + donor.dx);
-        const srcY = Math.round(y + donor.dy);
-        if (srcX >= 0 && srcY >= 0 && srcX < width && srcY < height) {
-          const srcIndex = (srcY * width + srcX) * 4;
-          reconstructed = {
-            r: smooth.r + (originalData[srcIndex] - donor.meanR),
-            g: smooth.g + (originalData[srcIndex + 1] - donor.meanG),
-            b: smooth.b + (originalData[srcIndex + 2] - donor.meanB),
-          };
+        // Solid replacement inside the measured defect width, Gaussian feather
+        // beyond it. This guarantees the defect interior is fully covered (no
+        // visible residue along the defect length) while keeping the boundary
+        // soft enough to disappear into the surrounding texture.
+        let mask: number;
+        if (segment.distance <= localHalfWidth) {
+          mask = 1;
+        } else {
+          const beyond = segment.distance - localHalfWidth;
+          mask = Math.exp(-(beyond * beyond) / (2 * featherSigma * featherSigma));
         }
+        const pixelIndex = (y * width + x) * strideOf(data);
+        writeSample(data, pixelIndex, readSample(data, pixelIndex) * (1 - mask) + reconstructed.r * mask);
+        writeSample(data, pixelIndex + 1, readSample(data, pixelIndex + 1) * (1 - mask) + reconstructed.g * mask);
+        writeSample(data, pixelIndex + 2, readSample(data, pixelIndex + 2) * (1 - mask) + reconstructed.b * mask);
       }
+    }
+  }
+}
 
-      // Solid replacement inside the measured defect width, Gaussian feather
-      // beyond it. This guarantees the defect interior is fully covered (no
-      // visible residue along the defect length) while keeping the boundary
-      // soft enough to disappear into the surrounding texture.
-      let mask: number;
-      if (segment.distance <= localHalfWidth) {
-        mask = 1;
-      } else {
-        const beyond = segment.distance - localHalfWidth;
-        mask = Math.exp(-(beyond * beyond) / (2 * featherSigma * featherSigma));
-      }
-      const pixelIndex = (y * width + x) * 4;
-      data[pixelIndex] = clamp(Math.round(data[pixelIndex] * (1 - mask) + reconstructed.r * mask), 0, 255);
-      data[pixelIndex + 1] = clamp(Math.round(data[pixelIndex + 1] * (1 - mask) + reconstructed.g * mask), 0, 255);
-      data[pixelIndex + 2] = clamp(Math.round(data[pixelIndex + 2] * (1 - mask) + reconstructed.b * mask), 0, 255);
+type MarkProgress = (done: number, total: number) => void;
+
+function repairMarks(data: DustPixels, originalData: DustPixels, width: number, height: number, marks: DustMark[], onProgress?: MarkProgress) {
+  const diagonal = Math.hypot(width, height);
+  const step = Math.max(1, Math.ceil(marks.length / 20));
+  for (const [index, mark] of sortMarksLargestFirst(marks).entries()) {
+    if (index % step === 0) onProgress?.(index, marks.length);
+    if (mark.kind === 'path') {
+      repairPathMark(data, originalData, width, height, mark, diagonal);
+    } else {
+      repairSpotMark(data, originalData, width, height, mark, diagonal);
     }
   }
 }
@@ -785,25 +880,30 @@ function repairPathMark(
 export function applyDustRemoval(
   imageData: ImageData,
   dustRemoval?: DustRemovalSettings | null,
+  onProgress?: MarkProgress,
 ) {
-  const resolved = getEffectiveDustRemoval(dustRemoval);
-  if (resolved.marks.length === 0) {
-    return imageData;
+  const marks = getRepairMarks(dustRemoval);
+  if (marks.length > 0) {
+    const { data, width, height } = imageData;
+    repairMarks(data, new Uint8ClampedArray(data), width, height, marks, onProgress);
   }
-
-  const { data, width, height } = imageData;
-  const diagonal = Math.hypot(width, height);
-  const marks = sortMarksLargestFirst(resolved.marks);
-  const originalData = new Uint8ClampedArray(data);
-
-  for (const mark of marks) {
-    if (mark.kind === 'path') {
-      repairPathMark(data, originalData, width, height, mark, diagonal);
-      continue;
-    }
-
-    repairSpotMark(data, originalData, width, height, mark, diagonal);
-  }
-
   return imageData;
+}
+
+// Repairs a 16-bit RGB source without touching it. With no marks the source
+// itself is returned.
+export function applyDustRemoval16(
+  source: Uint16Array,
+  width: number,
+  height: number,
+  dustRemoval?: DustRemovalSettings | null,
+  onProgress?: MarkProgress,
+) {
+  const marks = getRepairMarks(dustRemoval);
+  if (marks.length === 0) {
+    return source;
+  }
+  const repaired = source.slice();
+  repairMarks(repaired, source, width, height, marks, onProgress);
+  return repaired;
 }

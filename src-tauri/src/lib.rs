@@ -1,19 +1,40 @@
 
+mod analysis;
+mod dust_search;
+mod export;
+mod export_activity;
+mod file_access;
+mod film_base;
+mod film_demosaic;
+#[cfg(target_os = "macos")]
+mod large_buffers;
+mod scan_trace;
+mod preview_conversion;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use rawler::decoders::RawDecodeParams;
 use rawler::rawsource::RawSource;
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
+use rawler::imgop::sensor::SensorType;
+use rawler::pixarray::Color2D;
+use rawler::rawimage::RawPhotometricInterpretation;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use file_access::{FileAccess, IMAGE_EXTENSIONS, RAW_EXTENSIONS, TEXT_EXTENSIONS};
 use tauri::menu::{AboutMetadataBuilder, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::Emitter;
 use tauri::Manager;
+use tauri_plugin_fs::FsExt;
 #[cfg(target_os = "macos")]
 use tauri::RunEvent;
+
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOCATOR: large_buffers::ReturnLargeBuffers = large_buffers::ReturnLargeBuffers;
 
 const GITHUB_REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
@@ -36,20 +57,9 @@ const GITHUB_REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
 const RAW_IPC_MAGIC: &[u8; 8] = b"DSRIPC01";
 const RAW_IPC_VERSION: u16 = 2;
 const RAW_IPC_HEADER_BYTES: usize = 68;
-// Full-size RAW buffers are large; bound how many are developed at once.
-const RAW_DECODE_CONCURRENCY: usize = 2;
-
-#[derive(Serialize)]
-struct RawDecodeResult {
-    width: u32,
-    height: u32,
-    data: Vec<u16>,
-    color_space: String,
-    #[serde(rename = "bitDepth")]
-    bit_depth: u8,
-    transfer: String,
-    orientation: Option<u16>,
-}
+// Developing a RAW takes about 1 GB and already uses every core, so a second
+// one at the same time costs memory without saving time.
+const RAW_DECODE_CONCURRENCY: usize = 1;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +83,12 @@ struct DecodedRaw {
     orientation: Option<u16>,
     // Set when `data` is camera-native RGB: the matrix that maps it to sRGB.
     camera_to_srgb: Option<[f32; 9]>,
+}
+
+impl DecodedRaw {
+    fn into_scan(self) -> export::Scan {
+        export::Scan { width: self.width as usize, height: self.height as usize, data: self.data }
+    }
 }
 
 struct DecodeLimiter {
@@ -103,6 +119,17 @@ impl DecodeLimiter {
     }
 }
 
+impl DecodeLimiter {
+    fn try_acquire(&self) -> Option<DecodePermit<'_>> {
+        let mut available = self.available.lock().ok()?;
+        if *available == 0 { return None; }
+        *available -= 1;
+        Some(DecodePermit { limiter: self })
+    }
+
+    fn is_busy(&self) -> bool { self.available.lock().map(|available| *available == 0).unwrap_or(true) }
+}
+
 impl Drop for DecodePermit<'_> {
     fn drop(&mut self) {
         if let Ok(mut available) = self.limiter.available.lock() {
@@ -117,7 +144,7 @@ fn raw_decode_limiter() -> &'static DecodeLimiter {
     LIMITER.get_or_init(|| DecodeLimiter::new(RAW_DECODE_CONCURRENCY))
 }
 
-fn encode_raw_ipc_payload(decoded: &DecodedRaw) -> Result<Vec<u8>, String> {
+fn encode_raw_header(decoded: &DecodedRaw) -> Result<Vec<u8>, String> {
     let expected_samples = u64::from(decoded.width)
         .checked_mul(u64::from(decoded.height))
         .and_then(|value| value.checked_mul(3))
@@ -131,7 +158,7 @@ fn encode_raw_ipc_payload(decoded: &DecodedRaw) -> Result<Vec<u8>, String> {
         ));
     }
 
-    let mut bytes = Vec::with_capacity(RAW_IPC_HEADER_BYTES + decoded.data.len() * 2);
+    let mut bytes = Vec::with_capacity(RAW_IPC_HEADER_BYTES);
     bytes.extend_from_slice(RAW_IPC_MAGIC);
     bytes.extend_from_slice(&RAW_IPC_VERSION.to_le_bytes());
     bytes.extend_from_slice(&16_u16.to_le_bytes());
@@ -145,49 +172,103 @@ fn encode_raw_ipc_payload(decoded: &DecodedRaw) -> Result<Vec<u8>, String> {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
     debug_assert_eq!(bytes.len(), RAW_IPC_HEADER_BYTES);
+    Ok(bytes)
+}
+
+fn encode_raw_ipc_payload(decoded: &DecodedRaw) -> Result<Vec<u8>, String> {
+    let mut bytes = encode_raw_header(decoded)?;
+    append_raw_samples(&mut bytes, &decoded.data);
+    Ok(bytes)
+}
+
+fn append_raw_samples(bytes: &mut Vec<u8>, data: &[u16]) {
     #[cfg(target_endian = "little")]
-    bytes.extend_from_slice(bytemuck::cast_slice(&decoded.data));
+    bytes.extend_from_slice(bytemuck::cast_slice(data));
     #[cfg(target_endian = "big")]
-    for sample in &decoded.data {
+    for sample in data {
         bytes.extend_from_slice(&sample.to_le_bytes());
     }
-    Ok(bytes)
 }
 
 async fn run_raw_decode<T: Send + 'static>(
     path: String,
+    classic: bool,
     finish: impl FnOnce(DecodedRaw) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     // Developing a RAW takes seconds; keep it off the main (UI) thread.
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = raw_decode_limiter().acquire()?;
-        finish(decode_raw_pixels(&path)?)
+        finish(decode_raw_pixels(&path, classic)?)
     })
     .await
     .map_err(|error| error.to_string())?
 }
 
-#[tauri::command]
-async fn decode_raw_binary(path: String) -> Result<tauri::ipc::Response, String> {
-    let bytes = run_raw_decode(path, |decoded| encode_raw_ipc_payload(&decoded)).await?;
-    Ok(tauri::ipc::Response::new(bytes))
+// `classic` gives the pixels DarkSlide 1.3 worked from. Edits saved by 1.3 are
+// analysed on them, as a small change can make its film base finder choose
+// another area.
+/// Runs a file task off the interface thread, with what the user has allowed.
+async fn with_file_access<T: Send + 'static>(
+    app: tauri::AppHandle,
+    task: impl FnOnce(&FileAccess, file_access::Granted) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let access = app.state::<FileAccess>();
+        let scope = app.try_fs_scope();
+        task(&access, &|path| scope.as_ref().is_some_and(|scope| scope.is_allowed(path)))
+    }).await.map_err(|error| error.to_string())?
 }
 
-// JSON variant kept for compatibility; the app uses decode_raw_binary.
+/// Speculative work must never queue behind an import. A foreground read
+/// waiting for this same scan rechecks the cache after acquiring its permit.
 #[tauri::command]
-async fn decode_raw(path: String) -> Result<RawDecodeResult, String> {
-    run_raw_decode(path, |decoded| {
-        Ok(RawDecodeResult {
-            width: decoded.width,
-            height: decoded.height,
-            data: decoded.data,
-            color_space: "sRGB".to_string(),
-            bit_depth: 16,
-            transfer: "srgb".to_string(),
-            orientation: decoded.orientation,
-        })
-    })
-    .await
+async fn warm_scan(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let path = readable_raw(&app, &path).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let cache = app.state::<export::ScanCache>();
+        let Some(_permit) = raw_decode_limiter().try_acquire() else { return Ok(()) };
+        if cache.get(&path).is_some() || !cache.has_room_for_neighbour() { return Ok(()); }
+        let decoded = decode_raw_pixels(path.to_str().ok_or("Unsupported path.")?, false)?;
+        let header = encode_raw_header(&decoded)?;
+        cache.keep(&path, Arc::new(decoded.into_scan()), header);
+        Ok(())
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn decode_raw_binary(app: tauri::AppHandle, path: String, classic: Option<bool>, full: Option<bool>, recover: Option<bool>) -> Result<tauri::ipc::Response, String> {
+    let path = with_file_access(app.clone(), move |access, granted| {
+        let path = access.readable(Path::new(&path), RAW_EXTENSIONS, granted)?;
+        access.remember_file(&path);
+        path.into_os_string().into_string().map_err(|_| "The file path contains unsupported characters.".to_string())
+    }).await?;
+    let classic = classic.unwrap_or(false);
+    let full = classic || full.unwrap_or(false);
+    app.state::<export::OpenScans>().check(Path::new(&path), !full && !recover.unwrap_or(false))?;
+    if !classic {
+        if let Some((scan, mut header)) = app.state::<export::ScanCache>().lookup(Path::new(&path)) {
+            if full {
+                header = tauri::async_runtime::spawn_blocking(move || {
+                    append_raw_samples(&mut header, &scan.data);
+                    header
+                }).await.map_err(|error| error.to_string())?;
+            }
+            return Ok(tauri::ipc::Response::new(header));
+        }
+    }
+    let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let _permit = raw_decode_limiter().acquire()?;
+        let cache = app.state::<export::ScanCache>();
+        if !full {
+            if let Some((_, header)) = cache.lookup(Path::new(&path)) { return Ok(header); }
+        }
+        cache.reserve_decode();
+        let decoded = decode_raw_pixels(&path, classic)?;
+        let bytes = if full { encode_raw_ipc_payload(&decoded)? } else { encode_raw_header(&decoded)? };
+        if !classic { cache.keep(Path::new(&path), Arc::new(decoded.into_scan()), bytes[..RAW_IPC_HEADER_BYTES].to_vec()); }
+        Ok(bytes)
+    }).await.map_err(|error| error.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 // sRGB primaries to XYZ (D65), as rawler uses for its own calibration.
@@ -288,8 +369,47 @@ fn develop_calibrated_rgb16(raw_image: &rawler::RawImage) -> Result<(u32, u32, V
     Ok((rgb.width(), rgb.height(), rgb.into_raw()))
 }
 
-fn decode_raw_pixels(path: &str) -> Result<DecodedRaw, String> {
-    decode_raw_pixels_timed(path, &mut RawDecodeTimings::default())
+/// Bayer sensors, with the demosaic made for film.
+fn develop_film_bayer(raw_image: &rawler::RawImage) -> Option<(u32, u32, Vec<u16>)> {
+    let RawPhotometricInterpretation::Cfa(config) = &raw_image.photometric else { return None };
+    let cfa = &config.cfa;
+    if raw_image.cpp != 1 || raw_image.fuji_rotation_width.is_some() || config.sensor != SensorType::Bayer
+        || !cfa.is_rgb() || (cfa.width, cfa.height) != (2, 2) {
+        return None;
+    }
+    let Intermediate::Monochrome(sensor) = (RawDevelop { steps: vec![ProcessingStep::Rescale] })
+        .develop_intermediate(raw_image).ok()? else { return None };
+    let active = raw_image.active_area.unwrap_or(sensor.rect());
+    let pattern = [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(y, x)| cfa.color_at(active.p.y + y, active.p.x + x));
+    let mosaic = sensor.crop(active);
+    let (width, height) = (mosaic.width, mosaic.height);
+    let pixels = film_demosaic::demosaic(&mosaic.data, width, height, pattern)?;
+    let picture = Color2D::<f32, 3>::new_with(pixels, width, height);
+    let picture = match raw_image.crop_area.map(|crop| crop.adapt(&active)) {
+        Some(crop) if crop.d != picture.dim() => picture.crop(crop),
+        _ => picture,
+    };
+    Some((picture.width as u32, picture.height as u32, camera_native_to_srgb_u16(&picture.data)))
+}
+
+/// Any other three-colour sensor, with rawler's own demosaic.
+fn develop_native(raw_image: &rawler::RawImage) -> Option<(u32, u32, Vec<u16>)> {
+    let developed = RawDevelop {
+        steps: vec![
+            ProcessingStep::Rescale,
+            ProcessingStep::Demosaic,
+            ProcessingStep::CropActiveArea,
+            ProcessingStep::CropDefault,
+        ],
+    }.develop_intermediate(raw_image).ok()?;
+    match developed {
+        Intermediate::ThreeColor(pixels) => Some((pixels.width as u32, pixels.height as u32, camera_native_to_srgb_u16(&pixels.data))),
+        _ => None,
+    }
+}
+
+fn decode_raw_pixels(path: &str, classic: bool) -> Result<DecodedRaw, String> {
+    decode_raw_pixels_timed(path, classic, &mut RawDecodeTimings::default())
 }
 
 #[derive(Default, Serialize)]
@@ -315,10 +435,10 @@ pub struct RawPerformanceReport {
 
 /// Release-build benchmark entry point; optionally saves the exact binary
 /// handoff for end-to-end/browser parity tests using real camera files.
-pub fn benchmark_raw(path: &str, output: Option<&str>) -> Result<RawPerformanceReport, String> {
+pub fn benchmark_raw(path: &str, output: Option<&str>, classic: bool) -> Result<RawPerformanceReport, String> {
     let start = std::time::Instant::now();
     let mut timings = RawDecodeTimings::default();
-    let decoded = decode_raw_pixels_timed(path, &mut timings)?;
+    let decoded = decode_raw_pixels_timed(path, classic, &mut timings)?;
     let pack = std::time::Instant::now();
     let bytes = encode_raw_ipc_payload(&decoded)?;
     timings.pack_ms = pack.elapsed().as_secs_f64() * 1000.0;
@@ -328,14 +448,24 @@ pub fn benchmark_raw(path: &str, output: Option<&str>) -> Result<RawPerformanceR
         orientation: decoded.orientation, payload_bytes: bytes.len(), timings })
 }
 
-fn decode_raw_pixels_timed(path: &str, timings: &mut RawDecodeTimings) -> Result<DecodedRaw, String> {
+fn raw_decode_message(message: String) -> String {
+    // rawler currently spells both HE variants "HighEfficency" in its error.
+    if message.contains("NEF compression")
+        && (message.contains("HighEfficency") || message.contains("HighEfficiency"))
+    {
+        return "DarkSlide cannot read Nikon High Efficiency or High Efficiency★ NEFs. For future scans, choose Lossless compressed RAW in the camera.".into();
+    }
+    message
+}
+
+fn decode_raw_pixels_timed(path: &str, classic: bool, timings: &mut RawDecodeTimings) -> Result<DecodedRaw, String> {
     let start = std::time::Instant::now();
     let raw_source = RawSource::new(Path::new(path)).map_err(|error| error.to_string())?;
     let decoder = rawler::get_decoder(&raw_source).map_err(|error| error.to_string())?;
     timings.source_ms = start.elapsed().as_secs_f64() * 1000.0;
     let params = RawDecodeParams::default();
     let start = std::time::Instant::now();
-    let raw_image = decoder.raw_image(&raw_source, &params, false).map_err(|error| error.to_string())?;
+    let raw_image = decoder.raw_image(&raw_source, &params, false).map_err(|error| raw_decode_message(error.to_string()))?;
     timings.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
     // Reuse the parser and mapped source. analyze_metadata also decodes a
     // dummy image and hashes the whole file, neither needed for orientation.
@@ -356,24 +486,8 @@ fn decode_raw_pixels_timed(path: &str, timings: &mut RawDecodeTimings) -> Result
     // keeps every sample below sensor clipping whatever the scan exposure,
     // light source or camera. Camera white balance is never applied: it is
     // tuned for the photographed scene, not for film.
-    let native = RawDevelop {
-        steps: vec![
-            ProcessingStep::Rescale,
-            ProcessingStep::Demosaic,
-            ProcessingStep::CropActiveArea,
-            ProcessingStep::CropDefault,
-        ],
-    }
-        .develop_intermediate(&raw_image)
-        .ok()
-        .and_then(|intermediate| match intermediate {
-            Intermediate::ThreeColor(pixels) => Some((
-                pixels.width as u32,
-                pixels.height as u32,
-                camera_native_to_srgb_u16(&pixels.data),
-            )),
-            _ => None,
-        });
+    let film = if classic { None } else { develop_film_bayer(&raw_image) };
+    let native = film.or_else(|| develop_native(&raw_image));
     // Monochrome and four-colour sensors keep the calibrated development.
     let (width, height, data, camera_to_srgb) = match native {
         Some((width, height, data)) => (width, height, data, camera_to_srgb_matrix(&raw_image)),
@@ -391,6 +505,43 @@ fn decode_raw_pixels_timed(path: &str, timings: &mut RawDecodeTimings) -> Result
         orientation,
         camera_to_srgb,
     })
+}
+
+/// Runs one export job on raw 16-bit samples, for `npm run bench:export`.
+/// Returns the time in milliseconds.
+pub fn benchmark_export(job: &Path, samples: &Path, output: &Path) -> Result<f64, String> {
+    let read = |path: &Path| fs::read(path).map_err(|error| error.to_string());
+    let job = export::Job::parse(&read(job)?)?;
+    let data: Vec<u16> = read(samples)?.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+    let (width, height) = job.size();
+    let scan = export::Scan { width, height, data };
+    let start = std::time::Instant::now();
+    let file = export::render(&job, &scan, &|_, _| {})?;
+    let took = start.elapsed().as_secs_f64() * 1000.0;
+    fs::write(output, file).map_err(|error| error.to_string())?;
+    Ok(took)
+}
+
+/// Runs analysis requests on raw 16-bit samples, for `npm run bench:analysis`.
+/// Returns the reply to each as JSON, with the time in milliseconds. An overview
+/// is written beside its request, as `.out`.
+pub fn benchmark_analysis(samples: &Path, jobs: &[PathBuf]) -> Result<Vec<(f64, String)>, String> {
+    let read = |path: &Path| fs::read(path).map_err(|error| error.to_string());
+    let data: Vec<u16> = read(samples)?.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+    let mut scan = export::Scan { width: 0, height: 0, data };
+    jobs.iter().map(|path| {
+        let job = analysis::Job::parse(&read(path)?)?;
+        (scan.width, scan.height) = (job.width, job.height);
+        let start = std::time::Instant::now();
+        if job.wants_overview() || job.wants_region() {
+            let bytes = if job.wants_region() { job.region(&scan)? } else { job.overview(&scan)? };
+            let took = start.elapsed().as_secs_f64() * 1000.0;
+            fs::write(path.with_extension("out"), bytes).map_err(|error| error.to_string())?;
+            return Ok((took, "null".to_string()));
+        }
+        let reply = if job.wants_dust() { serde_json::to_string(&job.dust(&scan, &|_, _| {})?) } else { serde_json::to_string(&job.film_base(&scan)?) };
+        Ok((start.elapsed().as_secs_f64() * 1000.0, reply.map_err(|error| error.to_string())?))
+    }).collect()
 }
 
 fn split_filename(filename: &str) -> (String, String) {
@@ -427,67 +578,198 @@ fn next_available_file_path(destination_directory: &Path, filename: &str) -> Res
 fn save_blob_to_directory_inner(
     bytes: &[u8],
     filename: &str,
-    destination_directory: &str,
+    destination_directory: &Path,
 ) -> Result<String, String> {
     let sanitized_filename = Path::new(filename)
         .file_name()
         .and_then(|value| value.to_str())
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| "Cannot save exported file without a filename.".to_string())?;
-    let destination_path = PathBuf::from(destination_directory);
-
-    if destination_path.exists() {
-        if !destination_path.is_dir() {
-            return Err(format!(
-                "Destination is not a directory: {}",
-                destination_path.display()
-            ));
-        }
-    } else {
-        fs::create_dir_all(&destination_path).map_err(|error| {
-            format!(
-                "Failed to create destination directory {}: {error}",
-                destination_path.display()
-            )
-        })?;
-    }
-
-    let saved_path = next_available_file_path(&destination_path, sanitized_filename)?;
-    fs::write(&saved_path, bytes)
-        .map_err(|error| format!("Failed to write exported file {}: {error}", saved_path.display()))?;
+    let saved_path = file_access::write_new_atomically(destination_directory, bytes, || {
+        next_available_file_path(destination_directory, sanitized_filename)
+    })?;
 
     Ok(saved_path.to_string_lossy().into_owned())
 }
 
-#[tauri::command]
-fn save_blob_to_directory(
-    bytes: Vec<u8>,
-    filename: String,
-    destination_directory: String,
-) -> Result<SavedFileResult, String> {
-    let saved_path = save_blob_to_directory_inner(&bytes, &filename, &destination_directory)?;
-    Ok(SavedFileResult { saved_path })
+fn request_header(request: &tauri::ipc::Request<'_>, name: &str) -> Result<String, String> {
+    let value = request.headers().get(name).and_then(|value| value.to_str().ok())
+        .ok_or_else(|| format!("Missing export header: {name}"))?;
+    percent_encoding::percent_decode_str(value).decode_utf8()
+        .map(|value| value.into_owned()).map_err(|error| error.to_string())
+}
+
+fn request_bytes(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, String> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        _ => Err("Export requires a binary request body.".into()),
+    }
 }
 
 #[tauri::command]
-async fn save_blob_to_directory_binary(request: tauri::ipc::Request<'_>) -> Result<SavedFileResult, String> {
-    let header = |name: &str| -> Result<String, String> {
-        let value = request.headers().get(name).and_then(|value| value.to_str().ok())
-            .ok_or_else(|| format!("Missing export header: {name}"))?;
-        percent_encoding::percent_decode_str(value).decode_utf8()
-            .map(|value| value.into_owned()).map_err(|error| error.to_string())
-    };
-    let filename = header("x-darkslide-filename")?;
-    let directory = header("x-darkslide-directory")?;
-    let bytes = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
-        _ => return Err("Export requires a binary request body.".into()),
-    };
-    tauri::async_runtime::spawn_blocking(move || {
-        save_blob_to_directory_inner(&bytes, &filename, &directory)
+async fn save_blob_to_directory_binary(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<SavedFileResult, String> {
+    let filename = request_header(&request, "x-darkslide-filename")?;
+    let directory = request_header(&request, "x-darkslide-directory")?;
+    let bytes = request_bytes(&request)?;
+    with_file_access(app, move |access, granted| {
+        let folder = access.writable_folder(Path::new(&directory), granted)?;
+        save_blob_to_directory_inner(&bytes, &filename, &folder)
             .map(|saved_path| SavedFileResult { saved_path })
+    }).await
+}
+
+/// Writes an export to the exact name chosen in the save dialog.
+#[tauri::command]
+async fn save_file_binary(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let path = request_header(&request, "x-darkslide-path")?;
+    let bytes = request_bytes(&request)?;
+    with_file_access(app, move |access, granted| write_export(access, granted, &path, &bytes)).await
+}
+
+fn write_export(access: &FileAccess, granted: file_access::Granted, path: &str, bytes: &[u8]) -> Result<(), String> {
+    let path = access.writable_file(Path::new(path), granted)?;
+    if !file_access::has_extension(&path, IMAGE_EXTENSIONS) {
+        return Err("Exports must keep an image file extension.".to_string());
+    }
+    file_access::write_atomically(&path, bytes)
+}
+
+#[derive(Clone, Serialize)]
+struct EngineProgress { id: String, step: String, fraction: f64 }
+
+/// Tells the interface how far a request has come.
+fn progress_reporter(app: &tauri::AppHandle, id: &str) -> impl Fn(&str, f64) + Send + Sync + 'static {
+    let (app, id) = (app.clone(), id.to_string());
+    move |step: &str, fraction: f64| {
+        let _ = app.emit("engine-progress", EngineProgress { id: id.clone(), step: step.to_string(), fraction });
+    }
+}
+
+async fn readable_raw(app: &tauri::AppHandle, path: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(path);
+    let resolved = with_file_access(app.clone(), move |access, granted| access.readable(&path, RAW_EXTENSIONS, granted)).await?;
+    app.state::<export::OpenScans>().check(&resolved, false)?;
+    Ok(resolved)
+}
+
+/// The scan if it is the one decoded last, or else decoded again.
+async fn scan_of(app: &tauri::AppHandle, path: &Path, report: &(dyn Fn(&str, f64) + Send + Sync)) -> Result<Arc<export::Scan>, String> {
+    if let Some(scan) = app.state::<export::ScanCache>().get(path) { return Ok(scan); }
+    report("Reading the scan", 0.0);
+    app.state::<export::ScanCache>().reserve_decode();
+    let (scan, header) = run_raw_decode(path.to_string_lossy().into_owned(), false, |decoded| {
+        let header = encode_raw_header(&decoded)?;
+        Ok((Arc::new(decoded.into_scan()), header))
+    }).await?;
+    app.state::<export::ScanCache>().keep(path, Arc::clone(&scan), header);
+    Ok(scan)
+}
+
+#[tauri::command]
+async fn convert_preview(request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Response, String> {
+    let bytes = request_bytes(&request)?;
+    let pixels = tauri::async_runtime::spawn_blocking(move || preview_conversion::convert(&bytes))
+        .await.map_err(|error| error.to_string())??;
+    Ok(tauri::ipc::Response::new(pixels))
+}
+
+#[tauri::command]
+async fn prepare_bands(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let job = export::Job::parse(&request_bytes(&request)?)?;
+    let path = readable_raw(&app, &job.path).await?;
+    let report = progress_reporter(&app, &job.id);
+    let scan = scan_of(&app, &path, &report).await?;
+    tauri::async_runtime::spawn_blocking(move || app.state::<export::BandSource>().start(job, scan, &report))
+        .await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn read_band(app: tauri::AppHandle, id: String, first: usize, count: usize) -> Result<tauri::ipc::Response, String> {
+    let bytes = tauri::async_runtime::spawn_blocking(move || app.state::<export::BandSource>().read(&id, first, count))
+        .await.map_err(|error| error.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Makes a full-size export and keeps the file until it is saved or discarded.
+#[tauri::command]
+async fn render_export(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let job = export::Job::parse(&request_bytes(&request)?)?;
+    let path = readable_raw(&app, &job.path).await?;
+    let report = progress_reporter(&app, &job.id);
+    let scan = scan_of(&app, &path, &report).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let file = export::render(&job, &scan, &report)?;
+        app.state::<export::FinishedExports>().add(job.id, file);
+        Ok(())
     }).await.map_err(|error| error.to_string())?
 }
+
+/// Measures the film base of the scan that was just decoded. Never decodes it
+/// again: the worker measures it faster than that.
+#[tauri::command]
+async fn measure_film_base(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<Option<film_base::Measure>, String> {
+    let job = analysis::Job::parse(&request_bytes(&request)?)?;
+    let path = readable_raw(&app, &job.path).await?;
+    let scan = app.state::<export::ScanCache>().get(&path).ok_or("Another scan has been opened since.")?;
+    tauri::async_runtime::spawn_blocking(move || job.film_base(&scan)).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn read_region(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Response, String> {
+    let job = analysis::Job::parse(&request_bytes(&request)?)?;
+    let path = readable_raw(&app, &job.path).await?;
+    let scan = scan_of(&app, &path, &progress_reporter(&app, &job.id)).await?;
+    let bytes = tauri::async_runtime::spawn_blocking(move || job.region(&scan)).await.map_err(|error| error.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Smaller pictures, samples and dust trace of the scan that was just decoded.
+/// Like the film base, it never decodes the file again.
+#[tauri::command]
+async fn read_overview(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Response, String> {
+    let job = analysis::Job::parse(&request_bytes(&request)?)?;
+    let path = readable_raw(&app, &job.path).await?;
+    let scan = app.state::<export::ScanCache>().get(&path).ok_or("Another scan has been opened since.")?;
+    let bytes = tauri::async_runtime::spawn_blocking(move || job.overview(&scan)).await.map_err(|error| error.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Looks for dust and measures each mark. The interface judges them.
+#[tauri::command]
+async fn search_dust(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<dust_search::Findings, String> {
+    let job = analysis::Job::parse(&request_bytes(&request)?)?;
+    let path = readable_raw(&app, &job.path).await?;
+    // Waiting for other frames to be read, and pushing them out of memory, would
+    // cost more than letting the worker search.
+    if raw_decode_limiter().is_busy() && app.state::<export::ScanCache>().get(&path).is_none() {
+        return Err("Other scans are being read.".to_string());
+    }
+    let report = progress_reporter(&app, &job.id);
+    let scan = scan_of(&app, &path, &report).await?;
+    tauri::async_runtime::spawn_blocking(move || job.dust(&scan, &report)).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn save_finished_export(app: tauri::AppHandle, id: String, directory: String, filename: String) -> Result<SavedFileResult, String> {
+    let file = app.state::<export::FinishedExports>().get(&id)?;
+    let saved = with_file_access(app.clone(), move |access, granted| {
+        let folder = access.writable_folder(Path::new(&directory), granted)?;
+        save_blob_to_directory_inner(&file, &filename, &folder).map(|saved_path| SavedFileResult { saved_path })
+    }).await?;
+    app.state::<export::FinishedExports>().discard(&id);
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn save_finished_export_as(app: tauri::AppHandle, id: String, path: String) -> Result<(), String> {
+    let file = app.state::<export::FinishedExports>().get(&id)?;
+    with_file_access(app.clone(), move |access, granted| write_export(access, granted, &path, &file)).await?;
+    app.state::<export::FinishedExports>().discard(&id);
+    Ok(())
+}
+
+#[tauri::command]
+fn discard_finished_export(state: tauri::State<'_, export::FinishedExports>, id: String) { state.discard(&id); }
 
 #[cfg(target_os = "macos")]
 fn build_open_saved_file_command(path: &str, editor_path: Option<&str>) -> Command {
@@ -584,34 +866,93 @@ fn open_url_in_browser(url: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn read_file_by_path(path: String) -> Result<tauri::ipc::Response, String> {
-    fs::read(&path)
-        .map(tauri::ipc::Response::new)
-        .map_err(|error| format!("Failed to read {path}: {error}"))
+async fn read_file_by_path(app: tauri::AppHandle, path: String) -> Result<tauri::ipc::Response, String> {
+    with_file_access(app, move |access, granted| {
+        let resolved = access.readable(Path::new(&path), IMAGE_EXTENSIONS, granted)?;
+        let bytes = fs::read(&resolved).map_err(|error| format!("Failed to read {path}: {error}"))?;
+        access.remember_file(&resolved);
+        Ok(tauri::ipc::Response::new(bytes))
+    }).await
 }
 
 #[tauri::command]
-fn read_text_file_by_path(path: String) -> Result<String, String> {
-    fs::read_to_string(&path).map_err(|error| format!("Failed to read {path}: {error}"))
+async fn file_size_by_path(app: tauri::AppHandle, path: String) -> Result<u64, String> {
+    with_file_access(app, move |access, granted| {
+        let resolved = access.readable(Path::new(&path), &[IMAGE_EXTENSIONS, RAW_EXTENSIONS].concat(), granted)?;
+        fs::metadata(resolved).map(|metadata| metadata.len()).map_err(|error| format!("Failed to stat {path}: {error}"))
+    }).await
+}
+
+/// Presets and LUTs chosen in an open dialog.
+#[tauri::command]
+async fn read_text_file_by_path(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    with_file_access(app, move |access, granted| {
+        let resolved = access.readable(Path::new(&path), TEXT_EXTENSIONS, granted)?;
+        fs::read_to_string(resolved).map_err(|error| format!("Failed to read {path}: {error}"))
+    }).await
+}
+
+/// Presets and LUTs named in a save dialog.
+#[tauri::command]
+async fn write_text_file_by_path(app: tauri::AppHandle, path: String, content: String) -> Result<(), String> {
+    with_file_access(app, move |access, granted| {
+        let path = access.writable_file(Path::new(&path), granted)?;
+        if !file_access::has_extension(&path, TEXT_EXTENSIONS) {
+            return Err("This file must keep its preset or LUT extension.".to_string());
+        }
+        file_access::write_atomically(&path, content.as_bytes())
+    }).await
 }
 
 #[tauri::command]
-fn file_size_by_path(path: String) -> Result<u64, String> {
-    fs::metadata(&path)
-        .map(|m| m.len())
-        .map_err(|error| format!("Failed to stat {path}: {error}"))
+async fn read_sidecars(app: tauri::AppHandle, source_path: String) -> Result<Vec<String>, String> {
+    with_file_access(app, move |access, granted| {
+        access.readable(Path::new(&source_path), &[IMAGE_EXTENSIONS, RAW_EXTENSIONS].concat(), granted)?;
+        // The names follow the path the user sees, not where a link leads.
+        Ok(file_access::read_sidecar(Path::new(&source_path)))
+    }).await
 }
 
 #[tauri::command]
-fn write_text_file_by_path(path: String, content: String) -> Result<(), String> {
-    fs::write(&path, content).map_err(|error| format!("Failed to write {path}: {error}"))
+async fn write_sidecar(app: tauri::AppHandle, export_path: String, content: String) -> Result<(), String> {
+    with_file_access(app, move |access, granted| {
+        let path = access.writable_file(Path::new(&export_path), granted)?;
+        if !path.is_file() || !file_access::has_extension(&path, IMAGE_EXTENSIONS) {
+            return Err(format!("There is no export at {export_path}"));
+        }
+        file_access::write_sidecar(&path, &content)
+    }).await
 }
 
 #[tauri::command]
-fn drain_opened_files(state: tauri::State<'_, PendingOpenedFiles>) -> Vec<String> {
+async fn list_folder_images(app: tauri::AppHandle, path: String) -> Result<Vec<String>, String> {
+    with_file_access(app, move |access, granted| {
+        let folder = access.readable_folder(Path::new(&path), granted)?;
+        Ok(file_access::list_images(&folder)?.into_iter()
+            .filter_map(|path| path.into_os_string().into_string().ok()).collect())
+    }).await
+}
+
+#[tauri::command]
+async fn remember_export_folder(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    with_file_access(app, move |access, granted| access.remember_folder(Path::new(&path), granted)).await
+}
+
+#[tauri::command]
+async fn forget_opened_files(app: tauri::AppHandle, keep: Vec<PathBuf>) -> Result<(), String> {
+    with_file_access(app, move |access, _| { access.forget_files(&keep); Ok(()) }).await
+}
+
+#[tauri::command]
+fn drain_opened_files(app: tauri::AppHandle, state: tauri::State<'_, PendingOpenedFiles>) -> Vec<String> {
     let mut pending = state.0.lock().expect("pending opened files mutex poisoned");
     pending.listener_ready = true;
-    pending.paths.drain(..).collect()
+    let paths: Vec<String> = pending.paths.drain(..).collect();
+    // Files opened at launch can arrive before the file scope exists.
+    if let Some(scope) = app.try_fs_scope() {
+        for path in &paths { let _ = scope.allow_file(path); }
+    }
+    paths
 }
 
 #[derive(Deserialize)]
@@ -691,9 +1032,14 @@ fn emit_opened_file_paths(app: &tauri::AppHandle, state: &PendingOpenedFiles, pa
 
 #[tauri::command]
 #[cfg(target_os = "macos")]
-fn open_saved_file_in_editor(path: String, editor_path: Option<String>) -> Result<(), String> {
-    let command = build_open_saved_file_command(&path, editor_path.as_deref());
-    run_open_saved_file_command(command)
+async fn open_saved_file_in_editor(app: tauri::AppHandle, path: String, editor_path: Option<String>) -> Result<(), String> {
+    with_file_access(app, move |access, granted| {
+        let resolved = access.writable_file(Path::new(&path), granted)?;
+        if !file_access::has_extension(&resolved, IMAGE_EXTENSIONS) {
+            return Err(format!("{path} is not an exported image."));
+        }
+        run_open_saved_file_command(build_open_saved_file_command(&resolved.to_string_lossy(), editor_path.as_deref()))
+    }).await
 }
 
 #[tauri::command]
@@ -716,20 +1062,51 @@ pub fn run() {
         // RunEvent::Opened handler queries unmanaged state it panics across the
         // FFI boundary and aborts the process.
         .manage(PendingOpenedFiles::default())
+        .manage(export::BandSource::default())
+        .manage(export::OpenScans::default())
+        .manage(export::ScanCache::default())
+        .manage(export::FinishedExports::default())
         .invoke_handler(tauri::generate_handler![
-            decode_raw,
+            export_activity::set_export_activity,
             decode_raw_binary,
-            save_blob_to_directory,
+            warm_scan,
             save_blob_to_directory_binary,
+            save_file_binary,
+            render_export,
+            measure_film_base,
+            read_overview,
+            read_region,
+            convert_preview,
+            prepare_bands,
+            read_band,
+            search_dust,
+            save_finished_export,
+            save_finished_export_as,
+            discard_finished_export,
             open_saved_file_in_editor,
             read_file_by_path,
             read_text_file_by_path,
             file_size_by_path,
             write_text_file_by_path,
+            read_sidecars,
+            write_sidecar,
+            list_folder_images,
+            remember_export_folder,
+            forget_opened_files,
             drain_opened_files,
             update_recent_files_menu
         ])
+        .on_page_load(|webview, payload| {
+            // A reloaded webview cannot run the previous batch's finally block.
+            if webview.label() == "main" && matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                let _ = export_activity::set_export_activity(webview.app_handle().clone(), false);
+            }
+        })
         .setup(|app| {
+            app.manage(FileAccess::load(
+                app.path().app_config_dir()?.join("file-access.json"),
+                app.path().download_dir().ok(),
+            ));
             let import_item = MenuItemBuilder::with_id("open", "Import...")
                 .accelerator("CmdOrCtrl+O")
                 .build(app)?;
@@ -926,6 +1303,9 @@ let zoom_fit_item = MenuItemBuilder::with_id("zoom-fit", "Zoom to Fit")
                 let app = app.clone();
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     let paths = file_paths_from_opened_urls(urls);
+                    if let Some(scope) = app.try_fs_scope() {
+                        for path in &paths { let _ = scope.allow_file(path); }
+                    }
                     if let Some(state) = app.try_state::<PendingOpenedFiles>() {
                         emit_opened_file_paths(&app, &state, paths);
                     }
@@ -936,6 +1316,15 @@ let zoom_fit_item = MenuItemBuilder::with_id("zoom-fit", "Zoom to Fit")
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_nikon_he_errors_suggest_lossless_compression() {
+        for mode in ["HighEfficency", "HighEfficencyStar", "HighEfficiency"] {
+            let error = format!("NEF compression Some({mode}) is not supported");
+            assert!(super::raw_decode_message(error).contains("Lossless compressed"));
+        }
+        assert_eq!(super::raw_decode_message("Truncated NEF".into()), "Truncated NEF");
+    }
+
     #[test]
     fn camera_matrix_keeps_neutrals_neutral() {
         // Nikon Z 6 D65 matrix from rawler's camera data.
@@ -1006,6 +1395,15 @@ mod tests {
     }
 
     #[test]
+    fn prefetch_skips_a_busy_decoder() {
+        let limiter = DecodeLimiter::new(1);
+        let foreground = limiter.acquire().unwrap();
+        assert!(limiter.try_acquire().is_none());
+        drop(foreground);
+        assert!(limiter.try_acquire().is_some());
+    }
+
+    #[test]
     fn bounds_concurrent_raw_decodes() {
         let limiter = Arc::new(DecodeLimiter::new(2));
         let active = Arc::new(AtomicUsize::new(0));
@@ -1063,9 +1461,10 @@ mod tests {
     #[test]
     fn save_blob_to_directory_writes_and_dedupes_files() {
         let directory = unique_test_directory("save");
-        let first_path = save_blob_to_directory_inner(&[1, 2, 3], "scan.jpg", &directory.to_string_lossy())
+        fs::create_dir_all(&directory).expect("temp directory should be created");
+        let first_path = save_blob_to_directory_inner(&[1, 2, 3], "scan.jpg", &directory)
             .expect("first file should be saved");
-        let second_path = save_blob_to_directory_inner(&[4, 5, 6], "scan.jpg", &directory.to_string_lossy())
+        let second_path = save_blob_to_directory_inner(&[4, 5, 6], "scan.jpg", &directory)
             .expect("second file should be saved");
 
         assert_eq!(first_path, directory.join("scan.jpg").to_string_lossy());

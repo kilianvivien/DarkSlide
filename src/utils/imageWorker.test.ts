@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultSettings, DEFAULT_DUST_REMOVAL } from '../constants';
-import type { AutoAnalyzeResult, ColorProfileId, ConversionAnalysisRequest, ConversionAnalysisResult, DecodedImage, FilmBaseSample, PreparedTileJobResult, RenderResult } from '../types';
+import type { DustMark, ExportResult, AutoAnalyzeResult, ColorProfileId, ConversionAnalysisRequest, ConversionAnalysisResult, DecodedImage, FilmBaseSample, PreparedTileJobResult, RenderResult } from '../types';
 import { rawIpcPayload } from '../test/rawIpcPayload';
-import { applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, estimateRawStartupExposure } from './rawImport';
+import { tiffFile } from '../test/tiffFile';
+import { decodeTiffRaster } from './tiff';
+import { applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, estimateStartupTone } from './rawImport';
 import { applyDustRemoval } from './dustRemoval';
 import { neutralWhiteBalance } from './autoAnalysis';
 import type { WorkerMessage, WorkerResponse } from './workerProtocol';
@@ -89,10 +91,80 @@ describe('worker conversion analysis consistency', () => {
     const prepared = createWorkerDecodeRequestFromRaw('binary', 'scan.nef', 100, reference);
     const decoded = await request<DecodedImage>({ type: 'decode', payload: { documentId: 'binary', buffer, fileName: 'scan.nef', mime: 'image/x-raw-ipc', size: 100, rawFlatField: flatField, rawNativeMs: 10 } });
     expect(decoded.rawImport).toMatchObject({ flatField: 'applied', filmBase: prepared.precomputedFilmBase, timings: { nativeMs: 10 } });
-    expect(decoded.rawImport!.startupExposure).toBe(estimateRawStartupExposure(reference.data, size, size, 65535, prepared.precomputedFilmBase ?? null));
+    expect(decoded.startupTone).toEqual(estimateStartupTone(reference.data, size, size, 3, 65535, prepared.precomputedFilmBase ?? null));
     const sampled = await request<FilmBaseSample>({ type: 'sample-film-base', payload: { documentId: 'binary', settings: createDefaultSettings(), targetMaxDimension: 1024, x: 0.5, y: 0.5 } });
     expect(sampled.r).toBe(Math.round(reference.data[0] / 257));
     expect(buffer.byteLength).toBe(68 + size * size * 6);
+  });
+
+  it('exports a 16-bit TIFF at 16 bits, with dust repair', async () => {
+    const width = 32;
+    const height = 24;
+    const values = Array.from({ length: width * height * 3 }, (_, index) => 20000 + index * 7);
+    const buffer = tiffFile({ width, height, bits: 16, samples: 3, values });
+    const decoded = await request<DecodedImage>({ type: 'decode', payload: { documentId: 'tiff16', buffer, fileName: 'lab.tif', mime: 'image/tiff', size: buffer.byteLength } });
+    expect(decoded.metadata.sourceBitDepth).toBe(16);
+
+    const exportWith = async (marks: DustMark[]) => {
+      const result = await request<ExportResult<Blob>>({ type: 'export', payload: {
+        documentId: 'tiff16', isColor: true, skipProcessing: true,
+        settings: createDefaultSettings({ crop: { x: 0, y: 0, width: 1, height: 1, aspectRatio: null }, dustRemoval: { ...DEFAULT_DUST_REMOVAL, marks } }),
+        options: { format: 'image/tiff', bitDepth: 16, quality: 1, filenameBase: 'lab', embedMetadata: false, outputProfileId: 'srgb', embedOutputProfile: false, saveSidecar: false, targetMaxDimension: null },
+      } });
+      expect(result.bitDepthDowngraded).toBe(false);
+      return decodeTiffRaster(await result.blob.arrayBuffer()).rgb16!;
+    };
+    expect(Array.from(await exportWith([]))).toEqual(values);
+    const repaired = await exportWith([{ id: 'spot', kind: 'spot', source: 'manual', cx: 0.5, cy: 0.5, radius: 0.06 }]);
+    const changed = Array.from(repaired).filter((value, index) => value !== values[index]).length;
+    expect(changed).toBeGreaterThan(0);
+    expect(changed).toBeLessThan(values.length / 4);
+  });
+
+  it('finds dust on the 16-bit scan, whatever the exposure setting', async () => {
+    const size = 200;
+    const values = Array.from({ length: size * size * 3 }, (_, index) => {
+      const pixel = Math.floor(index / 3);
+      const distance = Math.hypot((pixel % size) - 120, Math.floor(pixel / size) - 70);
+      return Math.round(30000 - 12000 / (1 + Math.exp((distance - 4) / 0.4)) + (Math.imul(index, 7919) % 200));
+    });
+    const buffer = tiffFile({ width: size, height: size, bits: 16, samples: 3, values });
+    await request<DecodedImage>({ type: 'decode', payload: { documentId: 'speck', buffer, fileName: 'speck.tif', mime: 'image/tiff', size: buffer.byteLength } });
+    const detect = (exposure: number) => request<{ detectedMarks: DustMark[] }>({ type: 'dust-detect', payload: {
+      documentId: 'speck', settings: createDefaultSettings({ exposure, crop: { x: 0, y: 0, width: 1, height: 1, aspectRatio: null } }), sensitivity: 50, maxRadius: 8, mode: 'both',
+    } });
+    for (const exposure of [0, 80]) {
+      const { detectedMarks } = await detect(exposure);
+      expect(detectedMarks).toHaveLength(1);
+      expect(detectedMarks[0]).toMatchObject({ kind: 'spot', cx: expect.closeTo(0.6, 1), cy: expect.closeTo(0.35, 1) });
+    }
+  });
+
+  it('remembers dust on the scanner from frames that sleep, but not from closed ones', async () => {
+    const width = 300;
+    const height = 240;
+    // Too soft and faint to be found on one frame of this size.
+    const open = async (id: string, seed: number) => {
+      let state = seed;
+      const values = Array.from({ length: width * height * 3 }, (_, index) => {
+        const pixel = Math.floor(index / 3);
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        const spot = 1 / (1 + Math.exp((Math.hypot((pixel % width) - 200, Math.floor(pixel / width) - 100) - 4) / 0.9));
+        return Math.round(30000 + (state / 2 ** 32) * 1200 - spot * 1600);
+      });
+      const buffer = tiffFile({ width, height, bits: 16, samples: 3, values });
+      await request<DecodedImage>({ type: 'decode', payload: { documentId: id, buffer, fileName: `${id}.tif`, mime: 'image/tiff', size: buffer.byteLength } });
+    };
+    const find = async () => (await request<{ detectedMarks: DustMark[] }>({ type: 'dust-detect', payload: {
+      documentId: 'one', settings: createDefaultSettings({ crop: { x: 0, y: 0, width: 1, height: 1, aspectRatio: null } }), sensitivity: 20, maxRadius: 20, mode: 'both',
+    } })).detectedMarks;
+    const others = ['two', 'three', 'four', 'five'];
+    for (const [index, id] of ['one', ...others].entries()) await open(id, index * 977 + 3);
+    for (const id of others) await request({ type: 'dispose', payload: { documentId: id, asleep: true } });
+    expect(await find()).toEqual([expect.objectContaining({ kind: 'spot', cx: expect.closeTo(200 / width, 1), cy: expect.closeTo(100 / height, 1) })]);
+    // Closing a frame that sleeps takes what it showed along.
+    for (const id of others) await request({ type: 'dispose', payload: { documentId: id } });
+    expect(await find()).toEqual([]);
   });
 
   it('reuses dust repair across tone changes and invalidates it when marks change', async () => {

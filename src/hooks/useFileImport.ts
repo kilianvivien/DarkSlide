@@ -1,14 +1,17 @@
+import { partOf, startActivity } from '../utils/activityStore';
 import { decodeDesktopRawForWorker } from '../utils/desktopRaw';
 import { MutableRefObject, useCallback, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import {
   ColorManagementSettings,
+  ConversionAnalysis,
   ConversionSettings,
   DecodedImage,
   DocumentTab,
   FilmBaseEstimate,
   FilmProfile,
   Roll,
+  SidecarFile,
   WorkspaceDocument,
 } from '../types';
 import {
@@ -17,24 +20,29 @@ import {
   DEFAULT_EXPORT_OPTIONS,
   FILM_PROFILES,
   MAX_FILE_SIZE_BYTES,
+  resolveDustRemovalSettings,
   resolveLightSourceIdForProfile,
+  getCurrentLabStyleId,
 } from '../constants';
 import { appendDiagnostic } from '../utils/diagnostics';
 import { pushToast } from '../utils/toastStore';
 import { addRecentFile } from '../utils/recentFilesStore';
 import { getFileExtension, sanitizeFilenameBase } from '../utils/imagePipeline';
-import { withCameraRawChannelGains } from '../utils/presetRecipe';
+import { refitTone, withNeutralChannelGains, withStartupTone } from '../utils/presetRecipe';
 import { AUTO_APPLY_NONE_PRESET_ID, loadPreferences } from '../utils/preferenceStore';
-import { confirmRestoreSidecar, isDesktopShell, readTextFileByPath } from '../utils/fileBridge';
+import { loadAutoDust } from '../utils/autoDustStore';
+import { confirmRestoreSidecar, isDesktopShell, openImageFileByPath, readSidecars } from '../utils/fileBridge';
 import {
   buildRawInitialSettings,
   createRawImportProfile,
   isFilmBaseClipped,
+  unusedScanStops,
   type FlatFieldDecodeStatus,
   rotationFromExifOrientation,
 } from '../utils/rawImport';
 import { ImageWorkerClient } from '../utils/imageWorkerClient';
-import { getSidecarCandidatePaths, parseSidecar } from '../utils/sidecarSettings';
+import { applySavedEdit, type SavedFrame } from '../utils/sessionStore';
+import { parseSidecar } from '../utils/sidecarSettings';
 
 type BlockingOverlayState = {
   title: string;
@@ -82,10 +90,13 @@ type UseFileImportOptions = {
   setTransientNotice: (notice: TransientNoticeState) => void;
   resolveRollId?: (nativePath: string | null | undefined, fileName: string) => string | null;
   getRollById?: (rollId: string | null) => Roll | null;
+  /** Makes the filmstrip picture of a frame that another one is about to replace on screen. */
+  pictureFrame?: (document: WorkspaceDocument, isSavedEdit?: boolean) => Promise<void>;
 };
 
 const RAW_GENERIC_PROFILE_ID = 'generic-color';
 
+let exposureHintShown = false;
 let flatFieldMismatchNoticeShown = false;
 
 // Capture problems DarkSlide cannot correct after the fact, reported once at
@@ -103,11 +114,20 @@ function notifyRawCaptureIssues(
       message: `${fileName} comes from a different camera or crop than the flat-field reference. Choose a new reference in Settings > Calibration.`,
     });
   }
+  const stops = unusedScanStops(estimatedFilmBase);
+  if (stops !== null && !exposureHintShown) {
+    exposureHintShown = true;
+    pushToast({
+      level: 'info',
+      title: 'Room for more scan exposure',
+      message: `${fileName} has about ${stops} stops to spare in the clear film. Try more light on the next scan and check for clipping.`,
+    });
+  }
   if (isFilmBaseClipped(estimatedFilmBase)) {
     pushToast({
       level: 'warning',
       title: 'Film base is clipped',
-      message: `${fileName}: the clear film base reaches the sensor's limit, so colours can't be measured accurately. Lower the scan exposure.`,
+      message: `${fileName}: the clear film base reaches the sensor's limit, so this frame can't be measured accurately. Lower the scan exposure.`,
     });
   }
 }
@@ -175,13 +195,14 @@ export function useFileImport({
   setTransientNotice,
   resolveRollId,
   getRollById,
+  pictureFrame,
 }: UseFileImportOptions) {
   const importSessionRef = useRef(0);
   const ignoredSidecarsRef = useRef(new Set<string>());
   const [isImporting, setIsImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
 
-  const importFile = useCallback(async (file: File, nativePath?: string | null, nativeFileSize?: number) => {
+  const importFile = useCallback(async (file: File, nativePath?: string | null, nativeFileSize?: number, position?: { index: number; total: number }, saved?: SavedFrame) => {
     const worker = workerClientRef.current;
     if (!worker) return null;
     const sourceFileSize = nativeFileSize ?? file.size;
@@ -239,6 +260,7 @@ export function useFileImport({
       if (existingTab) {
         tabsApi.activateDocument(existingTab.id);
         setBlockingOverlay(null);
+        setIsImporting(false);
         return existingTab.id;
       }
     }
@@ -260,7 +282,8 @@ export function useFileImport({
     importSessionRef.current = importSession;
 
     const documentId = crypto.randomUUID();
-    const rollId = resolveRollId?.(nativePath, file.name) ?? null;
+    const savedRoll = saved ? getRollById?.(saved.edit.rollId) : null;
+    const rollId = savedRoll?.id ?? resolveRollId?.(nativePath, file.name) ?? null;
     const roll = getRollById?.(rollId) ?? null;
     const rawDefaultProfile = resolveRawStartupProfile(roll, persistedProfilesRef.current, fallbackProfile);
     const parsedPrefs = loadPreferences();
@@ -344,6 +367,17 @@ export function useFileImport({
       tabsApi.openDocument(loadingDocument, { activate: true });
     });
 
+    const activity = startActivity(
+      'open',
+      position ? `Opening ${file.name} (${position.index + 1} of ${position.total})` : `Opening ${file.name}`,
+      rawImport ? 'Decoding the RAW file' : 'Reading the scan',
+    );
+    // With several scans the bar covers all of them.
+    const report = position
+      ? partOf(activity.report, position.index / position.total, (position.index + 1) / position.total)
+      : activity.report;
+    if (position) report(rawImport ? 'Decoding the RAW file' : 'Reading the scan', 0);
+
     try {
       let decoded: DecodedImage;
       let initialSettings: ConversionSettings = {
@@ -363,13 +397,14 @@ export function useFileImport({
             path: nativePath!,
             size: sourceFileSize,
           });
-          decoded = await worker.decode({ ...decodeRequest, displayScaleFactor });
+          decoded = await worker.decode({ ...decodeRequest, displayScaleFactor }, report);
+          report('Preparing the first preview', 0.95);
           const estimatedFilmBaseEstimate = decoded.rawImport?.filmBase ?? decoded.estimatedFilmBase ?? null;
           notifyRawCaptureIssues(file.name, decoded.rawImport?.flatField ?? 'off', estimatedFilmBaseEstimate);
           const estimatedFilmBase = estimatedFilmBaseEstimate?.sample
             ?? decoded.estimatedFilmBaseSample
             ?? null;
-          const rawStartupSettings = withCameraRawChannelGains(createDefaultSettings(buildRawInitialSettings(
+          const rawStartupSettings = withNeutralChannelGains(createDefaultSettings(buildRawInitialSettings(
             rawStartupProfile.defaultSettings,
             [],
             rawResult.width,
@@ -378,15 +413,15 @@ export function useFileImport({
             estimatedFilmBaseEstimate ?? estimatedFilmBase,
           )), rawStartupProfile);
           if ((rawStartupProfile.filmType ?? 'negative') === 'negative') {
-            rawStartupSettings.exposure += decoded.rawImport?.startupExposure ?? 0;
+            Object.assign(rawStartupSettings, refitTone({ ...rawStartupSettings, fittedTone: rawStartupSettings.fittedTone ?? { exposure: 0, blackPoint: 0 } }, decoded.startupTone));
           }
           if (preferredImportProfile) {
-            const preferredSettings = withCameraRawChannelGains(
+            const preferredSettings = withNeutralChannelGains(
               createDefaultSettings(structuredClone(activeImportProfile.defaultSettings)),
               activeImportProfile,
             );
             initialSettings = {
-              ...preferredSettings,
+              ...withStartupTone(preferredSettings, activeImportProfile, decoded.startupTone),
               rotation: rotationFromExifOrientation(rawResult.orientation),
             };
           } else {
@@ -452,6 +487,12 @@ export function useFileImport({
           throw rawError;
         }
       } else {
+        // A desktop file is read again from its path; the browser keeps the `File`.
+        const readSource = async () => (
+          nativePath && isDesktopShell()
+            ? (await openImageFileByPath(nativePath))!.file.arrayBuffer()
+            : file.arrayBuffer()
+        );
         const buffer = await file.arrayBuffer();
         if (importSession !== importSessionRef.current || activeDocumentIdRef.current !== documentId) {
           appendDiagnostic({
@@ -474,7 +515,8 @@ export function useFileImport({
           mime: file.type || 'application/octet-stream',
           size: sourceFileSize,
           displayScaleFactor,
-        });
+        }, report, readSource);
+        report('Preparing the first preview', 0.95);
 
         const rotationFromMetadata = rotationFromExifOrientation(decoded.metadata.exif?.orientation);
         if (rotationFromMetadata !== 0) {
@@ -483,6 +525,10 @@ export function useFileImport({
             rotation: rotationFromMetadata,
           };
         }
+        if (decoded.estimatedDensityBalance && decoded.estimatedDensityBalance.source !== 'auto-histogram') {
+          initialSettings = withNeutralChannelGains(initialSettings, activeImportProfile);
+        }
+        initialSettings = withStartupTone(initialSettings, activeImportProfile, decoded.startupTone);
       }
 
       if (importSession !== importSessionRef.current || activeDocumentIdRef.current !== documentId) {
@@ -510,21 +556,11 @@ export function useFileImport({
       const resolvedProfile = rawImport && preferredImportProfile
         ? activeImportProfile
         : (rawImportProfile ?? activeImportProfile);
-      let restoredSidecar = null;
+      let restoredSidecar: SidecarFile | null = null;
 
-      if (nativePath && isDesktopShell() && !ignoredSidecarsRef.current.has(nativePath)) {
-        for (const candidatePath of getSidecarCandidatePaths(nativePath)) {
-          try {
-            const content = await readTextFileByPath(candidatePath);
-            const parsed = parseSidecar(content);
-            if (parsed) {
-              restoredSidecar = parsed;
-              break;
-            }
-          } catch {
-            // Ignore missing sidecar candidates.
-          }
-        }
+      if (!saved && nativePath && isDesktopShell() && !ignoredSidecarsRef.current.has(nativePath)) {
+        const contents = await readSidecars(nativePath).catch(() => []);
+        restoredSidecar = contents.map(parseSidecar).find((parsed) => parsed !== null) ?? null;
       }
 
       const shouldRestoreSidecar = restoredSidecar
@@ -543,6 +579,31 @@ export function useFileImport({
         ignoredSidecarsRef.current.add(nativePath);
       }
 
+      // Show a saved edit with the analysis it was made with. Files from 1.3
+      // do not contain it, so measure the scan again the way 1.3 did.
+      const currentAnalysis: ConversionAnalysis | null = decoded.estimatedFilmBase
+        ? { filmBase: decoded.estimatedFilmBase, densityBalance: decoded.estimatedDensityBalance ?? null, flare: decoded.estimatedFlare ?? [0, 0, 0] }
+        : null;
+      const savedAnalysis = activeSidecar
+        ? activeSidecar.analysis ?? await worker.legacyAnalysis(documentId).catch((analysisError: unknown) => {
+          appendDiagnostic({
+            level: 'error',
+            code: 'LEGACY_ANALYSIS_FAILED',
+            message: formatError(analysisError),
+            context: { documentId, fileName: file.name },
+          });
+          return null;
+        })
+        : null;
+      if (savedAnalysis) {
+        await worker.applyFilmBaseEstimate({
+          documentId,
+          estimatedFilmBase: savedAnalysis.filmBase,
+          estimatedDensityBalance: savedAnalysis.densityBalance,
+        });
+      }
+      const analysis = savedAnalysis ?? currentAnalysis;
+
       const nextDocument: WorkspaceDocument = {
         id: documentId,
         source: {
@@ -556,15 +617,20 @@ export function useFileImport({
           ...DEFAULT_EXPORT_OPTIONS,
           ...(activeSidecar?.exportOptions ?? savedExportOptions),
         }),
-        estimatedFlare: decoded.estimatedFlare,
-        estimatedFilmBaseSample: decoded.estimatedFilmBaseSample ?? null,
-        estimatedFilmBase: decoded.estimatedFilmBase ?? null,
-        estimatedDensityBalance: decoded.estimatedDensityBalance ?? null,
+        estimatedFlare: analysis?.flare ?? decoded.estimatedFlare,
+        estimatedFilmBaseSample: analysis?.filmBase.sample ?? decoded.estimatedFilmBaseSample ?? null,
+        estimatedFilmBase: analysis?.filmBase ?? null,
+        estimatedDensityBalance: analysis ? analysis.densityBalance : decoded.estimatedDensityBalance ?? null,
+        conversionUpdate: savedAnalysis?.legacy && currentAnalysis
+          ? { saved: savedAnalysis, current: currentAnalysis, active: 'saved' }
+          : null,
+        startupTone: decoded.startupTone ?? null,
+        toneRange: activeSidecar ? null : decoded.toneRange ?? null,
         lightSourceId: resolveLightSourceIdForProfile(
           restoredProfile,
           activeSidecar && activeSidecar.lightSourceProfileId !== undefined
             ? activeSidecar.lightSourceProfileId
-            : restoredProfile.lightSourceId ?? savedLightSourceId,
+            : restoredProfile.lightSourceId ?? (restoredProfile.filmType === 'slide' ? savedLightSourceId : null),
           { blackAndWhiteEnabled: restoredSettings.blackAndWhite.enabled },
         ),
         cropSource: null,
@@ -572,7 +638,7 @@ export function useFileImport({
         profileId: activeSidecar?.profileId ?? resolvedProfile.id,
         labStyleId: activeSidecar && activeSidecar.labStyleId !== undefined
           ? activeSidecar.labStyleId
-          : restoredProfile.labStyleId ?? savedLabStyleId ?? null,
+          : restoredProfile.labStyleId ?? (savedLabStyleId ? getCurrentLabStyleId(savedLabStyleId) : null),
         rollId,
         exportOptions: {
           ...DEFAULT_EXPORT_OPTIONS,
@@ -598,7 +664,22 @@ export function useFileImport({
         }
       }
 
-      tabsApi.replaceDocument(documentId, nextDocument);
+      if (saved?.edit.estimatedFilmBase) {
+        await worker.applyFilmBaseEstimate({
+          documentId,
+          estimatedFilmBase: saved.edit.estimatedFilmBase,
+          estimatedDensityBalance: saved.edit.estimatedDensityBalance ?? null,
+        });
+      }
+      if (!activeSidecar && loadAutoDust()) {
+        nextDocument.settings = {
+          ...nextDocument.settings,
+          dustRemoval: { ...resolveDustRemovalSettings(nextDocument.settings.dustRemoval), autoEnabled: true },
+        };
+      }
+      const openedDocument = saved ? applySavedEdit(nextDocument, saved.edit) : nextDocument;
+      tabsApi.replaceDocument(documentId, openedDocument);
+      if (position) await pictureFrame?.(openedDocument, Boolean(saved || activeSidecar));
 
       if (decoded.metadata.unsupportedColorProfileName) {
         setTransientNotice({
@@ -658,6 +739,7 @@ export function useFileImport({
       setBlockingOverlay(null);
       return null;
     } finally {
+      activity.finish();
       setIsImporting(false);
     }
   }, [
@@ -680,6 +762,7 @@ export function useFileImport({
     workerClientRef,
     getRollById,
     resolveRollId,
+    pictureFrame,
   ]);
 
   return {

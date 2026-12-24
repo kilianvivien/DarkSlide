@@ -20,7 +20,7 @@ it.skipIf(!process.env.DARKSLIDE_PERFORMANCE_RAW)('benchmarks real scan CPU proc
     setImageKernels(rust ? kernels : null);
     const data = samples.slice();
     const start = performance.now();
-    processFloatRaster({ width: raw.width, height: raw.height, data }, settings, true, 'processed');
+    processFloatRaster({ width: raw.width, height: raw.height, data }, { settings, isColor: true, comparisonMode: 'processed' });
     return { data, ms: performance.now() - start };
   };
   const reference = run(false);

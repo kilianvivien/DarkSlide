@@ -1,7 +1,7 @@
 import {
   CUBE_LUT_EXPORT_SIZE,
   createDefaultSettings,
-  LAB_STYLE_PROFILES_MAP,
+  resolveLabStyle,
   LIGHT_SOURCE_PROFILES,
 } from '../constants';
 import type { ConversionSettings, CubeLut, FilmProfile } from '../types';
@@ -97,32 +97,34 @@ export function bakePresetToCubeLut(
   const lightSourceBias = (profile.lightSourceId
     ? LIGHT_SOURCE_PROFILES.find((candidate) => candidate.id === profile.lightSourceId)?.spectralBias
     : undefined) ?? [1, 1, 1];
-  const labStyle = profile.labStyleId ? LAB_STYLE_PROFILES_MAP[profile.labStyleId] ?? null : null;
+  const labStyle = resolveLabStyle(profile.labStyleId, profile, profile.defaultSettings);
 
   processFloatRaster(
     { width: entries, height: 1, data, channels: 3 },
-    toColorOnlySettings(profile.defaultSettings),
-    usesColorChannelPipeline({ type: profile.type }),
-    'processed',
-    profile.maskTuning,
-    profile.colorMatrix,
-    profile.tonalCharacter,
-    labStyle?.toneCurve,
-    labStyle?.channelCurves,
-    labStyle?.tonalCharacterOverride,
-    labStyle?.saturationBias ?? 0,
-    labStyle?.temperatureBias ?? 0,
-    0,
-    'srgb',
-    'srgb',
-    profile.id,
-    profile.filmType ?? 'negative',
-    null,
-    null,
-    lightSourceBias,
-    null,
-    null,
-    profile.lut ?? null,
+    {
+      settings: toColorOnlySettings(profile.defaultSettings),
+      isColor: usesColorChannelPipeline({ type: profile.type }),
+      comparisonMode: 'processed',
+      maskTuning: profile.maskTuning,
+      colorMatrix: profile.colorMatrix,
+      tonalCharacter: profile.tonalCharacter,
+      labStyleToneCurve: labStyle?.toneCurve,
+      labStyleChannelCurves: labStyle?.channelCurves,
+      labTonalCharacterOverride: labStyle?.tonalCharacterOverride,
+      labSaturationBias: labStyle?.saturationBias ?? 0,
+      labTemperatureBias: labStyle?.temperatureBias ?? 0,
+      highlightDensityEstimate: 0,
+      inputProfileId: 'srgb',
+      outputProfileId: 'srgb',
+      profileId: profile.id,
+      filmType: profile.filmType ?? 'negative',
+      residualBaseOffset: null,
+      flareFloor: null,
+      lightSourceBias,
+      estimatedFilmBaseSample: null,
+      estimatedDensityBalance: null,
+      cubeLut: profile.lut ?? null,
+    },
   );
 
   return {

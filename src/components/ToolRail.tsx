@@ -1,4 +1,5 @@
 import { memo, ReactNode } from 'react';
+import { motion } from 'motion/react';
 import { Activity, Crop, Download, Eraser, Film, LayoutGrid, Settings, SlidersHorizontal } from 'lucide-react';
 import { EditorTool } from '../types';
 
@@ -44,7 +45,7 @@ export const ToolRail = memo(function ToolRail({ activeTool, panelOpen, disabled
         const disabled = disabledTools?.includes(tool.id) ?? false;
         const highlighted = active && panelOpen && !disabled;
         return (
-          <div key={tool.id} className={tool.separated ? 'mt-2 border-t border-zinc-800 pt-2' : 'mb-1'}>
+          <div key={tool.id} className={`mb-1 ${tool.separated ? 'mt-1 border-t border-zinc-800 pt-2' : ''}`}>
             <button
               type="button"
               aria-label={tool.label}
@@ -56,7 +57,7 @@ export const ToolRail = memo(function ToolRail({ activeTool, panelOpen, disabled
               onClick={() => onSelect(tool.id)}
               className={`relative flex h-10 w-10 items-center justify-center rounded-lg transition-[color,background-color,transform] duration-150 active:scale-95 ${
                 highlighted
-                  ? 'bg-zinc-800 text-zinc-100 before:absolute before:-left-2 before:inset-y-2 before:w-[3px] before:rounded-full before:bg-accent-400'
+                  ? 'text-zinc-100'
                   : disabled
                     ? 'cursor-default text-zinc-700'
                     : active
@@ -64,8 +65,15 @@ export const ToolRail = memo(function ToolRail({ activeTool, panelOpen, disabled
                       : 'text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200'
               }`}
             >
-              {tool.icon}
-              <kbd className="pointer-events-none absolute bottom-0.5 right-1 font-mono text-[8px] leading-none text-zinc-700">
+              {highlighted && (
+                <motion.span
+                  layoutId="tool-rail-active"
+                  transition={{ type: 'spring', bounce: 0.15, duration: 0.35 }}
+                  className="absolute inset-0 rounded-lg bg-zinc-800 before:absolute before:inset-y-2 before:-left-2 before:w-[3px] before:rounded-full before:bg-accent-400"
+                />
+              )}
+              <span className="relative">{tool.icon}</span>
+              <kbd className={`pointer-events-none absolute bottom-0.5 right-1 font-mono text-[8px] leading-none ${highlighted ? 'text-zinc-400' : disabled ? 'text-zinc-700' : 'text-zinc-600'}`}>
                 {tool.shortcut}
               </kbd>
             </button>

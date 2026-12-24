@@ -1,19 +1,24 @@
+import { useActivity } from '../hooks/useActivity';
+import { ProgressBar } from './ProgressBar';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { AlertCircle, Check, CheckCircle2, ChevronDown, Download, FileImage, Files, FolderOpen, Layers, Loader2, Plus, Trash2, Upload, X } from 'lucide-react';
-import { DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS, FILM_PROFILES, LAB_STYLE_PROFILES_MAP, MAX_FILE_SIZE_BYTES, RAW_EXTENSIONS } from '../constants';
+import { DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS, FILM_PROFILES, MAX_FILE_SIZE_BYTES, RAW_EXTENSIONS, resolveLabStyle } from '../constants';
 import { ColorManagementSettings, ColorProfileId, ConversionSettings, DocumentTab, ExportOptions, FilmProfile, LabStyleProfile, LightSourceProfile, NotificationSettings } from '../types';
-import { getDesktopDownloadsDirectory, isDesktopShell, openDirectory, openImageFolder, openMultipleImageFiles } from '../utils/fileBridge';
-import { BatchJobEntry, runBatch } from '../utils/batchProcessor';
+import { getDesktopDownloadsDirectory, isDesktopShell, openDirectory, openDroppedFiles, openImageFolder, readDroppedFiles, openMultipleImageFiles } from '../utils/fileBridge';
+import { BatchJobEntry, BatchRollState, runBatch } from '../utils/batchProcessor';
 import { ImageWorkerClient } from '../utils/imageWorkerClient';
 import { getColorProfileDescription } from '../utils/colorProfiles';
 import { customProfileHasEmbeddedCropOrRotation, getBatchEffectiveSettings } from '../utils/batchSettings';
+import { withNeutralChannelGains, withStartupTone } from '../utils/presetRecipe';
 import { notifyExportFinished, primeExportNotificationsPermission } from '../utils/exportNotifications';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import { useEvent } from '../hooks/useEvent';
+import { isRawFile, isSupportedFile } from '../utils/appHelpers';
 import { useModalA11y } from '../hooks/useModalA11y';
 import { normalizeExportOptions } from '../utils/exportOptions';
 import { Slider } from './Slider';
-import { FIELD_LABEL, SECTION_TITLE, SEGMENT_TRACK, segmentItem } from './ui';
+import { FIELD_LABEL, SECTION_TITLE, segmentTrack, segmentItem, PRIMARY_BUTTON } from './ui';
 
 type SettingsSourceMode = 'current' | 'builtin' | 'custom';
 
@@ -50,6 +55,17 @@ const STATUS_STYLE: Record<BatchJobEntry['status'], { label: string; text: strin
   done: { label: 'Done', text: 'text-emerald-400' },
   error: { label: 'Error', text: 'text-red-400' },
 };
+
+/** Never tried: the file was refused when it was added. */
+const isRejected = (entry: BatchJobEntry) => Boolean(entry.errorMessage) && entry.status !== 'error';
+
+function getRefusal(file: File, size: number, nativePath?: string) {
+  if (isRawFile(file)) return nativePath ? undefined : 'RAW files need the desktop app.';
+  if (!isSupportedFile(file)) return 'This file type is not supported.';
+  return !nativePath && size > MAX_FILE_SIZE_BYTES
+    ? `File exceeds ${Math.round(MAX_FILE_SIZE_BYTES / (1024 * 1024))} MB.`
+    : undefined;
+}
 
 function StepNumber({ children }: { children: React.ReactNode }) {
   return (
@@ -142,6 +158,8 @@ export function BatchModal({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const modalRef = useRef<HTMLDivElement>(null);
   const cancelTokenRef = useRef({ cancelled: false });
+  const rollStateRef = useRef<BatchRollState>({ flare: null, autoAnalysis: null });
+  const [runIds, setRunIds] = useState<ReadonlySet<string>>(new Set());
   const desktopShell = isDesktopShell();
 
   useFocusTrap(modalRef, isOpen);
@@ -155,6 +173,9 @@ export function BatchModal({
     () => customProfiles.find((profile) => profile.id === selectedCustomProfileId) ?? customProfiles[0] ?? null,
     [customProfiles, selectedCustomProfileId],
   );
+  // The folder chosen in Settings can change after this dialog was first opened.
+  useEffect(() => { setOutputPath(defaultOutputPath ?? null); }, [defaultOutputPath]);
+
   useEffect(() => {
     if (!isOpen) {
       return;
@@ -197,6 +218,7 @@ export function BatchModal({
         progress: existingEntry?.progress,
         histogram: tab.document.histogram,
         estimatedFlare: tab.document.estimatedFlare,
+        startupTone: tab.document.startupTone ?? null,
         };
       });
 
@@ -212,10 +234,6 @@ export function BatchModal({
     setExportOptions((current) => normalizeExportOptions({ ...current, outputProfileId: 'srgb' }));
   }, [exportOptions.format, exportOptions.outputProfileId]);
 
-  if (!isOpen) {
-    return <AnimatePresence />;
-  }
-
   const addFiles = (files: Array<{ file: File; nativePath?: string; nativeSize?: number }>) => {
     const nextEntries = files.map(({ file, nativePath, nativeSize }) => {
       const size = nativeSize ?? file.size;
@@ -227,14 +245,44 @@ export function BatchModal({
         filename: file.name,
         size,
         status: 'pending' as const,
-        errorMessage: !nativePath && size > MAX_FILE_SIZE_BYTES
-          ? `File exceeds ${Math.round(MAX_FILE_SIZE_BYTES / (1024 * 1024))} MB.`
-          : undefined,
+        errorMessage: getRefusal(file, size, nativePath),
       };
     });
 
     setEntries((current) => [...current, ...nextEntries]);
   };
+
+  // The desktop window gives dropped paths to the app, not to the page.
+  const handleNativeDrop = useEvent(async (payload: { type: string; paths?: string[] }) => {
+    if (payload.type !== 'drop') {
+      setIsDropTarget(payload.type !== 'leave' && !isRunning);
+      return;
+    }
+    setIsDropTarget(false);
+    if (isRunning) return;
+    try {
+      const dropped = await openDroppedFiles(payload.paths ?? []);
+      if (dropped.length === 0) setError('There are no scans in this folder.');
+      else addFiles(dropped.map((entry) => ({ file: entry.file, nativePath: entry.path, nativeSize: entry.size })));
+    } catch (dropError) {
+      setError(dropError instanceof Error ? dropError.message : String(dropError));
+    }
+  });
+  useEffect(() => {
+    if (!isOpen || !desktopShell) return undefined;
+    let closed = false;
+    let stop: (() => void) | null = null;
+    void import('@tauri-apps/api/webview')
+      .then(({ getCurrentWebview }) => getCurrentWebview().onDragDropEvent((event) => { void handleNativeDrop(event.payload); }))
+      .then((unlisten) => { if (closed) unlisten(); else stop = unlisten; })
+      // Without the listener, the Add buttons still work.
+      .catch(() => undefined);
+    return () => { closed = true; stop?.(); };
+  }, [desktopShell, handleNativeDrop, isOpen]);
+
+  if (!isOpen) {
+    return <AnimatePresence />;
+  }
 
   const handleAddFiles = async () => {
     if (!isDesktopShell()) {
@@ -295,7 +343,7 @@ export function BatchModal({
     : (settingsSource === 'builtin' ? selectedBuiltinProfile : selectedCustomProfile);
   const sharedLabStyle = settingsSource === 'current'
     ? currentLabStyle
-    : (sharedProfile?.labStyleId ? LAB_STYLE_PROFILES_MAP[sharedProfile.labStyleId] ?? null : null);
+    : (sharedProfile ? resolveLabStyle(sharedProfile.labStyleId, sharedProfile, sharedProfile.defaultSettings) : null);
   const sharedLightSourceBias = settingsSource === 'current'
     ? currentLightSourceBias
     : (sharedProfile?.lightSourceId
@@ -305,20 +353,24 @@ export function BatchModal({
     ? currentSettings
     : (sharedProfile
       ? getBatchEffectiveSettings(
-        sharedProfile.defaultSettings,
+        withStartupTone(withNeutralChannelGains(sharedProfile.defaultSettings, sharedProfile), sharedProfile, null),
         settingsSource === 'custom' && ignorePresetCropAndRotation,
       )
       : null);
   const selectedCustomProfileHasEmbeddedTransforms = settingsSource === 'custom'
     && customProfileHasEmbeddedCropOrRotation(selectedCustomProfile);
 
-  const handleStart = async () => {
+  const handleStart = async (retryFailed = false) => {
     if (!workerClient || !sharedSettings || !sharedProfile) {
       setError('Choose a settings source before starting the batch.');
       return;
     }
 
-    const runnableEntries = entries.filter((entry) => !entry.errorMessage);
+    if (!retryFailed) rollStateRef.current = { flare: null, autoAnalysis: null };
+    const runnableEntries = entries
+      .filter((entry) => !isRejected(entry))
+      .map((entry, index) => ({ ...entry, sequence: retryFailed ? entry.sequence : index + 1 }))
+      .filter((entry) => !retryFailed || entry.status === 'error');
     if (runnableEntries.length === 0) {
       setError('Add at least one supported file before starting the batch.');
       return;
@@ -347,16 +399,17 @@ export function BatchModal({
     if (notificationSettings.enabled && notificationSettings.batchComplete) {
       await primeExportNotificationsPermission();
     }
-    setEntries((current) => current.map((entry) => ({
-      ...entry,
-      status: entry.errorMessage ? 'error' : 'pending',
-      progress: entry.errorMessage ? undefined : 0,
-    })));
+    const running = new Map(runnableEntries.map((entry) => [entry.id, entry]));
+    setRunIds(new Set(running.keys()));
+    setEntries((current) => current.map((entry) => {
+      const next = running.get(entry.id);
+      return next ? { ...entry, status: 'pending', progress: 0, errorMessage: undefined, sequence: next.sequence } : entry;
+    }));
 
     try {
       let successCount = 0;
       let failureCount = 0;
-      const shouldClearEntriesAfterSuccess = runnableEntries.length === entries.length;
+      const shouldClearEntriesAfterSuccess = entries.every((entry) => running.has(entry.id) || entry.status === 'done');
 
       for await (const event of runBatch(
         workerClient,
@@ -378,6 +431,7 @@ export function BatchModal({
           autoDustRemoval: batchAutoDustRemoval,
           flareMode: batchFlareMode,
           autoMode: batchAutoMode,
+          rollState: rollStateRef.current,
         },
       )) {
         if (event.type === 'done') {
@@ -430,11 +484,15 @@ export function BatchModal({
     }
   };
 
-  const runnableCount = entries.filter((entry) => !entry.errorMessage).length;
+  const runnableCount = entries.filter((entry) => !isRejected(entry)).length;
   const totalSize = entries.reduce((sum, entry) => sum + entry.size, 0);
-  const finishedCount = entries.filter((entry) => entry.status === 'done' || entry.status === 'error').length;
-  const overallProgress = runnableCount > 0
-    ? entries.reduce((sum, entry) => sum + (entry.errorMessage && entry.status !== 'error' ? 0 : (entry.status === 'done' ? 1 : entry.progress ?? 0)), 0) / runnableCount
+  const failed = entries.filter((entry) => entry.status === 'error');
+  const doneCount = entries.filter((entry) => entry.status === 'done').length;
+  // Progress covers the files of this run; a retry leaves the finished ones alone.
+  const runEntries = entries.filter((entry) => runIds.has(entry.id));
+  const finishedCount = runEntries.filter((entry) => entry.status === 'done' || entry.status === 'error').length;
+  const overallProgress = runEntries.length > 0
+    ? runEntries.reduce((sum, entry) => sum + (entry.status === 'done' || entry.status === 'error' ? 1 : entry.progress ?? 0), 0) / runEntries.length
     : 0;
   const startLabel = `Convert ${runnableCount} file${runnableCount === 1 ? '' : 's'}`;
   const isPngOrTiff = exportOptions.format === 'image/png' || exportOptions.format === 'image/tiff';
@@ -483,10 +541,12 @@ export function BatchModal({
                 event.preventDefault();
                 setIsDropTarget(false);
                 if (isRunning) return;
-                const files = Array.from(event.dataTransfer.files ?? []) as File[];
-                if (files.length > 0) {
-                  addFiles(files.map((file) => ({ file })));
-                }
+                void readDroppedFiles(event.dataTransfer, (file) => isSupportedFile(file) || isRawFile(file))
+                  .then((files) => {
+                    if (files.length > 0) addFiles(files.map((file) => ({ file })));
+                    else setError('There are no scans in this folder.');
+                  })
+                  .catch((dropError: unknown) => setError(dropError instanceof Error ? dropError.message : String(dropError)));
               }}
             >
               {/* Header */}
@@ -624,7 +684,7 @@ export function BatchModal({
                   <div className="space-y-6">
                     <section>
                       <h3 className={SECTION_TITLE}><StepNumber>1</StepNumber> Recipe</h3>
-                      <div role="radiogroup" aria-label="Settings source" className={`${SEGMENT_TRACK} grid-cols-3`}>
+                      <div role="radiogroup" aria-label="Settings source" {...segmentTrack(3, ['current', 'builtin', 'custom'].indexOf(settingsSource))}>
                         {([
                           { value: 'current', label: 'This frame', disabled: !currentSettings || !currentProfile },
                           { value: 'builtin', label: 'Built-in', disabled: false },
@@ -706,7 +766,7 @@ export function BatchModal({
                     <section>
                       <h3 className={SECTION_TITLE}><StepNumber>3</StepNumber> Output</h3>
                       <div className="space-y-3.5">
-                        <div role="radiogroup" aria-label="Output format" className={`${SEGMENT_TRACK} grid-cols-4`}>
+                        <div role="radiogroup" aria-label="Output format" {...segmentTrack(4, ['image/jpeg', 'image/png', 'image/webp', 'image/tiff'].indexOf(exportOptions.format))}>
                           {(['image/jpeg', 'image/png', 'image/webp', 'image/tiff'] as const).map((format) => (
                             <button
                               key={format}
@@ -729,7 +789,7 @@ export function BatchModal({
                         {isPngOrTiff ? (
                           <div className="flex items-center justify-between gap-3">
                             <span className={FIELD_LABEL}>Bit Depth</span>
-                            <div role="radiogroup" aria-label="Bit depth" className={`${SEGMENT_TRACK} w-36 grid-cols-2`}>
+                            <div role="radiogroup" aria-label="Bit depth" {...segmentTrack(2, exportOptions.bitDepth === 8 ? 0 : 1, 'w-36')}>
                               {([8, 16] as const).map((bitDepth) => (
                                 <button
                                   key={bitDepth}
@@ -883,18 +943,38 @@ export function BatchModal({
                 </div>
               )}
 
+              {failed.length > 0 && !isRunning && (
+                <section aria-label="Failed files" className="border-t border-red-900/40 bg-red-950/20 px-5 py-3">
+                  <div className="flex items-center gap-3">
+                    <AlertCircle size={14} className="shrink-0 text-red-300" />
+                    <p role="status" className="min-w-0 flex-1 text-xs text-red-200">
+                      {doneCount} converted, {failed.length} failed.
+                    </p>
+                    <button type="button" onClick={() => void handleStart(true)} className={SMALL_BUTTON}>
+                      Retry {failed.length} failed
+                    </button>
+                  </div>
+                  <ul className="mt-2 max-h-24 space-y-1 overflow-y-auto pl-[26px] text-[11px]">
+                    {failed.map((entry) => (
+                      <li key={entry.id} className="break-words text-zinc-400">
+                        <span className="text-zinc-200">{entry.filename}</span> · {entry.errorMessage}
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+
               {/* Footer */}
               <div className="flex items-center gap-4 border-t border-zinc-800/80 px-5 py-3.5">
                 <div className="min-w-0 flex-1">
                   {isRunning ? (
                     <div className="max-w-sm">
                       <div className="mb-1.5 flex justify-between text-[11px] tabular-nums text-zinc-400">
-                        <span>Converting {Math.min(finishedCount + 1, runnableCount)} of {runnableCount}</span>
+                        <span>Converting {Math.min(finishedCount + 1, runEntries.length)} of {runEntries.length}</span>
                         <span>{Math.round(overallProgress * 100)}%</span>
                       </div>
-                      <div className="h-1 overflow-hidden rounded-full bg-zinc-800">
-                        <div className="h-full rounded-full bg-accent-400 transition-[width] duration-300" style={{ width: `${Math.round(overallProgress * 100)}%` }} />
-                      </div>
+                      <ProgressBar label="Converting files" fraction={overallProgress} />
+                      <BatchStep />
                     </div>
                   ) : (
                     <p className="truncate text-[11px] text-zinc-600">
@@ -919,7 +999,7 @@ export function BatchModal({
                   type="button"
                   onClick={() => void handleStart()}
                   disabled={isRunning || runnableCount === 0}
-                  className="inline-flex items-center gap-2 rounded-lg bg-zinc-100 px-4 py-2 text-[13px] font-semibold text-zinc-950 shadow-lg shadow-black/20 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-40"
+                  className={`${PRIMARY_BUTTON} inline-flex items-center gap-2 rounded-lg px-4 py-2 text-[13px] disabled:cursor-not-allowed disabled:opacity-40`}
                 >
                   {isRunning ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
                   {isRunning ? 'Converting…' : startLabel}
@@ -931,4 +1011,10 @@ export function BatchModal({
       )}
     </AnimatePresence>
   );
+}
+
+/** What is happening to the current file, on its own so progress redraws only this line. */
+function BatchStep() {
+  const activity = useActivity('dust', 'export', 'save');
+  return <p role="status" className="mt-1.5 h-4 truncate text-[11px] tabular-nums text-zinc-500">{activity?.step ?? 'Preparing the scan'}</p>;
 }

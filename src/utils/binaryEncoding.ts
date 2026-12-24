@@ -1,3 +1,5 @@
+export const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+
 export function concatUint8Arrays(parts: Uint8Array[]) {
   const totalLength = parts.reduce((sum, part) => sum + part.length, 0);
   const result = new Uint8Array(totalLength);
@@ -9,6 +11,23 @@ export function concatUint8Arrays(parts: Uint8Array[]) {
   }
 
   return result;
+}
+
+const BLOB_READ_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Reads a whole blob. The macOS web view refuses to read more than about
+ * 100 MB at once, which a full-size 16-bit export exceeds, so large blobs are
+ * read in parts.
+ */
+export async function readBlobBytes(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
+  if (blob.size <= BLOB_READ_BYTES) return new Uint8Array(await blob.arrayBuffer());
+  const bytes = new Uint8Array(blob.size);
+  for (let offset = 0; offset < blob.size; offset += BLOB_READ_BYTES) {
+    const part = await blob.slice(offset, offset + BLOB_READ_BYTES).arrayBuffer();
+    bytes.set(new Uint8Array(part), offset);
+  }
+  return bytes;
 }
 
 export function readUint16Be(bytes: Uint8Array, offset: number) {

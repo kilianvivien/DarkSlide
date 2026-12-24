@@ -4,7 +4,7 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createDefaultSettings } from '../constants';
 import type { ColorProfileId, FilmProfileType } from '../types';
 import { ImageKernels, setImageKernels } from './imageKernels';
-import { processFloatRaster } from './imagePipeline';
+import { processFloatRaster, processImageData } from './imagePipeline';
 import { applyFlatField, type FlatFieldProfile } from './flatField';
 
 let kernels: ImageKernels;
@@ -15,6 +15,22 @@ beforeAll(async () => {
 afterEach(() => setImageKernels(null));
 
 describe('Rust image kernel parity', () => {
+  it('takes the nearest pixel for small pictures and reads between pixels for large ones', () => {
+    for (const [width, height, targetWidth, targetHeight] of [[150, 101, 60, 40], [1500, 90, 1200, 72]]) {
+      const source = Uint16Array.from({ length: width * height * 3 }, (_, i) => (i * 7919) % 65536);
+      const expected = new Uint8ClampedArray(targetWidth * targetHeight * 4).fill(255);
+      const nearest = targetWidth <= 1024;
+      for (let y = 0; y < targetHeight; y += 1) for (let x = 0; x < targetWidth; x += 1) for (let c = 0; c < 3; c += 1) {
+        const [sx, sy] = [(x + 0.5) * (width / targetWidth), (y + 0.5) * (height / targetHeight)].map((v) => (nearest ? Math.floor(v) : v - 0.5));
+        const [x0, y0] = [Math.floor(sx), Math.floor(sy)];
+        const at = (dx: number, dy: number) => source[(Math.min(height - 1, y0 + dy) * width + Math.min(width - 1, x0 + dx)) * 3 + c];
+        const top = at(0, 0) + (at(1, 0) - at(0, 0)) * (sx - x0);
+        const bottom = at(0, 1) + (at(1, 1) - at(0, 1)) * (sx - x0);
+        expected[(y * targetWidth + x) * 4 + c] = (top + (bottom - top) * (sy - y0)) / 257;
+      }
+      expect(kernels.downscale(source, width, height, targetWidth, targetHeight)).toEqual(expected);
+    }
+  });
   it('matches every flat-field sample, including padded edges and the last partial batch', () => {
     const width = 73; const height = 45;
     const profile: FlatFieldProfile = { version: 1, name: 'parity', width, height,
@@ -39,11 +55,23 @@ describe('Rust image kernel parity', () => {
           curves: { rgb: [{ x: 0, y: 0 }, { x: 98, y: 113 }, { x: 255, y: 255 }], red: [{ x: 0, y: 0 }, { x: 255, y: 245 }], green: [{ x: 0, y: 0 }, { x: 255, y: 255 }], blue: [{ x: 0, y: 10 }, { x: 255, y: 255 }] },
         });
         const samples = Float32Array.from({ length: 9000 }, (_, i) => ((i * 7919) % 65536) / 65535);
-        const run = () => processFloatRaster({ width: 100, height: 30, data: samples.slice() }, settings, true, 'processed',
-          undefined, [1.05, -0.03, -0.02, -0.02, 1.04, -0.02, 0.01, -0.03, 1.02],
-          { shadowLift: 0.12, midtoneAnchor: 0.03, highlightRolloff: 0.45 },
-          undefined, undefined, undefined, 0, 0, 0.37, input, output, null, film,
-          [0.001, 0.002, 0.003], [1, 2, 3], [0.91, 1, 0.82]).data;
+        const run = () => processFloatRaster({ width: 100, height: 30, data: samples.slice() }, {
+          settings,
+          isColor: true,
+          comparisonMode: 'processed',
+          colorMatrix: [1.05, -0.03, -0.02, -0.02, 1.04, -0.02, 0.01, -0.03, 1.02],
+          tonalCharacter: { shadowLift: 0.12, midtoneAnchor: 0.03, highlightRolloff: 0.45 },
+          labSaturationBias: 0,
+          labTemperatureBias: 0,
+          highlightDensityEstimate: 0.37,
+          inputProfileId: input,
+          outputProfileId: output,
+          profileId: null,
+          filmType: film,
+          residualBaseOffset: [0.001, 0.002, 0.003],
+          flareFloor: [1, 2, 3],
+          lightSourceBias: [0.91, 1, 0.82],
+        }).data;
         setImageKernels(null); const expected = run();
         setImageKernels(kernels); const actual = run();
         let error = 0;
@@ -52,6 +80,33 @@ describe('Rust image kernel parity', () => {
       }
       }
     }
+  });
+  it.each([['16-bit codes', true], ['resampled values between them', false]])('converts %s like the reference', (_name, coded) => {
+    const samples = Float32Array.from({ length: 30_000 }, (_, i) => {
+      const value = ((i * 7919) % 65536) / 65535;
+      return coded ? value : (value + ((i * 104729) % 1000) / 1000 / 65535) * 0.999;
+    });
+    for (const exposure of [0, 60]) {
+      const settings = createDefaultSettings({ exposure, temperature: 12, filmBaseSample: { r: 210, g: 181, b: 128 } });
+      const run = () => processFloatRaster({ width: 100, height: 100, data: samples.slice() }, { settings, isColor: true, comparisonMode: 'processed' }).data;
+      setImageKernels(null); const expected = run();
+      setImageKernels(kernels); const actual = run();
+      let error = 0;
+      for (let i = 0; i < actual.length; i++) error = Math.max(error, Math.abs(actual[i] - expected[i]));
+      expect(error).toBeLessThan(1 / 65535);
+    }
+  });
+  it('converts 8-bit previews like the reference and leaves alpha alone', () => {
+    const settings = createDefaultSettings({ exposure: 20, temperature: 12, filmBaseSample: { r: 210, g: 181, b: 128 } });
+    const run = () => {
+      const data = Uint8ClampedArray.from({ length: 256 * 256 * 4 }, (_, i) => (i * 7919) >>> 5);
+      const histogram = processImageData({ width: 256, height: 256, data } as unknown as ImageData, { settings, isColor: true, comparisonMode: 'processed' });
+      return { data, histogram };
+    };
+    setImageKernels(null); const expected = run();
+    setImageKernels(kernels); const actual = run();
+    expect(actual.histogram).toEqual(expected.histogram);
+    expect(actual.data).toEqual(expected.data);
   });
   it('keeps identity geometry exact and uses the same bilinear edge behavior', () => {
     const source = Uint16Array.from({ length: 7 * 5 * 3 }, (_, i) => (i * 613) % 65536);

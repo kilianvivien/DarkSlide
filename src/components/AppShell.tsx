@@ -20,7 +20,9 @@ import { PresetsPane } from './PresetsPane';
 import { CropOverlay } from './CropOverlay';
 import { DustOverlay } from './DustOverlay';
 import { MagnifierLoupe } from './MagnifierLoupe';
+import { PreviousSessions } from './PreviousSessions';
 import { RecentFilesList } from './RecentFilesList';
+import type { SavedSession } from '../utils/sessionStore';
 import { ErrorBoundary } from './ErrorBoundary';
 import { ToastHost } from './ToastHost';
 import { DEFAULT_COLOR_MANAGEMENT } from '../constants';
@@ -58,18 +60,22 @@ import { InspectorHeader } from './InspectorHeader';
 import { CanvasToolbar } from './CanvasToolbar';
 import { rotateCropClockwise } from '../utils/imagePipeline';
 import { Filmstrip } from './Filmstrip';
+import { FilmStripArt } from './FilmStripArt';
 import { ContactSheetPane } from './ContactSheetPane';
 import { ContactSheetPreview } from './ContactSheetPreview';
 import { ContactSheetController } from '../hooks/useContactSheet';
-import { FrameExportProgress } from './ExportFramesControl';
+import { ActivityCard } from './ActivityCard';
+import { FailedFrame, FrameExportProgress } from './ExportFramesControl';
+import { ImportOverlay } from './ImportOverlay';
 import { FilmstripThumbnail } from '../utils/filmstripThumbnails';
+import { PRIMARY_BUTTON } from './ui';
 
 /** Export and Import share one size so the header actions line up. */
-const HEADER_BUTTON = 'inline-flex h-9 min-w-[8.5rem] items-center justify-center gap-2 rounded-lg border px-4 text-sm font-medium transition-colors';
+const HEADER_SIZE = 'inline-flex h-9 min-w-[8.5rem] items-center justify-center gap-2 rounded-lg px-4 text-sm';
 
 // Notices about the open frame drop in at the top of the canvas, clear of the
 // floating toolbar, as one compact glass card per notice.
-const NOTICE_CARD = 'pointer-events-auto flex w-full max-w-[32rem] items-center gap-3 rounded-xl border border-zinc-700/60 bg-zinc-900/85 py-2 pl-3.5 pr-2 text-[13px] text-zinc-200 shadow-xl shadow-black/40 backdrop-blur-xl';
+const NOTICE_CARD = 'pointer-events-auto flex w-full items-center gap-3 rounded-xl border border-zinc-700/60 bg-zinc-900/85 py-2 pl-3.5 pr-2 text-[13px] text-zinc-200 shadow-xl shadow-black/40 backdrop-blur-xl';
 const NOTICE_DISMISS = 'grid h-6 w-6 shrink-0 place-items-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-200';
 const NOTICE_MOTION = {
   initial: { opacity: 0, y: -10, scale: 0.98 },
@@ -193,14 +199,22 @@ type AppShellProps = {
   frameExportProgress: FrameExportProgress | null;
   onExportFramesInScope: (scope: 'selected' | 'all') => void;
   onCancelFrameExport: () => void;
+  failedFrames: FailedFrame[];
+  onRetryFailedFrames: () => void;
   onReset: () => void;
   onOpenInEditor: () => void;
   onDownload: () => void;
   onFileChange: (event: React.ChangeEvent<HTMLInputElement>) => Promise<void>;
+  previousSessions: SavedSession[];
+  onRestoreSession: (session: SavedSession) => void;
+  onForgetSession: (session: SavedSession) => void;
   onRecentImport: (file: File, path?: string | null, size?: number) => Promise<string | null>;
   onReorderTabs: (sourceId: string, targetId: string) => void;
   onSyncRollSettings: (tabId: string, rollId: string) => void;
   onApplyRollFilmBase: (rollId: string) => void;
+  onMatchRoll: (rollId: string) => void;
+  onSetRollReference: (rollId: string, tabId: string | null) => void;
+  onUndoRollMatch: (rollId: string) => void;
   onRemoveFromRoll: (tabId: string) => void;
   onOpenRollInfo: (rollId: string) => void;
   defaultExportOptions: WorkspaceDocument['exportOptions'];
@@ -216,6 +230,7 @@ type AppShellProps = {
   onLevelAngleChange: (levelAngle: number) => void;
   onToggleFilmBasePicker: () => void;
   onReanalyzeFilmBase: () => void;
+  onToggleConversionUpdate: () => void;
   isReanalyzingFilmBase: boolean;
   onExportClick: () => void;
   onQuickExport: (preset: QuickExportPreset) => void;
@@ -228,6 +243,7 @@ type AppShellProps = {
   onCropDone: () => void;
   onResetCrop: () => void;
   onDetectDust: () => void;
+  onReviewDust: (inspect?: boolean) => void;
   onDustBrushActiveChange: (active: boolean) => void;
   onSelectedDustMarkIdChange: (markId: string | null) => void;
   onDustBrushInteractionStart: () => void;
@@ -414,14 +430,22 @@ export function AppShell({
   frameExportProgress,
   onExportFramesInScope,
   onCancelFrameExport,
+  failedFrames,
+  onRetryFailedFrames,
   onReset,
   onOpenInEditor,
   onDownload,
   onFileChange,
+  previousSessions,
+  onRestoreSession,
+  onForgetSession,
   onRecentImport,
   onReorderTabs,
   onSyncRollSettings,
   onApplyRollFilmBase,
+  onMatchRoll,
+  onSetRollReference,
+  onUndoRollMatch,
   onRemoveFromRoll,
   onOpenRollInfo,
   defaultExportOptions,
@@ -437,6 +461,7 @@ export function AppShell({
   onLevelAngleChange,
   onToggleFilmBasePicker,
   onReanalyzeFilmBase,
+  onToggleConversionUpdate,
   isReanalyzingFilmBase,
   onExportClick,
   onQuickExport,
@@ -449,6 +474,7 @@ export function AppShell({
   onCropDone,
   onResetCrop,
   onDetectDust,
+  onReviewDust,
   onDustBrushActiveChange,
   onSelectedDustMarkIdChange,
   onDustBrushInteractionStart,
@@ -672,9 +698,12 @@ export function AppShell({
                     isPickingFilmBase={isPickingFilmBase}
                     isReanalyzingFilmBase={isReanalyzingFilmBase}
                     estimatedFilmBase={documentState?.estimatedFilmBase ?? null}
+                    isRollMatched={Boolean(documentState?.rollMatch)}
                     filmBaseSampleSource={documentState?.settings.filmBaseSampleSource ?? null}
                     onTogglePicker={onToggleFilmBasePicker}
                     onReanalyzeFilmBase={onReanalyzeFilmBase}
+                    conversionUpdateState={documentState?.conversionUpdate?.active ?? null}
+                    onToggleConversionUpdate={onToggleConversionUpdate}
                     onExport={onExportClick}
                     onQuickExport={onQuickExport}
                     onSaveQuickExportPreset={onSaveQuickExportPreset}
@@ -685,6 +714,8 @@ export function AppShell({
                     frameExportProgress={frameExportProgress}
                     onExportFrames={onExportFramesInScope}
                     onCancelFrameExport={onCancelFrameExport}
+                    failedFrames={failedFrames}
+                    onRetryFailedFrames={onRetryFailedFrames}
                     isExporting={isExporting}
                     contentScrollTop={activeTab?.sidebarScrollTop ?? 0}
                     onContentScrollTopChange={onSidebarScrollTopChange}
@@ -696,6 +727,7 @@ export function AppShell({
                     onResetCrop={onResetCrop}
                     onDustRemovalChange={onDustRemovalChange}
                     onDetectDust={onDetectDust}
+                    onReviewDust={onReviewDust}
                     isDetectingDust={isDetectingDust}
                     dustBrushActive={dustBrushActive}
                     onDustBrushActiveChange={onDustBrushActiveChange}
@@ -714,8 +746,8 @@ export function AppShell({
 
         <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-zinc-900/30">
           <header className="z-20 flex h-14 shrink-0 items-center justify-between gap-4 border-b border-zinc-800 bg-zinc-950/50 px-4 backdrop-blur-xl">
-            <div className="flex min-w-0 flex-1 items-center gap-4">
-              <h1 className="ml-2 text-sm font-bold tracking-tight text-zinc-100">
+            <div className="flex min-w-0 flex-1 items-center gap-4 overflow-hidden">
+              <h1 className="ml-2 shrink-0 text-sm font-bold tracking-tight text-zinc-100">
                 Dark<span className="font-medium text-zinc-500">Slide</span>
               </h1>
               {documentState && (
@@ -784,7 +816,7 @@ export function AppShell({
                   <button
                     onClick={onDownload}
                     disabled={Boolean(isExporting)}
-                    className={`${HEADER_BUTTON} border-zinc-100 bg-zinc-100 text-zinc-950 shadow-lg shadow-black/20 hover:bg-white disabled:opacity-50`}
+                    className={`${PRIMARY_BUTTON} ${HEADER_SIZE}`}
                     aria-busy={isExporting}
                   >
                     {isExporting ? <Loader2 size={16} className="shrink-0 animate-spin" /> : <Download size={16} className="shrink-0" />}
@@ -842,7 +874,7 @@ export function AppShell({
             <div
               data-testid="image-drop-zone"
               ref={viewportRef}
-              className={`relative flex flex-1 items-center justify-center overflow-hidden ${documentState ? 'px-4 pb-3 pt-4' : 'p-8'} ${isDragActive ? 'bg-zinc-900/60' : ''}`}
+              className={`relative flex flex-1 items-center justify-center ${documentState ? 'overflow-hidden px-4 pb-3 pt-4' : 'overflow-y-auto p-8'} ${isDragActive ? 'bg-zinc-900/60' : ''}`}
               onDragOver={(event) => {
                 event.preventDefault();
                 onSetIsDragActive(true);
@@ -865,10 +897,10 @@ export function AppShell({
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
                     exit={{ opacity: 0 }}
-                    className="pointer-events-none absolute inset-4 z-40 flex items-center justify-center rounded-3xl border-2 border-dashed border-zinc-500/70 bg-zinc-950/70 backdrop-blur-sm"
+                    className="pointer-events-none absolute inset-4 z-40 flex items-center justify-center rounded-3xl border-2 border-dashed border-accent-400/60 bg-zinc-950/70 backdrop-blur-sm"
                   >
                     <div className="flex flex-col items-center gap-3 text-center">
-                      <Upload size={34} className="text-zinc-300" />
+                      <Upload size={34} className="drop-hint text-accent-300" />
                       <p className="text-base font-semibold text-zinc-100">Drop files to import</p>
                       <p className="text-xs text-zinc-400">TIFF, JPEG, PNG, WebP, or desktop RAW files</p>
                     </div>
@@ -882,28 +914,29 @@ export function AppShell({
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
                     exit={{ opacity: 0, scale: 0.95 }}
-                    className="flex max-w-md flex-col items-center text-center"
+                    className="my-auto flex max-w-md flex-col items-center text-center"
                   >
-                    <div className="mb-6 flex h-20 w-20 items-center justify-center rounded-3xl border border-zinc-800 bg-zinc-900 shadow-2xl">
-                      <ImageIcon size={32} className="text-zinc-600" />
+                    <div className="mb-9">
+                      <FilmStripArt />
                     </div>
                     <h2 className="mb-3 text-2xl font-semibold tracking-tight text-zinc-200">Drop your negatives here</h2>
-                    <p className="mb-8 text-sm leading-relaxed text-zinc-500">Import TIFF, JPEG, or PNG scans, plus RAW files in the desktop app.</p>
+                    <p className="mb-8 text-sm text-balance leading-relaxed text-zinc-500">Import TIFF, JPEG, or PNG scans, plus RAW files in the desktop app.</p>
                     <div className="flex items-center gap-2.5">
                       <button
                         onClick={() => void onOpenImage()}
-                        className="rounded-2xl bg-zinc-100 px-8 py-3 font-semibold text-zinc-950 shadow-xl shadow-black/40 transition-all hover:bg-white"
+                        className={`${PRIMARY_BUTTON} rounded-2xl px-8 py-3`}
                       >
                         Select Files
                       </button>
                       <button
                         onClick={() => void onOpenFolder()}
-                        className="flex items-center gap-2 rounded-2xl border border-zinc-700/70 bg-zinc-900 px-6 py-3 font-semibold text-zinc-200 transition-all hover:border-zinc-600 hover:bg-zinc-800"
+                        className="flex items-center gap-2 rounded-2xl border border-zinc-700/70 bg-zinc-900 px-6 py-3 font-semibold text-zinc-200 transition-[color,background-color,border-color,transform] duration-150 hover:border-zinc-600 hover:bg-zinc-800 active:scale-[0.98]"
                       >
                         <FolderOpen size={17} />
                         Select Folder
                       </button>
                     </div>
+                    <PreviousSessions sessions={previousSessions} onRestore={onRestoreSession} onForget={onForgetSession} />
                     <RecentFilesList
                       onImport={(file, path, size) => void onRecentImport(file, path, size)}
                       onOpenPicker={() => void onOpenImage()}
@@ -1031,6 +1064,7 @@ export function AppShell({
                               marks={documentState.settings.dustRemoval.marks}
                               manualBrushRadiusPx={documentState.settings.dustRemoval.manualBrushRadius}
                               selectedMarkId={selectedDustMarkId}
+                              displayScale={effectiveZoom}
                               onSelectedMarkIdChange={onSelectedDustMarkIdChange}
                               onChange={onDustOverlayChange}
                               onInteractionStart={onDustBrushInteractionStart}
@@ -1089,27 +1123,13 @@ export function AppShell({
                 </div>
               )}
 
-              {overlayContent && (
-                <div className="absolute inset-0 z-20 flex items-center justify-center bg-zinc-950/55 backdrop-blur-sm">
-                  <div className="w-full max-w-md rounded-3xl border border-zinc-800 bg-zinc-950/95 px-6 py-5 shadow-2xl shadow-black/60">
-                    <div className="flex items-center gap-4">
-                      <Loader2 className="shrink-0 animate-spin text-zinc-200" size={30} />
-                      <div className="min-w-0">
-                        <p className="text-sm font-semibold text-zinc-100">{overlayContent.title}</p>
-                        <p className="mt-1 text-xs text-zinc-400">{overlayContent.detail}</p>
-                      </div>
-                    </div>
-                    <div className="mt-4 h-2 overflow-hidden rounded-full bg-zinc-800">
-                      <div className="h-full w-1/2 animate-pulse rounded-full bg-zinc-200" />
-                    </div>
-                  </div>
-                </div>
-              )}
+              {overlayContent && <ImportOverlay content={overlayContent} />}
 
               <div
                 data-testid="notification-stack"
-                className="pointer-events-none absolute inset-x-4 top-4 z-50 flex flex-col items-center gap-2"
+                className="pointer-events-none absolute right-6 top-6 z-[60] flex w-[22rem] max-w-[calc(100%-3rem)] flex-col gap-2"
               >
+                <ActivityCard />
                 <AnimatePresence initial={false}>
                   {transientNotice && (
                     <motion.div
@@ -1162,7 +1182,7 @@ export function AppShell({
                           suggestionNotice.onAction();
                           onSetSuggestionNotice(null);
                         }}
-                        className="shrink-0 rounded-md bg-zinc-100 px-2.5 py-1 text-xs font-semibold text-zinc-900 transition-colors hover:bg-white"
+                        className={`${PRIMARY_BUTTON} shrink-0 rounded-md px-2.5 py-1 text-xs`}
                       >
                         {suggestionNotice.actionLabel}
                       </button>
@@ -1177,6 +1197,7 @@ export function AppShell({
                     </motion.div>
                   )}
                 </AnimatePresence>
+                <ToastHost />
               </div>
             </div>
           </ErrorBoundary>
@@ -1200,6 +1221,9 @@ export function AppShell({
                 onClearSelection={onClearFilmstripSelection}
                 onSyncRollSettings={onSyncRollSettings}
                 onApplyRollFilmBase={onApplyRollFilmBase}
+                onMatchRoll={onMatchRoll}
+                onSetRollReference={onSetRollReference}
+                onUndoRollMatch={onUndoRollMatch}
                 onRemoveFromRoll={onRemoveFromRoll}
                 onOpenRollInfo={onOpenRollInfo}
                 collapsed={filmstripCollapsed}
@@ -1298,7 +1322,6 @@ export function AppShell({
         />}
         </Suspense>
       </ErrorBoundary>
-      <ToastHost />
     </div>
   );
 }

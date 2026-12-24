@@ -17,6 +17,11 @@ function removeModal(token: symbol) {
   }
 }
 
+/** Whether a dialog has the keyboard. Checked when a key arrives, so it needs no render. */
+export function isModalOpen() {
+  return modalStack.length > 0;
+}
+
 function isTopmost(token: symbol) {
   return modalStack[modalStack.length - 1] === token;
 }

@@ -1,3 +1,4 @@
+import { beginExportActivity } from './exportActivity';
 import { normalizeRawIpcBuffer } from './rawImport';
 import {
   AutoAnalyzeRequest,
@@ -8,20 +9,22 @@ import {
   ContactSheetRequest,
   ContactSheetResult,
   ConversionAnalysisRequest,
+  ConversionAnalysis,
   ConversionAnalysisResult,
   ConversionParametersDebug,
   ConversionSettings,
-  CubeLut,
   DecodeRequest,
   DensityBalance,
   DecodedImage,
   DetectedFrame,
+  DustCropsRequest,
+  DustCropsResult,
+  DustDetectRequest,
   DustMark,
   ExportRequest,
   ExportResult,
   FilmBaseSample,
   FilmBaseEstimate,
-  FilmProfileType,
   HistogramData,
   HistogramMode,
   InputProfileSpec,
@@ -51,8 +54,14 @@ import { getBlobUrlDiagnostics } from './blobUrlTracker';
 import { convertImageDataColorProfile, getInputProfileLabel, getPreferredPreviewDisplayProfile } from './colorProfiles';
 import { WebGPUPipeline } from './gpu/WebGPUPipeline';
 import { finalizeExportBlob } from './imageMetadata';
-import { WorkerMessage, WorkerRequest, WorkerResponse } from './workerProtocol';
-import { encodeExportRaster } from './exportEncoder';
+import { isDesktopShell } from './fileBridge';
+import { readBlobBytes } from './binaryEncoding';
+import type { NativeDustPlan } from './nativeAnalysis';
+import { answerNativeRead, findDustNatively, invokeWithProgress, readOverviewNatively } from './nativeEngine';
+import { NativeExportFile, type NativeExportPlan, packNativeExport } from './nativeExport';
+import { partOf, type ProgressReport, withActivity } from './activityStore';
+import { ContactSheetCellRequest, ContactSheetCellResult, WorkerMessage, WorkerProgress, WorkerRequest, WorkerResponse } from './workerProtocol';
+import type { EncodedExport } from './exportEncoder';
 
 type ImageWorkerClientOptions = {
   gpuEnabled?: boolean;
@@ -61,10 +70,16 @@ type ImageWorkerClientOptions = {
   onExportStateChange?: (isExporting: boolean) => void;
 };
 
+// Everything large in a decode request moves to the worker instead of being copied.
+function decodeTransfer({ buffer, highDepthRawBuffer, rawOverview }: DecodeRequest): Transferable[] {
+  return [buffer, highDepthRawBuffer, rawOverview?.buffer].filter((part) => part !== undefined);
+}
+
 type PendingResolver = {
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
   timeoutId: number | null;
+  progress: (progress: WorkerProgress['progress']) => void;
 };
 
 type CachedDecodeRequest = {
@@ -74,13 +89,41 @@ type CachedDecodeRequest = {
   estimatedDensityBalance: DensityBalance | null;
   workerEpoch: number;
   evictionTimeout: number | null;
+  /** Reads the original file again. Without it, only a copy of the file helps. */
+  readAgain?: () => Promise<ArrayBuffer>;
+  width: number;
+  height: number;
+  /** The worker has let go of the pixels; everything measured is still known here. */
+  asleep: boolean;
 };
+
+/** Someone who needs a document's pixels, now or once they are loaded again. */
+type DocumentUser = { preview: boolean; cancelled: boolean };
 
 type DocumentCalibration = {
   estimatedFilmBaseSample: FilmBaseSample | null;
   estimatedFilmBase: FilmBaseEstimate | null;
   estimatedDensityBalance: DensityBalance | null;
 };
+
+/** The part of a contact sheet request that one frame needs. */
+function getContactSheetCell(sheet: ContactSheetRequest, index: number): ContactSheetCellRequest {
+  return {
+    documentId: sheet.cells[index].documentId,
+    cellMaxDimension: sheet.cellMaxDimension,
+    outputProfileId: sheet.exportOptions.outputProfileId,
+    settings: sheet.settingsPerCell[index],
+    profile: sheet.profilePerCell[index],
+    colorManagement: sheet.colorManagementPerCell[index],
+    labStyleToneCurve: sheet.labStyleToneCurvePerCell?.[index],
+    labStyleChannelCurves: sheet.labStyleChannelCurvesPerCell?.[index],
+    labTonalCharacterOverride: sheet.labTonalCharacterOverridePerCell?.[index],
+    labSaturationBias: sheet.labSaturationBiasPerCell?.[index],
+    labTemperatureBias: sheet.labTemperatureBiasPerCell?.[index],
+    flareFloor: sheet.flareFloorPerCell?.[index],
+    lightSourceBias: sheet.lightSourceBiasPerCell?.[index],
+  };
+}
 
 const MISSING_DOCUMENT_MESSAGE = 'The image document is no longer available.';
 const DECODE_CACHE_TTL_MS = 60_000;
@@ -98,9 +141,15 @@ const WORKER_REQUEST_TIMEOUT_MS: Record<WorkerRequest['type'], number> = {
   'conversion-analysis': 10_000,
   'detect-frame': 10_000,
   'compute-flare': 10_000,
+  'legacy-analysis': 10_000,
   'dust-detect': 10_000,
+  'dust-crops': 10_000,
+  'native-export-plan': 10_000,
+  'native-dust-plan': 10_000,
   export: 30_000,
+  'encode-image': 30_000,
   'contact-sheet': 30_000,
+  'contact-sheet-cell': 10_000,
   diagnostics: 5_000,
   dispose: 5_000,
   'evict-previews': 5_000,
@@ -109,13 +158,13 @@ const WORKER_REQUEST_TIMEOUT_MS: Record<WorkerRequest['type'], number> = {
 // The worker is single-threaded and processes messages in order, so anything
 // posted while one of these is running is starved rather than stuck. Their own
 // timeouts stay fatal — they remain the liveness check while they run.
-const BLOCKING_REQUEST_TYPES = new Set<WorkerRequest['type']>(['export', 'contact-sheet']);
+const BLOCKING_REQUEST_TYPES = new Set<WorkerRequest['type']>(['export', 'encode-image', 'contact-sheet']);
 
 // Cancellation, memory eviction and diagnostics are advisory: callers already
 // ignore their failures. They queue behind whatever render is running, so a
 // late reply must never take the worker down with every other job riding on
 // it (a queued evict-previews used to restart the worker mid-session).
-const NON_FATAL_TIMEOUT_REQUEST_TYPES = new Set<WorkerRequest['type']>(['cancel-job', 'evict-previews', 'diagnostics']);
+const NON_FATAL_TIMEOUT_REQUEST_TYPES = new Set<WorkerRequest['type']>(['cancel-job', 'evict-previews', 'diagnostics', 'dispose']);
 
 function trimTileImageData(tile: ReadTileResult) {
   const { imageData, haloLeft, haloTop, haloRight, haloBottom } = tile;
@@ -280,7 +329,26 @@ export class ImageWorkerClient {
 
   private cameraColorMatrices = new Map<string, ColorMatrix>();
 
+  // Documents whose 16-bit source lives in the worker. Kept for the document's
+  // lifetime, so a 16-bit export survives eviction of the decode cache.
+  private highDepthDocuments = new Set<string>();
+
   private documentRecovery = new Map<string, Promise<void>>();
+
+  // Full-size pixels take about 300 MB per frame, so only the frames used last
+  // keep them. The others sleep and read their file again when needed.
+  private documentUsers = new Map<string, Set<DocumentUser>>();
+
+  private lastUsed = new Map<string, number>();
+
+  private useCount = 0;
+
+  private maxAwakeDocuments: number | null = null;
+
+  private keepAwakeDocumentId: string | null = null;
+
+  // One file is read at a time, however fast frames are clicked through.
+  private wakeQueue: Promise<unknown> = Promise.resolve();
 
   private isTerminated = false;
 
@@ -391,13 +459,21 @@ export class ImageWorkerClient {
     this.workerEpoch += 1;
     const worker = new Worker(new URL('./imageWorker.ts', import.meta.url), { type: 'module' });
 
-    worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+    worker.onmessage = (event: MessageEvent<WorkerResponse | WorkerProgress | Parameters<typeof answerNativeRead>[0]>) => {
+      if ('nativeRead' in event.data) {
+        void answerNativeRead(event.data);
+        return;
+      }
       const response = event.data;
       if (response.epoch !== undefined && response.epoch !== this.workerEpoch) {
         return;
       }
       const entry = this.pending.get(response.id);
       if (!entry) return;
+      if ('progress' in response) {
+        entry.progress(response.progress);
+        return;
+      }
       this.pending.delete(response.id);
       if (entry.timeoutId !== null) {
         window.clearTimeout(entry.timeoutId);
@@ -468,6 +544,7 @@ export class ImageWorkerClient {
     type: WorkerRequest['type'],
     payload: WorkerRequest['payload'],
     transfer: Transferable[] = [],
+    onProgress?: ProgressReport,
   ) {
     if (!this.worker) {
       return Promise.reject<T>(new FatalImageWorkerError('The image worker is unavailable.'));
@@ -535,6 +612,15 @@ export class ImageWorkerClient {
         resolve: (value) => resolve(value as T),
         reject,
         timeoutId,
+        progress: ({ step, fraction }) => {
+          // Work that still reports is slow, not stuck: its deadline restarts.
+          const entry = this.pending.get(id);
+          if (entry?.timeoutId != null) {
+            window.clearTimeout(entry.timeoutId);
+            entry.timeoutId = window.setTimeout(handleTimeout, timeoutMs);
+          }
+          onProgress?.(step, fraction);
+        },
       });
 
       try {
@@ -573,7 +659,7 @@ export class ImageWorkerClient {
       return;
     }
 
-    if (cached.payload.nativeRawPath) return;
+    if (this.canReadAgain(cached)) return;
 
     if (cached.evictionTimeout !== null) {
       window.clearTimeout(cached.evictionTimeout);
@@ -587,17 +673,22 @@ export class ImageWorkerClient {
     }, DECODE_CACHE_TTL_MS);
   }
 
-  private cloneDecodeRequest(payload: DecodeRequest): DecodeRequest {
+  private canReadAgain(cached: Pick<CachedDecodeRequest, 'payload' | 'readAgain'>) {
+    return Boolean(cached.payload.nativeRawPath || cached.readAgain);
+  }
+
+  private cloneDecodeRequest(payload: DecodeRequest, readAgain?: () => Promise<ArrayBuffer>): DecodeRequest {
     return {
       ...payload,
-      // Native RAWs can be reopened after a worker restart. Retain only the
-      // path and the exact correction snapshot instead of a full pixel copy.
-      buffer: payload.nativeRawPath ? new ArrayBuffer(0) : payload.buffer.slice(0),
+      // Files that can be read again are not copied. For a RAW, the path and
+      // the exact correction snapshot are enough.
+      buffer: payload.nativeRawPath || readAgain ? new ArrayBuffer(0) : payload.buffer.slice(0),
       // The RAW high-depth buffer can be hundreds of MB. It is transferred to
       // the worker and intentionally not retained in the main-thread recovery
       // cache; after a worker restart the document can recover the preview path
       // and 16-bit export will gracefully fall back until the file is reopened.
       highDepthRawBuffer: undefined,
+      rawOverview: undefined,
       rawDimensions: payload.rawDimensions ? { ...payload.rawDimensions } : undefined,
       precomputedFilmBaseSample: payload.precomputedFilmBaseSample ? { ...payload.precomputedFilmBaseSample } : payload.precomputedFilmBaseSample,
       precomputedFilmBase: payload.precomputedFilmBase
@@ -611,52 +702,163 @@ export class ImageWorkerClient {
     return message.includes(MISSING_DOCUMENT_MESSAGE);
   }
 
-  private async recoverDocument(documentId: string) {
-    const cached = this.decodeCache.get(documentId);
-    if (!cached) {
-      throw new Error(MISSING_DOCUMENT_MESSAGE);
-    }
-
-    const existingRecovery = this.documentRecovery.get(documentId);
-    if (existingRecovery) {
-      await existingRecovery;
-      return;
-    }
-
-    const recovery = (async () => {
-      const recoveryPayload = this.cloneDecodeRequest(cached.payload);
-      if (recoveryPayload.nativeRawPath) {
-        const { invoke } = await import('@tauri-apps/api/core');
-        recoveryPayload.buffer = normalizeRawIpcBuffer(await invoke<unknown>('decode_raw_binary', { path: recoveryPayload.nativeRawPath }));
-      }
-      return this.request<DecodedImage>('decode', recoveryPayload, [recoveryPayload.buffer]);
-    })()
-      .then(() => {
-        this.decodeCache.set(documentId, {
-          payload: cached.payload,
-          estimatedFilmBaseSample: cached.estimatedFilmBaseSample,
-          estimatedFilmBase: cached.estimatedFilmBase,
-          estimatedDensityBalance: cached.estimatedDensityBalance,
-          workerEpoch: this.workerEpoch,
-          evictionTimeout: null,
-        });
-        this.scheduleDecodeCacheEviction(documentId);
-      })
-      .finally(() => {
-        this.documentRecovery.delete(documentId);
-      });
-
-    this.documentRecovery.set(documentId, recovery);
-    await recovery;
+  private storeRecoveredDocument(documentId: string, cached: CachedDecodeRequest) {
+    this.decodeCache.set(documentId, {
+      ...cached,
+      workerEpoch: this.workerEpoch,
+      evictionTimeout: null,
+      asleep: false,
+    });
+    this.scheduleDecodeCacheEviction(documentId);
   }
 
-  private async ensureDocumentLoaded(documentId: string) {
-    const cached = this.decodeCache.get(documentId);
-    if (!cached || cached.workerEpoch === this.workerEpoch) {
-      return;
+  private async readSourceAgain(cached: CachedDecodeRequest): Promise<DecodeRequest> {
+    const payload = this.cloneDecodeRequest(cached.payload, cached.readAgain);
+    if (!this.canReadAgain(cached)) return payload;
+    try {
+      if (payload.nativeRawPath) {
+        const { invoke } = await import('@tauri-apps/api/core');
+        payload.buffer = normalizeRawIpcBuffer(await invoke<unknown>('decode_raw_binary', { path: payload.nativeRawPath, recover: true }));
+        payload.rawOverview = await readOverviewNatively(payload.nativeRawPath, payload.buffer, payload.rawFlatField ?? null, 2048);
+      } else {
+        payload.buffer = await cached.readAgain!();
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`${payload.fileName} can no longer be read. Your edits are kept. Check that the file is still in its place, then select the frame again. (${reason})`);
     }
+    return payload;
+  }
 
-    await this.recoverDocument(documentId);
+  private async loadDocumentAgain(documentId: string, cached: CachedDecodeRequest, report: ProgressReport) {
+    const payload = await this.readSourceAgain(cached);
+    // A native wake has already checked file identity. Reuse its calibration
+    // and rebuild the 4096 display level only if the viewport asks for it.
+    const known = this.documentCalibration.get(documentId);
+    if (payload.rawOverview && known?.estimatedFilmBase) {
+      payload.rawCalibration = { estimatedFilmBase: known.estimatedFilmBase, estimatedDensityBalance: known.estimatedDensityBalance };
+    }
+    // Closed while its file was being read.
+    if (this.decodeCache.get(documentId) !== cached) throw new Error(MISSING_DOCUMENT_MESSAGE);
+    const decoded = await this.request<DecodedImage>('decode', payload, decodeTransfer(payload), report);
+    if (this.decodeCache.get(documentId) !== cached) {
+      await this.request('dispose', { documentId }).catch(() => undefined);
+      throw new Error(MISSING_DOCUMENT_MESSAGE);
+    }
+    if (cached.width && (decoded.metadata.width !== cached.width || decoded.metadata.height !== cached.height)) {
+      await this.request('dispose', { documentId }).catch(() => undefined);
+      throw new Error(`${payload.fileName} has changed since it was opened. Close the frame and open the file again.`);
+    }
+    // The new decode measured the scan again. Put back the film base that was
+    // in use, which a re-analysis or a reopened edit may have set.
+    const calibration = this.documentCalibration.get(documentId);
+    if (calibration?.estimatedFilmBase) {
+      await this.request('apply-film-base-estimate', {
+        documentId,
+        estimatedFilmBase: calibration.estimatedFilmBase,
+        estimatedDensityBalance: calibration.estimatedDensityBalance,
+      });
+    }
+    this.storeRecoveredDocument(documentId, cached);
+  }
+
+  private recoverDocument(documentId: string, onProgress?: ProgressReport): Promise<void> {
+    const existingRecovery = this.documentRecovery.get(documentId);
+    if (existingRecovery) return existingRecovery;
+
+    const cached = this.decodeCache.get(documentId);
+    if (!cached) return Promise.reject(new Error(MISSING_DOCUMENT_MESSAGE));
+
+    const recovery = this.wakeQueue.then(() => {
+      // Everyone who wanted it has moved on to another frame.
+      const users = Array.from(this.documentUsers.get(documentId) ?? []);
+      if (users.length > 0 && users.every((user) => user.cancelled)) {
+        throw new Error('JOB_CANCELLED: The frame is no longer shown.');
+      }
+      if (this.decodeCache.get(documentId) !== cached) throw new Error(MISSING_DOCUMENT_MESSAGE);
+      return onProgress
+        ? this.loadDocumentAgain(documentId, cached, onProgress)
+        : withActivity('load', `Loading ${cached.payload.fileName}`, 'Reading the scan again', (report) => (
+          this.loadDocumentAgain(documentId, cached, report)
+        ));
+    }).finally(() => {
+      if (this.documentRecovery.get(documentId) === recovery) this.documentRecovery.delete(documentId);
+    });
+    this.wakeQueue = recovery.catch(() => undefined);
+    this.documentRecovery.set(documentId, recovery);
+    return recovery;
+  }
+
+  private isAwake(cached: CachedDecodeRequest) {
+    return !cached.asleep && cached.workerEpoch === this.workerEpoch;
+  }
+
+  /** Only request speculative work while the foreground is idle. */
+  async warmScan(path: string) {
+    if (!isDesktopShell() || this.isTerminated || this.pending.size || this.exportDepth || this.documentRecovery.size) return;
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('warm_scan', { path });
+    } catch {
+      // A speculative read must never interrupt the current frame.
+    }
+  }
+
+  warmNeighbour(documentId: string) {
+    const path = this.decodeCache.get(documentId)?.payload.nativeRawPath;
+    if (path && this.isAsleep(documentId)) void this.warmScan(path);
+  }
+
+  isAsleep(documentId: string) {
+    const cached = this.decodeCache.get(documentId);
+    return Boolean(cached && !this.isAwake(cached));
+  }
+
+  private async ensureDocumentLoaded(documentId: string, onProgress?: ProgressReport) {
+    if (this.isAsleep(documentId)) await this.recoverDocument(documentId, onProgress);
+  }
+
+  /** Runs work on a document's pixels: wakes it first, and keeps it awake meanwhile. */
+  private async withDocument<T>(
+    documentId: string,
+    work: () => Promise<T>,
+    { preview = false, onProgress }: { preview?: boolean; onProgress?: ProgressReport } = {},
+  ): Promise<T> {
+    const user: DocumentUser = { preview, cancelled: false };
+    const users = this.documentUsers.get(documentId) ?? new Set();
+    this.documentUsers.set(documentId, users.add(user));
+    this.markUsed(documentId);
+    try {
+      await this.ensureDocumentLoaded(documentId, onProgress);
+      return await work();
+    } finally {
+      users.delete(user);
+      if (users.size === 0 && this.documentUsers.get(documentId) === users) this.documentUsers.delete(documentId);
+      this.sleepExtraDocuments();
+    }
+  }
+
+  private markUsed(documentId: string) {
+    this.useCount += 1;
+    this.lastUsed.set(documentId, this.useCount);
+  }
+
+  private sleepExtraDocuments() {
+    if (this.maxAwakeDocuments === null) return;
+    const rank = (documentId: string) => (
+      documentId === this.keepAwakeDocumentId ? Infinity : this.lastUsed.get(documentId) ?? 0
+    );
+    Array.from(this.decodeCache.entries())
+      .filter(([, cached]) => this.canReadAgain(cached) && this.isAwake(cached))
+      .map(([documentId]) => documentId)
+      .sort((left, right) => rank(right) - rank(left))
+      .slice(this.maxAwakeDocuments)
+      .filter((documentId) => !this.documentUsers.has(documentId) && !this.documentRecovery.has(documentId))
+      .forEach((documentId) => {
+        this.decodeCache.get(documentId)!.asleep = true;
+        this.activePreviewJobIds.delete(documentId);
+        void this.request('dispose', { documentId, asleep: true }).catch(() => undefined);
+      });
   }
 
   private async requestWithDocumentRecovery<T>(
@@ -920,6 +1122,9 @@ export class ImageWorkerClient {
   }
 
   async cancelActivePreviewRender(documentId: string) {
+    this.documentUsers.get(documentId)?.forEach((user) => {
+      if (user.preview) user.cancelled = true;
+    });
     const jobId = this.activePreviewJobIds.get(documentId) ?? null;
     await this.cancelTileJob(documentId, jobId, true);
     if (jobId) {
@@ -931,8 +1136,8 @@ export class ImageWorkerClient {
     return `${documentId}:${revision}:${sourceKind}`;
   }
 
-  private async prepareTileJob(payload: PrepareTileJobRequest) {
-    return this.request<PreparedTileJobResult>('prepare-tile-job', payload);
+  private async prepareTileJob(payload: PrepareTileJobRequest, onProgress?: ProgressReport) {
+    return this.request<PreparedTileJobResult>('prepare-tile-job', payload, [], onProgress);
   }
 
   private async readTile(payload: ReadTileRequest) {
@@ -1028,6 +1233,7 @@ export class ImageWorkerClient {
     flareFloor?: RenderRequest['flareFloor'],
     lightSourceBias?: RenderRequest['lightSourceBias'],
     cubeLut?: RenderRequest['cubeLut'],
+    onProgress?: (fraction: number) => void,
   ) {
     const imageData = new ImageData(
       new Uint8ClampedArray(prepared.width * prepared.height * 4),
@@ -1038,7 +1244,8 @@ export class ImageWorkerClient {
     const tiles = buildTileRects(prepared.width, prepared.height, prepared.tileSize);
     const useGPU = comparisonMode === 'processed';
 
-    for (const tile of tiles) {
+    for (const [index, tile] of tiles.entries()) {
+      onProgress?.(index / tiles.length);
       const rawTile = await this.readTile({
         documentId: prepared.documentId,
         jobId: prepared.jobId,
@@ -1051,28 +1258,30 @@ export class ImageWorkerClient {
       const tileImage = useGPU && this.gpuPipeline
         ? await this.gpuPipeline.processTile(
           rawTile,
-          settings,
-          isColor,
-          comparisonMode,
-          maskTuning,
-          colorMatrix,
-          tonalCharacter,
-          labStyleToneCurve,
-          labStyleChannelCurves,
-          labTonalCharacterOverride,
-          labSaturationBias,
-          labTemperatureBias,
-          highlightDensityEstimate,
-          inputProfileId,
-          outputProfileId,
-          profileId ?? null,
-          filmType,
-          estimatedFilmBaseSample,
-          estimatedDensityBalance,
-          residualBaseOffset ?? null,
-          flareFloor,
-          lightSourceBias,
-          cubeLut ?? null,
+          {
+            settings,
+            isColor,
+            comparisonMode,
+            maskTuning,
+            colorMatrix,
+            tonalCharacter,
+            labStyleToneCurve,
+            labStyleChannelCurves,
+            labTonalCharacterOverride,
+            labSaturationBias,
+            labTemperatureBias,
+            highlightDensityEstimate,
+            inputProfileId,
+            outputProfileId,
+            profileId: profileId ?? null,
+            filmType,
+            estimatedFilmBaseSample,
+            estimatedDensityBalance,
+            residualBaseOffset: residualBaseOffset ?? null,
+            flareFloor,
+            lightSourceBias,
+            cubeLut: cubeLut ?? null,
+          },
         )
         : trimTileImageData(rawTile);
 
@@ -1133,28 +1342,30 @@ export class ImageWorkerClient {
       const gpuStartedAt = performance.now();
       const processedImage = await this.gpuPipeline.processPreviewImage(
         rawPreview.imageData,
-        settings,
-        isColor,
-        comparisonMode,
-        maskTuning,
-        colorMatrix,
-        tonalCharacter,
-        labStyleToneCurve,
-        labStyleChannelCurves,
-        labTonalCharacterOverride,
-        labSaturationBias,
-        labTemperatureBias,
-        highlightDensityEstimate,
-        inputProfileId,
-        outputProfileId,
-        profileId ?? null,
-        filmType,
-        estimatedFilmBaseSample,
-        estimatedDensityBalance,
-        previewResidualBaseOffset,
-        flareFloor,
-        lightSourceBias,
-        cubeLut ?? null,
+        {
+          settings,
+          isColor,
+          comparisonMode,
+          maskTuning,
+          colorMatrix,
+          tonalCharacter,
+          labStyleToneCurve,
+          labStyleChannelCurves,
+          labTonalCharacterOverride,
+          labSaturationBias,
+          labTemperatureBias,
+          highlightDensityEstimate,
+          inputProfileId,
+          outputProfileId,
+          profileId: profileId ?? null,
+          filmType,
+          estimatedFilmBaseSample,
+          estimatedDensityBalance,
+          residualBaseOffset: previewResidualBaseOffset,
+          flareFloor,
+          lightSourceBias,
+          cubeLut: cubeLut ?? null,
+        },
         prepared.sourceKey ? `${this.workerEpoch}|${prepared.sourceKey}` : undefined,
       );
       phaseTimings.gpuProcessReadbackMs = Math.round(performance.now() - gpuStartedAt);
@@ -1217,11 +1428,9 @@ export class ImageWorkerClient {
     };
   }
 
-  private async createBlobFromImageData(
-    imageData: ImageData,
-    options: ExportRequest['options'],
-  ) {
-    return encodeExportRaster(imageData, options);
+  // Compressing 24 million pixels here would freeze the interface.
+  private encodeImage(imageData: ImageData, options: ExportRequest['options']) {
+    return this.request<EncodedExport>('encode-image', { imageData, options }, [imageData.data.buffer]);
   }
 
   private markCpuWorkerBackend(sourceKind: TileSourceKind, fallbackReason: string | null = null, usedCpuFallback = false) {
@@ -1279,11 +1488,11 @@ export class ImageWorkerClient {
     return diagnostics;
   }
 
-  async decode(payload: DecodeRequest) {
+  /** `readAgain` reads the original file, so its pixels need not stay in memory. */
+  async decode(payload: DecodeRequest, onProgress?: ProgressReport, readAgain?: () => Promise<ArrayBuffer>) {
     this.cachedPreviewSource = null;
-    const cachedPayload = this.cloneDecodeRequest(payload);
-    const transfer = payload.highDepthRawBuffer ? [payload.buffer, payload.highDepthRawBuffer] : [payload.buffer];
-    const decoded = await this.request<DecodedImage>('decode', payload, transfer);
+    const cachedPayload = this.cloneDecodeRequest(payload, readAgain);
+    const decoded = await this.request<DecodedImage>('decode', payload, decodeTransfer(payload), onProgress);
     this.decodeCache.set(payload.documentId, {
       payload: cachedPayload,
       estimatedFilmBaseSample: decoded.estimatedFilmBaseSample ?? null,
@@ -1291,7 +1500,17 @@ export class ImageWorkerClient {
       estimatedDensityBalance: decoded.estimatedDensityBalance ?? null,
       workerEpoch: this.workerEpoch,
       evictionTimeout: null,
+      readAgain,
+      width: decoded.metadata?.width ?? 0,
+      height: decoded.metadata?.height ?? 0,
+      asleep: false,
     });
+    this.markUsed(payload.documentId);
+    if (decoded.metadata?.sourceBitDepth === 16) {
+      this.highDepthDocuments.add(payload.documentId);
+    } else {
+      this.highDepthDocuments.delete(payload.documentId);
+    }
     if (payload.cameraColorMatrix) {
       this.cameraColorMatrices.set(payload.documentId, payload.cameraColorMatrix);
     } else {
@@ -1303,6 +1522,7 @@ export class ImageWorkerClient {
       estimatedDensityBalance: decoded.estimatedDensityBalance ?? null,
     });
     this.scheduleDecodeCacheEviction(payload.documentId);
+    this.sleepExtraDocuments();
     return decoded;
   }
 
@@ -1316,8 +1536,11 @@ export class ImageWorkerClient {
   }
 
   async render(payload: RenderRequest) {
-    await this.ensureDocumentLoaded(payload.documentId);
-    return this.renderInternal(this.withCameraColorMatrix(payload), true);
+    return this.withDocument(
+      payload.documentId,
+      () => this.renderInternal(this.withCameraColorMatrix(payload), true),
+      { preview: !payload.background },
+    );
   }
 
   async preparePreviewBitmap(
@@ -1342,7 +1565,7 @@ export class ImageWorkerClient {
     const startedAt = performance.now();
     const result = await this.requestWithDocumentRecovery(
       payload.documentId,
-      () => this.request<RenderResult>('render', payload),
+      () => this.request<RenderResult>('render', isDesktopShell() ? { ...payload, nativePreview: true } : payload),
       allowRecovery,
     );
     const phaseTimings = createEmptyPhaseTimings();
@@ -1404,10 +1627,11 @@ export class ImageWorkerClient {
       ?? calibration?.estimatedFilmBaseSample
       ?? null;
     const estimatedDensityBalance = payload.estimatedDensityBalance ?? calibration?.estimatedDensityBalance ?? null;
-    await this.cancelTileJob(payload.documentId, activePreviewJobId, true);
-
-    const jobId = this.createJobId(payload.documentId, payload.revision, 'preview');
-    this.activePreviewJobIds.set(payload.documentId, jobId);
+    const jobId = this.createJobId(payload.documentId, payload.background ? 'background' : payload.revision, 'preview');
+    if (!payload.background) {
+      await this.cancelTileJob(payload.documentId, activePreviewJobId, true);
+      this.activePreviewJobIds.set(payload.documentId, jobId);
+    }
 
     if (payload.comparisonMode === 'processed') {
       if (!this.canAttemptGPU()) {
@@ -1682,90 +1906,121 @@ export class ImageWorkerClient {
   }
 
   async sampleFilmBase(payload: SampleRequest) {
-    await this.ensureDocumentLoaded(payload.documentId);
-    return this.requestWithDocumentRecovery(
+    return this.withDocument(payload.documentId, () => this.requestWithDocumentRecovery(
       payload.documentId,
       () => this.request<FilmBaseSample>('sample-film-base', payload),
       true,
-    );
+    ));
   }
 
   async reestimateFilmBase(payload: ReestimateFilmBaseRequest) {
-    await this.ensureDocumentLoaded(payload.documentId);
-    const result = await this.requestWithDocumentRecovery(
+    return this.withDocument(payload.documentId, () => this.requestWithDocumentRecovery(
       payload.documentId,
       () => this.request<ReestimateFilmBaseResult>('reestimate-film-base', payload),
       true,
-    );
-    return result;
+    ));
   }
 
-  async applyFilmBaseEstimate(payload: ApplyFilmBaseEstimateRequest) {
-    await this.ensureDocumentLoaded(payload.documentId);
-    const result = await this.requestWithDocumentRecovery(
-      payload.documentId,
-      () => this.request<ReestimateFilmBaseResult>('apply-film-base-estimate', payload),
-      true,
-    );
-    this.documentCalibration.set(payload.documentId, {
-      estimatedFilmBaseSample: result.estimatedFilmBaseSample,
-      estimatedFilmBase: result.estimatedFilmBase,
-      estimatedDensityBalance: result.estimatedDensityBalance,
+  async applyFilmBaseEstimate(payload: ApplyFilmBaseEstimateRequest): Promise<ReestimateFilmBaseResult> {
+    // A sleeping frame takes the new values when it wakes, so its file need
+    // not be read for this.
+    if (this.isAsleep(payload.documentId) && !this.documentRecovery.has(payload.documentId)) {
+      const calibration = {
+        estimatedFilmBaseSample: payload.estimatedFilmBase.sample,
+        estimatedFilmBase: payload.estimatedFilmBase,
+        estimatedDensityBalance: payload.estimatedDensityBalance,
+      };
+      this.documentCalibration.set(payload.documentId, calibration);
+      this.lastConversionAnalysis.delete(payload.documentId);
+      return { type: 'reestimate-film-base', ...calibration };
+    }
+    return this.withDocument(payload.documentId, async () => {
+      const result = await this.requestWithDocumentRecovery(
+        payload.documentId,
+        () => this.request<ReestimateFilmBaseResult>('apply-film-base-estimate', payload),
+        true,
+      );
+      this.documentCalibration.set(payload.documentId, {
+        estimatedFilmBaseSample: result.estimatedFilmBaseSample,
+        estimatedFilmBase: result.estimatedFilmBase,
+        estimatedDensityBalance: result.estimatedDensityBalance,
+      });
+      this.lastConversionAnalysis.delete(payload.documentId);
+      return result;
     });
-    this.lastConversionAnalysis.delete(payload.documentId);
-    return result;
   }
 
   async autoAnalyze(payload: AutoAnalyzeRequest) {
-    await this.ensureDocumentLoaded(payload.documentId);
-    return this.requestWithDocumentRecovery(
+    return this.withDocument(payload.documentId, () => this.requestWithDocumentRecovery(
       payload.documentId,
       () => this.request<AutoAnalyzeResult>('auto-analyze', this.withCameraColorMatrix(payload)),
       true,
-    );
+    ));
   }
 
   async detectFrame(documentId: string) {
-    await this.ensureDocumentLoaded(documentId);
-    return this.requestWithDocumentRecovery<DetectedFrame | null>(
+    return this.withDocument(documentId, () => this.requestWithDocumentRecovery<DetectedFrame | null>(
       documentId,
       () => this.request<DetectedFrame | null>('detect-frame', { documentId }),
       true,
-    );
+    ));
+  }
+
+  async legacyAnalysis(documentId: string) {
+    return this.withDocument(documentId, async () => {
+      const source = this.decodeCache.get(documentId)?.payload;
+      return this.requestWithDocumentRecovery<ConversionAnalysis | null>(
+        documentId,
+        async () => {
+          if (!source?.nativeRawPath) return this.request<ConversionAnalysis | null>('legacy-analysis', { documentId });
+          const { invoke } = await import('@tauri-apps/api/core');
+          const rawBuffer = normalizeRawIpcBuffer(await invoke<unknown>('decode_raw_binary', { path: source.nativeRawPath, classic: true }));
+          return this.request<ConversionAnalysis | null>('legacy-analysis', { documentId, rawBuffer, rawFlatField: source.rawFlatField }, [rawBuffer]);
+        },
+        true,
+      );
+    });
   }
 
   async computeFlare(documentId: string) {
-    await this.ensureDocumentLoaded(documentId);
-    return this.requestWithDocumentRecovery<[number, number, number]>(
+    return this.withDocument(documentId, () => this.requestWithDocumentRecovery<[number, number, number]>(
       documentId,
       () => this.request<[number, number, number]>('compute-flare', { documentId }),
       true,
-    );
+    ));
   }
 
-  async detectDust(payload: {
-    documentId: string;
-    settings: ConversionSettings;
-    isColor: boolean;
-    profileId?: string | null;
-    filmType?: FilmProfileType;
-    cubeLut?: CubeLut | null;
-    flareFloor?: [number, number, number] | null;
-    lightSourceBias?: [number, number, number];
-    sensitivity: number;
-    maxRadius: number;
-    mode: 'spots' | 'scratches' | 'both';
-  }): Promise<DustMark[]> {
-    await this.ensureDocumentLoaded(payload.documentId);
-    const result = await this.requestWithDocumentRecovery<{ type: 'dust-detect'; detectedMarks: DustMark[] }>(
+  async detectDust(payload: DustDetectRequest): Promise<DustMark[]> {
+    return withActivity('dust', 'Looking for dust and hairs', 'Searching the scan', (report) => this.detectDustWith(payload, report));
+  }
+
+  private async detectDustWith(payload: DustDetectRequest, report: ProgressReport): Promise<DustMark[]> {
+    return this.withDocument(payload.documentId, async () => {
+      const plan = isDesktopShell() && this.decodeCache.get(payload.documentId)?.payload.nativeRawPath
+        ? await this.requestWithDocumentRecovery(payload.documentId, () => this.request<NativeDustPlan | null>('native-dust-plan', payload), true)
+        : null;
+      const found = plan && await findDustNatively(plan, payload.settings, report);
+      if (found) return found;
+      const result = await this.requestWithDocumentRecovery<{ type: 'dust-detect'; detectedMarks: DustMark[] }>(
+        payload.documentId,
+        () => this.request<{ type: 'dust-detect'; detectedMarks: DustMark[] }>(
+          'dust-detect',
+          payload,
+          [],
+          report,
+        ),
+        true,
+      );
+      return result.detectedMarks;
+    }, { onProgress: report });
+  }
+
+  async dustCrops(payload: DustCropsRequest): Promise<DustCropsResult> {
+    return this.withDocument(payload.documentId, () => this.requestWithDocumentRecovery<DustCropsResult>(
       payload.documentId,
-      () => this.request<{ type: 'dust-detect'; detectedMarks: DustMark[] }>(
-        'dust-detect',
-        payload,
-      ),
+      () => this.request<DustCropsResult>('dust-crops', this.withCameraColorMatrix(payload)),
       true,
-    );
-    return result.detectedMarks;
+    ));
   }
 
   // Exports own the worker (and the GPU) for as long as they run. The app uses
@@ -1781,44 +2036,121 @@ export class ImageWorkerClient {
   }
 
   async export(payload: ExportRequest) {
+    const releaseActivity = await beginExportActivity();
     this.noteExportStateChange(1);
     try {
-      await this.ensureDocumentLoaded(payload.documentId);
-      const result = await this.exportInternal(this.withCameraColorMatrix(payload), true);
-      return finalizeExportBlob(result, payload.options, payload.sourceExif);
+      return await withActivity('export', `Exporting ${payload.options.filenameBase}`, 'Preparing the scan', async (report) => {
+        const result = await this.withDocument(
+          payload.documentId,
+          () => this.exportInternal(this.withCameraColorMatrix(payload), true, report),
+          { onProgress: (step) => report(step) },
+        );
+        report('Finishing the file', 0.98);
+        const { blob } = result;
+        if (blob instanceof NativeExportFile) return result;
+        return finalizeExportBlob({ ...result, blob }, payload.options, payload.sourceExif);
+      });
     } finally {
       this.noteExportStateChange(-1);
+      await releaseActivity();
     }
   }
 
-  async contactSheet(payload: ContactSheetRequest) {
+  async contactSheet(payload: ContactSheetRequest, onProgress?: ProgressReport) {
+    const releaseActivity = await beginExportActivity();
     this.noteExportStateChange(1);
     try {
-      for (const cell of payload.cells) {
-        await this.ensureDocumentLoaded(cell.documentId);
+      // Frame by frame, so a whole roll never has to be in memory at once.
+      const images: ImageData[] = [];
+      for (const [index, cell] of payload.cells.entries()) {
+        const report = partOf(onProgress, (index / payload.cells.length) * 0.9, ((index + 1) / payload.cells.length) * 0.9);
+        report(`Placing frame ${index + 1} of ${payload.cells.length}`);
+        const { imageData } = await this.withDocument(
+          cell.documentId,
+          () => this.requestWithDocumentRecovery(
+            cell.documentId,
+            () => this.request<ContactSheetCellResult>('contact-sheet-cell', getContactSheetCell(payload, index)),
+            true,
+          ),
+          { onProgress: () => report(`Loading frame ${index + 1} of ${payload.cells.length}`) },
+        );
+        images.push(imageData);
       }
-      const result = await this.request<ContactSheetResult>('contact-sheet', payload);
+      const result = await this.request<ContactSheetResult>('contact-sheet', {
+        columns: payload.columns,
+        cellMaxDimension: payload.cellMaxDimension,
+        margin: payload.margin,
+        backgroundColor: payload.backgroundColor,
+        showCaptions: payload.showCaptions,
+        captionFontSize: payload.captionFontSize,
+        exportOptions: payload.exportOptions,
+        labels: payload.cells.map((cell) => cell.label),
+        images,
+      }, images.map((image) => image.data.buffer), partOf(onProgress, 0.9, 1));
       return finalizeExportBlob(result, payload.exportOptions);
     } finally {
       this.noteExportStateChange(-1);
+      await releaseActivity();
     }
   }
 
-  private async exportInternal(payload: ExportRequest, allowRecovery: boolean): Promise<ExportResult> {
+  /**
+   * Lets the desktop engine make a 16-bit export from the RAW it decoded, on
+   * every core and without sending the pixels here. Null when it cannot; the
+   * worker then makes the same file.
+   */
+  private async exportNatively(payload: ExportRequest, allowRecovery: boolean, report: ProgressReport): Promise<ExportResult | null> {
+    const startedAt = performance.now();
+    const plan = await this.requestWithDocumentRecovery(
+      payload.documentId,
+      () => this.request<NativeExportPlan | null>('native-export-plan', payload),
+      allowRecovery,
+    );
+    if (!plan) return null;
+    try {
+      const id = crypto.randomUUID();
+      const head = await finalizeExportBlob(
+        { blob: new Blob([plan.head], { type: payload.options.format }), profileEmbedded: plan.profileEmbedded },
+        payload.options,
+        payload.sourceExif,
+      );
+      await invokeWithProgress('render_export', id, packNativeExport(id, plan, await readBlobBytes(head.blob)), report);
+      appendDiagnostic({
+        level: 'info',
+        code: 'NATIVE_EXPORT_COMPLETED',
+        message: payload.documentId,
+        context: { documentId: payload.documentId, jobDurationMs: Math.round(performance.now() - startedAt) },
+      });
+      return { blob: new NativeExportFile(id), filename: plan.filename, bitDepthDowngraded: false, profileEmbedded: plan.profileEmbedded };
+    } catch (error) {
+      appendDiagnostic({
+        level: 'info',
+        code: 'NATIVE_EXPORT_FALLBACK',
+        message: payload.documentId,
+        context: { documentId: payload.documentId, reason: error instanceof Error ? error.message : String(error) },
+      });
+      return null;
+    }
+  }
+
+  private async exportInternal(payload: ExportRequest, allowRecovery: boolean, report: ProgressReport): Promise<ExportResult> {
     const cachedDecode = this.decodeCache.get(payload.documentId);
     const calibration = this.documentCalibration.get(payload.documentId);
     // Prefer the confidence-carrying estimate so GPU-tiled export resolves the
     // same base as the worker analysis (matches the preview render path).
     const estimatedFilmBaseSample = calibration?.estimatedFilmBase ?? calibration?.estimatedFilmBaseSample ?? null;
     const estimatedDensityBalance = payload.estimatedDensityBalance ?? calibration?.estimatedDensityBalance ?? null;
-    const wantsHighDepthRawExport = (cachedDecode?.payload.mime === 'image/x-raw-rgba' || cachedDecode?.payload.mime === 'image/x-raw-ipc')
+    const wantsHighDepthExport = (this.highDepthDocuments.has(payload.documentId)
+      || cachedDecode?.payload.mime === 'image/x-raw-rgba' || cachedDecode?.payload.mime === 'image/x-raw-ipc')
       && payload.options.bitDepth === 16
       && (payload.options.format === 'image/tiff' || payload.options.format === 'image/png');
-    if (wantsHighDepthRawExport) {
+    if (wantsHighDepthExport) {
+      const native = isDesktopShell() ? await this.exportNatively(payload, allowRecovery, report) : null;
+      if (native) return native;
       this.markCpuWorkerBackend('source');
       return this.requestWithDocumentRecovery(
         payload.documentId,
-        () => this.request<ExportResult>('export', payload),
+        () => this.request<ExportResult<Blob>>('export', payload, [], report),
         allowRecovery,
       );
     }
@@ -1827,7 +2159,7 @@ export class ImageWorkerClient {
       this.markCpuWorkerBackend('source');
       return this.requestWithDocumentRecovery(
         payload.documentId,
-        () => this.request<ExportResult>('export', payload),
+        () => this.request<ExportResult<Blob>>('export', payload, [], report),
         allowRecovery,
       );
     }
@@ -1847,7 +2179,7 @@ export class ImageWorkerClient {
       });
       return this.requestWithDocumentRecovery(
         payload.documentId,
-        () => this.request<ExportResult>('export', payload),
+        () => this.request<ExportResult<Blob>>('export', payload, [], report),
         allowRecovery,
       );
     }
@@ -1874,7 +2206,7 @@ export class ImageWorkerClient {
         sourceKind: 'source',
         settings: payload.settings,
         comparisonMode: 'processed',
-      });
+      }, partOf(report, 0, 0.2));
       const assembled = await this.assembleTileJob(
         prepared,
         payload.settings,
@@ -1899,10 +2231,12 @@ export class ImageWorkerClient {
         payload.flareFloor,
         payload.lightSourceBias,
         payload.cubeLut ?? null,
+        (fraction) => partOf(report, 0.2, 0.4)('Converting the image', fraction),
       );
       await this.cancelTileJob(payload.documentId, jobId);
 
-      const encoded = await this.createBlobFromImageData(
+      report('Writing the file', 0.4);
+      const encoded = await this.encodeImage(
         assembled.imageData,
         payload.options,
       );
@@ -1964,13 +2298,14 @@ export class ImageWorkerClient {
         blob: encoded.blob,
         filename: `${sanitizeFilenameBase(payload.options.filenameBase)}.${getExtensionFromFormat(payload.options.format)}`,
         bitDepthDowngraded: encoded.bitDepthDowngraded,
+        profileEmbedded: encoded.profileEmbedded,
       } satisfies ExportResult;
     } catch (error) {
       await this.cancelTileJob(payload.documentId, jobId);
       const message = error instanceof Error ? error.message : String(error);
       if (allowRecovery && this.isMissingDocumentError(error)) {
         await this.recoverDocument(payload.documentId);
-        return this.exportInternal(payload, false);
+        return this.exportInternal(payload, false, report);
       }
       this.handleGPUFailure(error);
       this.markCpuWorkerBackend('source', message, true);
@@ -2005,13 +2340,13 @@ export class ImageWorkerClient {
       });
       return this.requestWithDocumentRecovery(
         payload.documentId,
-        () => this.request<ExportResult>('export', payload),
+        () => this.request<ExportResult<Blob>>('export', payload, [], report),
         false,
       );
     }
   }
 
-  disposeDocument(documentId: string) {
+  disposeDocument(documentId: string, options?: { keepBatchTrace: boolean }) {
     this.cachedPreviewSource = null;
     const cached = this.decodeCache.get(documentId);
     if (cached?.evictionTimeout != null) {
@@ -2020,9 +2355,12 @@ export class ImageWorkerClient {
     this.decodeCache.delete(documentId);
     this.documentCalibration.delete(documentId);
     this.cameraColorMatrices.delete(documentId);
+    this.highDepthDocuments.delete(documentId);
     this.documentRecovery.delete(documentId);
+    this.documentUsers.delete(documentId);
+    this.lastUsed.delete(documentId);
     this.activePreviewJobIds.delete(documentId);
-    return this.request<{ disposed: true }>('dispose', { documentId });
+    return this.request<{ disposed: true }>('dispose', { documentId, ...options });
   }
 
   evictPreviews(documentId: string) {
@@ -2030,11 +2368,12 @@ export class ImageWorkerClient {
     return this.request<{ evicted: true }>('evict-previews', { documentId });
   }
 
+  /** Keeps this many documents at full size, the ones used last. Null keeps all. */
   trimResidentDocuments(maxResidentDocuments: number | null, preserveDocumentId?: string | null) {
-    return this.request<{ evicted: true }>('evict-previews', {
-      maxResidentDocuments,
-      preserveDocumentId: preserveDocumentId ?? null,
-    });
+    this.maxAwakeDocuments = maxResidentDocuments === null ? null : Math.max(1, maxResidentDocuments);
+    this.keepAwakeDocumentId = preserveDocumentId ?? null;
+    if (preserveDocumentId) this.markUsed(preserveDocumentId);
+    this.sleepExtraDocuments();
   }
 
   terminate() {

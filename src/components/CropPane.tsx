@@ -1,24 +1,31 @@
 import { memo, useMemo, useState } from 'react';
 import {
+  ArrowLeftRight,
   ChevronDown,
   Crop as CropIcon,
-  Film,
-  Image as ImageIcon,
-  Monitor,
-  RectangleHorizontal,
-  RectangleVertical,
   RotateCw,
   Ruler,
   ScanLine,
-  Smartphone,
-  Square,
 } from 'lucide-react';
-import { ASPECT_RATIOS, AspectRatioEntry } from '../constants';
+import { ASPECT_RATIOS } from '../constants';
 import { CropSettings, CropTab } from '../types';
 import { formatAspectRatio } from '../utils/aspectRatio';
 import { createCenteredAspectCrop, rotateCropClockwise } from '../utils/imagePipeline';
 import { Slider } from './Slider';
-import { ARMED, SECTION_TITLE, SEGMENT_TRACK, segmentItem } from './ui';
+import { ARMED, SECTION_TITLE, segmentTrack, segmentItem, PRIMARY_BUTTON } from './ui';
+
+/** The crop itself in small, so ratios can be told apart at a glance. */
+function RatioShape({ aspect }: { aspect: number }) {
+  const long = 18;
+  return (
+    <span aria-hidden="true" className="flex h-5 w-5 shrink-0 items-center justify-center opacity-70">
+      <span
+        className="rounded-[2px] border-[1.5px] border-current transition-[width,height] duration-200 ease-out"
+        style={{ width: aspect >= 1 ? long : long * aspect, height: aspect >= 1 ? long / aspect : long }}
+      />
+    </span>
+  );
+}
 
 type Orientation = 'landscape' | 'portrait';
 
@@ -31,7 +38,6 @@ type RatioGroup = {
   label: string;
   category: CropTab;
   gauge?: '35mm' | 'Medium Format';
-  iconEntry: AspectRatioEntry;
   portrait: number;
   landscape: number;
   square: boolean;
@@ -66,7 +72,6 @@ function buildRatioGroups() {
       label: ratio.format ?? ratio.name,
       category: ratio.category,
       gauge: ratio.gauge,
-      iconEntry: ratio,
       portrait,
       landscape,
       square,
@@ -189,21 +194,6 @@ export const CropPane = memo(function CropPane({
     onCropChange(newCrop);
   };
 
-  const getIcon = (entry: AspectRatioEntry) => {
-    if (entry.category === 'Film') return <Film size={14} />;
-
-    switch (entry.name) {
-      case '1:1':
-        return <Square size={14} />;
-      case '9:16':
-        return <Smartphone size={14} />;
-      case '16:9':
-        return <Monitor size={14} />;
-      default:
-        return <ImageIcon size={14} />;
-    }
-  };
-
   const isAspectSelected = (preset: number) => (
     crop.aspectRatio !== null && Math.abs(crop.aspectRatio - preset) < 0.0001
   );
@@ -283,7 +273,7 @@ export const CropPane = memo(function CropPane({
           onClick={() => handleGroupSelect(group)}
           className="flex flex-1 items-center gap-3 px-3 py-2.5 text-left text-sm"
         >
-          <span className="opacity-60">{getIcon(group.iconEntry)}</span>
+          <RatioShape aspect={group.square ? 1 : getGroupAspectValue(group)} />
           <div className="flex flex-col items-start leading-tight">
             <span className="font-medium">{group.label}</span>
             <span className={`text-[10px] capitalize opacity-60 ${selected ? 'text-zinc-700' : 'text-zinc-500'}`}>
@@ -302,7 +292,7 @@ export const CropPane = memo(function CropPane({
                 : 'border-zinc-800 hover:bg-zinc-700/60'
             }`}
           >
-            {orientation === 'landscape' ? <RectangleHorizontal size={14} /> : <RectangleVertical size={14} />}
+            <ArrowLeftRight size={13} className={`transition-transform duration-200 ${orientation === 'portrait' ? 'rotate-90' : ''}`} />
           </button>
         )}
       </div>
@@ -415,7 +405,7 @@ export const CropPane = memo(function CropPane({
           )}
         </div>
 
-        <div className={`${SEGMENT_TRACK} grid-cols-4`}>
+        <div {...segmentTrack(CROP_TABS.length, CROP_TABS.indexOf(cropTab))}>
           {CROP_TABS.map((tab) => (
             <button
               key={tab}
@@ -518,7 +508,7 @@ export const CropPane = memo(function CropPane({
         </button>
         <button
           onClick={onDone}
-          className="flex-1 rounded-lg bg-zinc-100 px-4 py-2.5 text-[13px] font-semibold text-zinc-950 shadow-lg shadow-black/20 transition-colors hover:bg-white"
+          className={`${PRIMARY_BUTTON} flex-1 rounded-lg px-4 py-2.5 text-[13px]`}
         >
           Done
         </button>

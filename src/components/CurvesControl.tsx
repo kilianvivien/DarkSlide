@@ -2,7 +2,7 @@ import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from '
 import { RotateCcw } from 'lucide-react';
 import { CurvePoint, Curves } from '../types';
 import { clamp } from '../utils/math';
-import { SEGMENT_TRACK, segmentItem } from './ui';
+import { segmentTrack, segmentItem } from './ui';
 
 interface CurvesControlProps {
   curves: Curves;
@@ -466,7 +466,7 @@ export const CurvesControl = memo(function CurvesControl({
 
   return (
     <div className={`flex flex-col ${compact ? 'gap-1.5' : 'gap-3'}`}>
-      <div className={compact ? 'flex gap-1' : `${SEGMENT_TRACK} grid-flow-col auto-cols-fr`}>
+      <div {...(compact ? { className: 'flex gap-1' } : segmentTrack(isColor ? CHANNELS.length : 1, isColor ? CHANNELS.indexOf(activeChannel) : 0))}>
         {CHANNELS.map((channel) => {
           if (!isColor && channel !== 'rgb') return null;
           const active = activeChannel === channel;

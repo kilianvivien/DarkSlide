@@ -3,6 +3,7 @@ import {
   buildPngChunk,
   concatUint8Arrays,
   deflateStore,
+  IS_LITTLE_ENDIAN,
   writeUint16Be,
   writeUint16Le,
   writeUint32Be,
@@ -117,7 +118,7 @@ async function resizeImageData(raster: ImageData, targetWidth: number, targetHei
   return targetContext.getImageData(0, 0, targetWidth, targetHeight);
 }
 
-function getTargetDimensions(width: number, height: number, targetMaxDimension: number | null) {
+export function getTargetDimensions(width: number, height: number, targetMaxDimension: number | null) {
   const longestEdge = Math.max(width, height);
   const scale = targetMaxDimension && targetMaxDimension < longestEdge ? targetMaxDimension / longestEdge : 1;
   return {
@@ -278,38 +279,61 @@ export function encodePng(raster: ExportRaster, bitDepth: ExportBitDepth, iccPro
 // Quantize in bounded strips, in the destination byte order. Neither encoder
 // needs a second full-image RGB buffer or a concatenated output allocation.
 function rgbStrip(raster: ExportRaster, firstRow: number, rows: number, bitDepth: ExportBitDepth, littleEndian = false) {
-  const bytes = new Uint8Array(raster.width * rows * 3 * (bitDepth === 16 ? 2 : 1));
-  let offset = 0;
-  for (let y = firstRow; y < firstRow + rows; y++) {
-    for (let x = 0; x < raster.width; x++) {
-      for (let c = 0; c < 3; c++) {
-        const sample = isImageDataRaster(raster) ? raster.data[(y * raster.width + x) * 4 + c] / 255 : getRasterSample(raster, x, y, c);
-        if (bitDepth === 16) {
-          (littleEndian ? writeUint16Le : writeUint16Be)(bytes, offset, toUint16Sample(sample));
-          offset += 2;
-        } else { bytes[offset++] = toUint8Sample(sample); }
-      }
+  const { data } = raster;
+  const count = raster.width * rows * 3;
+  const channels = isImageDataRaster(raster) ? 4 : raster.channels ?? 3;
+  const highest = bitDepth === 16 ? 65_535 : 255;
+  const scale = isImageDataRaster(raster) ? highest / 255 : highest;
+  const samples = bitDepth === 16 ? new Uint16Array(count) : new Uint8Array(count);
+  const swap = bitDepth === 16 && littleEndian !== IS_LITTLE_ENDIAN;
+  let source = firstRow * raster.width * channels;
+  for (let target = 0; target < count; target += 3) {
+    for (let channel = 0; channel < 3; channel += 1) {
+      const value = data[source + channel] * scale;
+      const code = value > 0 ? (value < highest ? Math.round(value) : highest) : 0;
+      samples[target + channel] = swap ? ((code & 255) << 8) | (code >>> 8) : code;
     }
+    source += channels;
   }
-  return bytes;
+  return new Uint8Array(samples.buffer);
 }
 
-export async function encodePngBlob(raster: ExportRaster, bitDepth: ExportBitDepth, iccProfile?: Uint8Array | null, profileName?: string | null) {
+function encodePngHead(size: Pick<ExportRaster, 'width' | 'height'>, bitDepth: ExportBitDepth, iccProfile?: Uint8Array | null, profileName?: string | null) {
+  const ihdr = new Uint8Array(13);
+  writeUint32Be(ihdr, 0, size.width); writeUint32Be(ihdr, 4, size.height);
+  ihdr[8] = bitDepth; ihdr[9] = 2;
+  return concatUint8Arrays([PNG_SIGNATURE, buildPngChunk('IHDR', ihdr), ...(iccProfile ? [createIccPngChunk(iccProfile, profileName ?? undefined)] : [])]);
+}
+
+/** A 16-bit file up to its first pixel, for an engine that writes the rest. */
+export function encodeHighDepthHead(size: { width: number; height: number }, options: ExportOptions) {
+  const iccProfile = options.embedOutputProfile ? getColorProfileIcc(options.outputProfileId) : null;
+  const head = options.format === 'image/png'
+    ? encodePngHead(size, 16, iccProfile, iccProfile && getColorProfileDescription(options.outputProfileId))
+    : encodeTiffHeader(size, 16, size.width * size.height * 6, iccProfile);
+  return { head, profileEmbedded: iccProfile !== null };
+}
+
+export async function encodePngBlob(raster: ExportRaster, bitDepth: ExportBitDepth, iccProfile?: Uint8Array | null, profileName?: string | null, onProgress?: EncodeProgress) {
   if (typeof CompressionStream === 'undefined') {
     return new Blob([encodePng(raster, bitDepth, iccProfile, profileName)], { type: 'image/png' });
   }
-  const ihdr = new Uint8Array(13);
-  writeUint32Be(ihdr, 0, raster.width); writeUint32Be(ihdr, 4, raster.height);
-  ihdr[8] = bitDepth; ihdr[9] = 2;
-  const parts: BlobPart[] = [PNG_SIGNATURE, buildPngChunk('IHDR', ihdr)];
-  if (iccProfile) parts.push(createIccPngChunk(iccProfile, profileName ?? undefined));
+  const parts: BlobPart[] = [encodePngHead(raster, bitDepth, iccProfile, profileName)];
+  const rowBytes = raster.width * 3 * (bitDepth === 16 ? 2 : 1);
+  const rowsPerStrip = Math.max(1, Math.floor(512 * 1024 / rowBytes));
   let y = 0;
+  const reportEvery = everyTwentieth(raster.height);
   const input = new ReadableStream<Uint8Array<ArrayBuffer>>({
     pull(controller) {
       if (y >= raster.height) { controller.close(); return; }
-      const bytes = rgbStrip(raster, y++, 1, bitDepth);
-      const row = new Uint8Array(bytes.length + 1); row.set(bytes, 1);
-      controller.enqueue(row);
+      if (reportEvery(y)) onProgress?.(y / raster.height);
+      const rows = Math.min(rowsPerStrip, raster.height - y);
+      const bytes = rgbStrip(raster, y, rows, bitDepth);
+      y += rows;
+      // Each scanline starts with its filter type, 0 for none.
+      const lines = new Uint8Array((rowBytes + 1) * rows);
+      for (let row = 0; row < rows; row += 1) lines.set(bytes.subarray(row * rowBytes, (row + 1) * rowBytes), row * (rowBytes + 1) + 1);
+      controller.enqueue(lines);
     },
   });
   const reader = input.pipeThrough(new CompressionStream('deflate')).getReader();
@@ -452,12 +476,14 @@ function encodeTiffHeader(raster: Pick<ExportRaster, 'width' | 'height'>, bitDep
   return bytes;
 }
 
-export function encodeTiffBlob(raster: ExportRaster, bitDepth: ExportBitDepth, iccProfile?: Uint8Array | null) {
+export function encodeTiffBlob(raster: ExportRaster, bitDepth: ExportBitDepth, iccProfile?: Uint8Array | null, onProgress?: EncodeProgress) {
   if (bitDepth === 16 && isImageDataRaster(raster)) throw new HighBitDepthExportUnavailableError('image/tiff');
   const length = raster.width * raster.height * 3 * (bitDepth === 16 ? 2 : 1);
   const parts: BlobPart[] = [encodeTiffHeader(raster, bitDepth, length, iccProfile)];
   const rowsPerStrip = Math.max(1, Math.floor(1024 * 1024 / (raster.width * 3 * (bitDepth === 16 ? 2 : 1))));
+  const reportEvery = everyTwentieth(raster.height);
   for (let y = 0; y < raster.height; y += rowsPerStrip) {
+    if (reportEvery(y)) onProgress?.(y / raster.height);
     parts.push(rgbStrip(raster, y, Math.min(rowsPerStrip, raster.height - y), bitDepth, true));
   }
   return new Blob(parts, { type: 'image/tiff' });
@@ -465,6 +491,8 @@ export function encodeTiffBlob(raster: ExportRaster, bitDepth: ExportBitDepth, i
 
 export interface EncodedExport {
   blob: Blob;
+  /** The blob already carries the output profile. */
+  profileEmbedded?: boolean;
   /** The bit depth the blob was actually encoded at. */
   bitDepth: ExportBitDepth;
   /**
@@ -474,7 +502,20 @@ export interface EncodedExport {
   bitDepthDowngraded: boolean;
 }
 
-export async function encodeExportRaster(raster: ExportRaster, options: ExportOptions): Promise<EncodedExport> {
+type EncodeProgress = (fraction: number) => void;
+
+// True about twenty times over an image, so progress costs next to nothing.
+function everyTwentieth(height: number) {
+  let reported = -1;
+  return (y: number) => {
+    const part = Math.floor((y / height) * 20);
+    if (part === reported) return false;
+    reported = part;
+    return true;
+  };
+}
+
+export async function encodeExportRaster(raster: ExportRaster, options: ExportOptions, onProgress?: EncodeProgress): Promise<EncodedExport> {
   const requestedBitDepth = normalizeExportBitDepth(options.format, options.bitDepth);
   const prepared = await prepareRaster(raster, options.targetMaxDimension);
 
@@ -497,13 +538,13 @@ export async function encodeExportRaster(raster: ExportRaster, options: ExportOp
       const blob = await canvasToBlob(canvas, { type: 'image/png' });
       return { blob, bitDepth, bitDepthDowngraded };
     }
-    const blob = await encodePngBlob(prepared, bitDepth, iccProfile, profileName);
-    return { blob, bitDepth, bitDepthDowngraded };
+    const blob = await encodePngBlob(prepared, bitDepth, iccProfile, profileName, onProgress);
+    return { blob, bitDepth, bitDepthDowngraded, profileEmbedded: iccProfile !== null };
   }
 
   if (options.format === 'image/tiff') {
-    const blob = encodeTiffBlob(prepared, bitDepth, iccProfile);
-    return { blob, bitDepth, bitDepthDowngraded };
+    const blob = encodeTiffBlob(prepared, bitDepth, iccProfile, onProgress);
+    return { blob, bitDepth, bitDepthDowngraded, profileEmbedded: iccProfile !== null };
   }
 
   const canvas = createCanvasFromRaster(prepared);

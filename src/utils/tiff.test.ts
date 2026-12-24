@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { tiffFile, type TiffFileOptions } from '../test/tiffFile';
 import { decodeTiffRaster, TiffDecodeError } from './tiff';
 
 describe('decodeTiffRaster', () => {
@@ -65,4 +66,66 @@ describe('decodeTiffRaster', () => {
       new TiffDecodeError('TIFF_UNSUPPORTED', 'The TIFF frame could not be converted into RGBA pixel data.'),
     );
   });
+});
+
+describe('TIFF file layouts', () => {
+  const width = 21;
+  const height = 13;
+  const makeValues = (samples: number, max: number) => Array.from(
+    { length: width * height * samples },
+    (_, index) => (index * 7919 + 1234) % (max + 1),
+  );
+  const colorsOf = (values: number[], samples: number) => values.filter((_, index) => index % samples < 3);
+
+  const layouts: Array<[string, Partial<TiffFileOptions>]> = [
+    ['one strip', {}],
+    ['several strips', { rowsPerStrip: 4 }],
+    ['big-endian', { bigEndian: true, rowsPerStrip: 4 }],
+    ['deflate with predictor', { compression: 8, predictor: true, rowsPerStrip: 4 }],
+    ['big-endian deflate with predictor', { compression: 8, predictor: true, bigEndian: true, rowsPerStrip: 4 }],
+    ['old deflate code', { compression: 32946 }],
+    ['tiles', { tileSize: 16 }],
+    ['big-endian tiles', { tileSize: 16, bigEndian: true }],
+    ['deflate tiles with predictor', { tileSize: 16, compression: 8, predictor: true }],
+    ['separate planes', { planar: true, rowsPerStrip: 4 }],
+    ['separate planes, deflate with predictor', { planar: true, rowsPerStrip: 4, compression: 8, predictor: true }],
+    ['separate planes in tiles', { planar: true, tileSize: 16 }],
+  ];
+
+  it.each(layouts)('keeps every 16-bit value: %s', (_name, options) => {
+    const values = makeValues(3, 65535);
+    const decoded = decodeTiffRaster(tiffFile({ width, height, bits: 16, samples: 3, values, ...options }));
+    expect(Array.from(decoded.rgb16!)).toEqual(values);
+    expect(decoded.data[0]).toBe(Math.round(values[0] / 257));
+    expect(decoded.data[3]).toBe(255);
+  });
+
+  it.each(layouts)('reads 8-bit colours: %s', (_name, options) => {
+    const values = makeValues(3, 255);
+    const decoded = decodeTiffRaster(tiffFile({ width, height, bits: 8, samples: 3, values, ...options }));
+    expect(Array.from(decoded.data).filter((_, index) => index % 4 < 3)).toEqual(values);
+    expect(decoded.rgb16).toBeUndefined();
+  });
+
+  it.each([8, 16] as const)('ignores an infrared channel instead of reading it as transparency (%i-bit)', (bits) => {
+    const values = makeValues(4, 2 ** bits - 1);
+    const decoded = decodeTiffRaster(tiffFile({ width, height, bits, samples: 4, values, extraSample: 0 }));
+    expect(decoded.data.filter((_, index) => index % 4 === 3).every((alpha) => alpha === 255)).toBe(true);
+    if (bits === 16) expect(Array.from(decoded.rgb16!)).toEqual(colorsOf(values, 4));
+  });
+
+  it('keeps declared transparency and then stays at 8 bits', () => {
+    const values = makeValues(4, 65535);
+    const decoded = decodeTiffRaster(tiffFile({ width, height, bits: 16, samples: 4, values, extraSample: 2 }));
+    expect(decoded.rgb16).toBeUndefined();
+    expect(decoded.data[3]).toBe(Math.round(values[3] / 257));
+  });
+
+  it.each([[1, (value: number) => value], [0, (value: number) => 65535 - value]] as const)(
+    'expands 16-bit greyscale, photometric %i', (photometric, expected) => {
+      const values = makeValues(1, 65535);
+      const decoded = decodeTiffRaster(tiffFile({ width, height, bits: 16, samples: 1, values, photometric }));
+      expect(Array.from(decoded.rgb16!)).toEqual(values.flatMap((value) => new Array<number>(3).fill(expected(value))));
+    },
+  );
 });

@@ -20,8 +20,9 @@ const gpuState = vi.hoisted(() => ({
   },
 }));
 
-const nativeState = vi.hoisted(() => ({ invoke: vi.fn() }));
-vi.mock('@tauri-apps/api/core', () => ({ invoke: nativeState.invoke }));
+const nativeState = vi.hoisted(() => ({ invoke: vi.fn(), isTauri: vi.fn(() => false) }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: nativeState.invoke, isTauri: nativeState.isTauri }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => undefined) }));
 
 const diagnosticsState = vi.hoisted(() => ({
   appendDiagnostic: vi.fn(),
@@ -189,6 +190,26 @@ describe('ImageWorkerClient', () => {
     Reflect.deleteProperty(navigator, 'gpu');
   });
 
+  it('only warms the decoder while the worker is idle and ignores speculative failures', async () => {
+    const { ImageWorkerClient } = await import('./imageWorkerClient');
+    const client = new ImageWorkerClient();
+    nativeState.isTauri.mockReturnValue(true);
+    try {
+      nativeState.invoke.mockRejectedValueOnce(new Error('File moved'));
+      await client.warmScan('/next.nef');
+      expect(nativeState.invoke).toHaveBeenCalledExactlyOnceWith('warm_scan', { path: '/next.nef' });
+      const pending = client.evictPreviews('a');
+      await client.warmScan('/busy.nef');
+      expect(nativeState.invoke).toHaveBeenCalledTimes(1);
+      const worker = MockWorker.instances[0];
+      worker.onmessage?.({ data: { id: worker.postedMessages[0].id, ok: true, payload: { evicted: true } } } as MessageEvent);
+      await pending;
+    } finally {
+      nativeState.isTauri.mockReturnValue(false);
+      client.terminate();
+    }
+  });
+
   it('falls back to cloning a native IPC buffer when WebKit cannot transfer it', async () => {
     const { ImageWorkerClient } = await import('./imageWorkerClient');
     const client = new ImageWorkerClient();
@@ -224,7 +245,7 @@ describe('ImageWorkerClient', () => {
     const one = client.render(request);
     const two = client.render({ ...request, revision: 2 });
     await flushAsyncWork(30);
-    expect(nativeState.invoke).toHaveBeenCalledExactlyOnceWith('decode_raw_binary', { path: '/scan.nef' });
+    expect(nativeState.invoke).toHaveBeenCalledExactlyOnceWith('decode_raw_binary', { path: '/scan.nef', recover: true });
     expect(replacement.postedMessages).toHaveLength(1);
     const recovered = replacement.postedMessages[0];
     expect(recovered).toMatchObject({ type: 'decode', payload: { buffer: nativeBuffer, rawFlatField: flatField, mime: 'image/x-raw-ipc' } });
@@ -235,6 +256,195 @@ describe('ImageWorkerClient', () => {
     for (const message of renders) replacement.onmessage?.({ data: { id: message.id, ok: true, payload: { documentId: 'raw-doc', revision: (message.payload as { revision: number }).revision } } } as MessageEvent);
     await expect(one).resolves.toMatchObject({ revision: 1 });
     await expect(two).resolves.toMatchObject({ revision: 2 });
+    client.terminate();
+  });
+
+  describe('frames that are not in use', () => {
+    const base = { sample: { r: 104, g: 160, b: 132 }, source: 'frame-rebate' as const, confidence: 0.7, rejectedCandidates: 0, clamped: false };
+    const balance = { scaleR: 1.05, scaleG: 1, scaleB: 0.96, source: 'auto-histogram' as const };
+
+    /** A worker that knows which documents it holds and answers at once. */
+    async function openRoll(limit: number | null, names: string[], readAgain?: () => Promise<ArrayBuffer>) {
+      const applied: unknown[] = [];
+      const { ImageWorkerClient } = await import('./imageWorkerClient');
+      const client = new ImageWorkerClient();
+      const worker = MockWorker.instances[0];
+      const held = new Set<string>();
+      const log: string[] = [];
+      let size = 10;
+      vi.spyOn(worker, 'postMessage').mockImplementation((message) => {
+        const { id, type, payload } = message as unknown as { id: string; type: string; payload: { documentId: string } };
+        const { documentId } = payload;
+        log.push(`${type}:${documentId}`);
+        if (type === 'apply-film-base-estimate') applied.push(payload);
+        let reply: unknown = {};
+        if (type === 'decode') {
+          held.add(documentId);
+          reply = { metadata: { id: documentId, name: documentId, width: size, height: size }, previewLevels: [], estimatedFilmBase: base, estimatedFilmBaseSample: base.sample, estimatedDensityBalance: balance };
+        } else if (type === 'dispose') {
+          held.delete(documentId);
+        } else if (!held.has(documentId)) {
+          queueMicrotask(() => worker.onmessage?.({ data: { id, ok: false, error: { code: 'WORKER_ERROR', message: 'The image document is no longer available.' } } } as MessageEvent));
+          return;
+        }
+        queueMicrotask(() => worker.onmessage?.({ data: { id, ok: true, payload: reply } } as MessageEvent));
+      });
+      client.trimResidentDocuments(limit);
+      for (const name of names) {
+        await client.decode({
+          documentId: name, buffer: new ArrayBuffer(8), fileName: name, size: 8,
+          ...(readAgain ? { mime: 'image/tiff' } : { mime: 'image/x-raw-ipc', nativeRawPath: `/${name}` }),
+        }, undefined, readAgain);
+      }
+      await flushAsyncWork(10);
+      return { client, held, log, applied, rescanAt: (next: number) => { size = next; } };
+    }
+
+    it('sends the stored calibration with a native overview after sleep', async () => {
+      const { rawIpcPayload } = await import('../test/rawIpcPayload');
+      const { getOverviewBytes } = await import('./rawOverview');
+      const header = rawIpcPayload({ width: 10, height: 10, data: new Array(300).fill(0) }).slice(0, 68);
+      nativeState.invoke.mockImplementation(async (command: string) => command === 'decode_raw_binary'
+        ? header : new ArrayBuffer(getOverviewBytes(10, 10, [])));
+      const { client } = await openRoll(1, ['a', 'b']);
+      await client.detectFrame('a');
+      expect(MockWorker.instances[0].postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'decode', payload: expect.objectContaining({
+          documentId: 'a', rawCalibration: { estimatedFilmBase: base, estimatedDensityBalance: balance },
+        }) }), expect.any(Array),
+      );
+      client.terminate();
+    });
+
+    it('changes the film base of a sleeping frame without reading its file', async () => {
+      nativeState.invoke.mockResolvedValue(new ArrayBuffer(8));
+      const { client, log, applied } = await openRoll(1, ['a', 'b']);
+      log.length = 0;
+      const next = { sample: { r: 9, g: 9, b: 9 }, source: 'roll' as const, confidence: 0.8, rejectedCandidates: 0, clamped: false };
+      await client.applyFilmBaseEstimate({ documentId: 'a', estimatedFilmBase: next, estimatedDensityBalance: null });
+      expect(log).toEqual([]);
+      expect(client.isAsleep('a')).toBe(true);
+      await client.detectFrame('a');
+      expect(log.slice(0, 2)).toEqual(['decode:a', 'apply-film-base-estimate:a']);
+      expect(applied.at(-1)).toMatchObject({ documentId: 'a', estimatedFilmBase: next });
+      client.terminate();
+    });
+
+    it('keeps only the frames used last, and wakes one with the film base that was in use', async () => {
+      nativeState.invoke.mockResolvedValue(new ArrayBuffer(8));
+      const { client, held, log } = await openRoll(2, ['a', 'b', 'c', 'd']);
+      expect([...held]).toEqual(['c', 'd']);
+      expect(client.isAsleep('a')).toBe(true);
+      expect(client.isAsleep('d')).toBe(false);
+
+      log.length = 0;
+      await client.detectFrame('a');
+      await flushAsyncWork(10);
+      expect(log.slice(0, 3)).toEqual(['decode:a', 'apply-film-base-estimate:a', 'detect-frame:a']);
+      expect([...held].sort()).toEqual(['a', 'd']);
+      client.terminate();
+    });
+
+    it('never puts the frame on screen or one at work to sleep', async () => {
+      nativeState.invoke.mockResolvedValue(new ArrayBuffer(8));
+      const { client, held } = await openRoll(null, ['a', 'b', 'c']);
+      expect(held.size).toBe(3);
+      client.trimResidentDocuments(1, 'a');
+      await flushAsyncWork(10);
+      expect([...held]).toEqual(['a']);
+      await Promise.all([client.detectFrame('b'), client.detectFrame('c')]);
+      await flushAsyncWork(10);
+      expect([...held]).toEqual(['a']);
+      client.terminate();
+    });
+
+    it('reads a TIFF again without keeping a copy, and says so when it is gone', async () => {
+      const readAgain = vi.fn(async () => new ArrayBuffer(8));
+      const { client } = await openRoll(1, ['a.tif', 'b.tif'], readAgain);
+      expect(readAgain).not.toHaveBeenCalled();
+      await client.detectFrame('a.tif');
+      expect(readAgain).toHaveBeenCalledTimes(1);
+      readAgain.mockRejectedValueOnce(new Error('No such file'));
+      await expect(client.detectFrame('b.tif')).rejects.toThrow(/b\.tif can no longer be read.*edits are kept.*No such file/);
+      await expect(client.detectFrame('b.tif')).resolves.toBeDefined();
+      client.terminate();
+    });
+
+    it('refuses a file that was replaced by another scan', async () => {
+      nativeState.invoke.mockResolvedValue(new ArrayBuffer(8));
+      const { client, held, rescanAt } = await openRoll(1, ['a', 'b']);
+      rescanAt(20);
+      await expect(client.detectFrame('a')).rejects.toThrow('has changed since it was opened');
+      expect(held.has('a')).toBe(false);
+      client.terminate();
+    });
+
+    it('reads one file at a time and skips frames that were only clicked past', async () => {
+      const { client } = await openRoll(1, ['a', 'b', 'c', 'd']);
+      nativeState.invoke.mockReset();
+      let finishFirst: (buffer: ArrayBuffer) => void = () => undefined;
+      nativeState.invoke.mockImplementationOnce(() => new Promise((resolve) => { finishFirst = resolve; }));
+      nativeState.invoke.mockResolvedValue(new ArrayBuffer(8));
+      const passes = ['a', 'b', 'c'].map((documentId) => client.render({ ...createRenderPayload(), documentId }));
+      const [, skipped] = passes.map((pass) => pass.then(() => 'shown', (error: Error) => error.message));
+      await vi.waitFor(() => expect(nativeState.invoke).toHaveBeenCalledTimes(1));
+      void client.cancelActivePreviewRender('a');
+      void client.cancelActivePreviewRender('b');
+      finishFirst(new ArrayBuffer(8));
+      expect(await skipped).toContain('JOB_CANCELLED');
+      await passes[2];
+      expect(nativeState.invoke.mock.calls.map(([, args]) => (args as { path: string }).path)).toEqual(['/a', '/c']);
+      client.terminate();
+    });
+  });
+
+  it('analyses a RAW edit from 1.3 on the pixels 1.3 decoded', async () => {
+    const { ImageWorkerClient } = await import('./imageWorkerClient');
+    const client = new ImageWorkerClient();
+    const worker = MockWorker.instances[0];
+    const initial = client.decode({ documentId: 'raw-doc', buffer: new ArrayBuffer(74), fileName: 'scan.nef', mime: 'image/x-raw-ipc', nativeRawPath: '/scan.nef', size: 74 });
+    worker.onmessage?.({ data: { id: worker.postedMessages[0].id, ok: true, payload: { metadata: { id: 'raw-doc', name: 'scan.nef', width: 1, height: 1 }, previewLevels: [] } } } as MessageEvent);
+    await initial;
+    const classic = new ArrayBuffer(74);
+    nativeState.invoke.mockReset().mockResolvedValue(classic);
+    const pending = client.legacyAnalysis('raw-doc');
+    await vi.waitFor(() => expect(worker.postedMessages).toHaveLength(2));
+    expect(nativeState.invoke).toHaveBeenCalledExactlyOnceWith('decode_raw_binary', { path: '/scan.nef', classic: true });
+    expect(worker.postedMessages[1]).toMatchObject({ type: 'legacy-analysis', payload: { documentId: 'raw-doc', rawBuffer: classic } });
+    worker.onmessage?.({ data: { id: worker.postedMessages[1].id, ok: true, payload: null } } as MessageEvent);
+    await expect(pending).resolves.toBeNull();
+    client.terminate();
+  });
+
+  it('puts a changed film base back after a restart, before rendering', async () => {
+    const { ImageWorkerClient } = await import('./imageWorkerClient');
+    const client = new ImageWorkerClient();
+    const first = MockWorker.instances[0];
+    const answer = (worker: typeof first, index: number, payload: unknown) => (
+      worker.onmessage?.({ data: { id: worker.postedMessages[index].id, ok: true, payload } } as MessageEvent)
+    );
+    const base = (r: number) => ({ sample: { r, g: 150, b: 140 }, source: 'frame-rebate' as const, confidence: 0.7, rejectedCandidates: 0, clamped: false });
+    const decoded = { metadata: { id: 'doc-1', name: 'scan.tiff', width: 1, height: 1 }, previewLevels: [], estimatedFilmBase: base(130) };
+    const initial = client.decode({ documentId: 'doc-1', buffer: new ArrayBuffer(8), fileName: 'scan.tiff', mime: 'image/tiff', size: 8 });
+    answer(first, 0, decoded);
+    await initial;
+    const applied = client.applyFilmBaseEstimate({ documentId: 'doc-1', estimatedFilmBase: base(100), estimatedDensityBalance: null });
+    await flushAsyncWork(8);
+    answer(first, 1, { type: 'reestimate-film-base', estimatedFilmBase: base(100), estimatedFilmBaseSample: base(100).sample, estimatedDensityBalance: null });
+    await applied;
+
+    first.onmessageerror?.({} as MessageEvent);
+    const second = MockWorker.instances[1];
+    const pending = client.render({ ...createRenderPayload(), documentId: 'doc-1' });
+    await flushAsyncWork(8);
+    answer(second, 0, decoded);
+    await flushAsyncWork(8);
+    expect(second.postedMessages[1]).toMatchObject({ type: 'apply-film-base-estimate', payload: { estimatedFilmBase: base(100) } });
+    answer(second, 1, {});
+    await flushAsyncWork(8);
+    expect(second.postedMessages[2].type).toBe('render');
+    answer(second, 2, { documentId: 'doc-1', revision: 1 });
+    await expect(pending).resolves.toMatchObject({ revision: 1 });
     client.terminate();
   });
 
@@ -636,6 +846,122 @@ describe('ImageWorkerClient', () => {
       revision: 2,
       previewLevelId: 'preview-1024',
     });
+  });
+
+  it('sends 16-bit exports of a 16-bit TIFF to the worker, but not those of an 8-bit one', async () => {
+    const { ImageWorkerClient } = await import('./imageWorkerClient');
+    Object.defineProperty(navigator, 'gpu', { configurable: true, value: {} });
+    gpuState.create.mockResolvedValue(gpuState.instance);
+    const client = new ImageWorkerClient();
+    const worker = MockWorker.instances[0];
+    const open = async (documentId: string, sourceBitDepth?: 16) => {
+      const decoded = client.decode({ documentId, buffer: new ArrayBuffer(8), fileName: 'lab.tif', mime: 'image/tiff', size: 8 });
+      worker.onmessage?.({ data: { id: worker.postedMessages.at(-1)?.id, ok: true, payload: {
+        metadata: { id: documentId, name: 'lab.tif', mime: 'image/tiff', extension: '.tif', size: 8, width: 1, height: 1, sourceBitDepth },
+        previewLevels: [],
+      } } } as MessageEvent);
+      await decoded;
+      void client.export({ ...createRenderPayload(), documentId, options: {
+        format: 'image/tiff', bitDepth: 16, quality: 1, filenameBase: 'lab', embedMetadata: false,
+        outputProfileId: 'srgb', embedOutputProfile: false, saveSidecar: false, targetMaxDimension: null,
+      } }).catch(() => undefined);
+      await flushAsyncWork(8);
+      return worker.postedMessages.at(-1)?.type;
+    };
+    expect(await open('deep', 16)).toBe('export');
+    expect(await open('shallow')).toBe('prepare-tile-job');
+  });
+
+  it('lets the desktop engine make a 16-bit RAW export, and the worker when that fails', async () => {
+    nativeState.isTauri.mockReturnValue(true);
+    const { ImageWorkerClient } = await import('./imageWorkerClient');
+    const { NativeExportFile } = await import('./nativeExport');
+    const client = new ImageWorkerClient();
+    const worker = MockWorker.instances[0];
+    const answer = (index: number, payload: unknown) => worker.onmessage?.({ data: { id: worker.postedMessages[index].id, ok: true, payload } } as MessageEvent);
+    const decoded = client.decode({
+      documentId: 'raw', buffer: new ArrayBuffer(4), fileName: 'scan.nef', mime: 'image/x-raw-ipc', size: 1, nativeRawPath: '/scan.nef',
+    });
+    await flushAsyncWork();
+    answer(0, { metadata: { id: 'raw', name: 'scan.nef', mime: 'image/x-raw-ipc', extension: '.nef', size: 1, width: 1, height: 1 }, previewLevels: [] });
+    await decoded;
+
+    const plan = {
+      description: { path: '/scan.nef' }, recipe: { parameters: new Float64Array([1.5]), curves: new Float32Array([1]), spatial: {} },
+      flatFieldTables: null, head: new Uint8Array([7, 8, 9]), profileEmbedded: false, filename: 'scan.tiff',
+    };
+    const options = { format: 'image/tiff', bitDepth: 16, quality: 1, filenameBase: 'scan', embedMetadata: false, outputProfileId: 'srgb', embedOutputProfile: false, saveSidecar: false, targetMaxDimension: null } as const;
+    nativeState.invoke.mockResolvedValue(undefined);
+    const native = client.export({ ...createRenderPayload(), documentId: 'raw', options });
+    await flushAsyncWork();
+    expect(worker.postedMessages[1].type).toBe('native-export-plan');
+    answer(1, plan);
+    const result = await native;
+    expect(result.blob).toBeInstanceOf(NativeExportFile);
+    const [command, body] = nativeState.invoke.mock.calls.at(-1) as [string, Uint8Array];
+    expect(command).toBe('render_export');
+    const length = new DataView(body.buffer).getUint32(0, true);
+    expect(JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)))).toMatchObject({
+      path: '/scan.nef', id: (result.blob as InstanceType<typeof NativeExportFile>).id, lengths: { parameters: 1, curves: 1, head: 3, gains: 0, decode: 0, encode: 0 },
+    });
+    expect(Array.from(body.subarray(4 + length + 12))).toEqual([7, 8, 9]);
+
+    nativeState.invoke.mockRejectedValue('The scan on disk is not the one that was opened.');
+    const fallback = client.export({ ...createRenderPayload(), documentId: 'raw', options });
+    await flushAsyncWork();
+    answer(2, plan);
+    await vi.waitFor(() => expect(worker.postedMessages[3]?.type).toBe('export'));
+    answer(3, { blob: new Blob(['x']), filename: 'scan.tiff', bitDepthDowngraded: false, profileEmbedded: false });
+    expect((await fallback).blob).toBeInstanceOf(Blob);
+    nativeState.isTauri.mockReturnValue(false);
+    nativeState.invoke.mockReset();
+  });
+
+  it('lets the desktop engine look for dust on a RAW, and the worker when that fails', async () => {
+    nativeState.isTauri.mockReturnValue(true);
+    const { ImageWorkerClient } = await import('./imageWorkerClient');
+    const client = new ImageWorkerClient();
+    const worker = MockWorker.instances[0];
+    const answer = (index: number, payload: unknown) => worker.onmessage?.({ data: { id: worker.postedMessages[index].id, ok: true, payload } } as MessageEvent);
+    const decoded = client.decode({
+      documentId: 'raw', buffer: new ArrayBuffer(4), fileName: 'scan.nef', mime: 'image/x-raw-ipc', size: 1, nativeRawPath: '/scan.nef',
+    });
+    await flushAsyncWork();
+    answer(0, { metadata: { id: 'raw', name: 'scan.nef', mime: 'image/x-raw-ipc', extension: '.nef', size: 1, width: 1, height: 1 }, previewLevels: [] });
+    await decoded;
+
+    const plan = {
+      scan: { path: '/scan.nef', width: 600, height: 400, mirror: false, flatField: null }, flatFieldTables: null, density: new Float32Array(3), base: [0.2, 0.3, 0.4],
+      options: { sensitivity: 50, maxRadius: 8, mode: 'both', filmBase: null, isSlide: false, bounds: { x: 0, y: 0, width: 600, height: 400 } }, scannerDust: [],
+    };
+    const clear = { signal: 0.4, colour: 0.05, surroundings: 0.1, uneven: 0.1, rough: 0.1, texture: 0.1, sharpness: 0.9 };
+    nativeState.invoke.mockResolvedValue({ soft: [], proposals: [
+      { mark: { kind: 'spot', cx: 0.5, cy: 0.5, radius: 0.004 }, evidence: clear },
+      { mark: { kind: 'spot', cx: 0.2, cy: 0.5, radius: 0.004 }, evidence: { ...clear, signal: 0.01 } },
+    ] });
+    const request = { documentId: 'raw', settings: createRenderPayload().settings, sensitivity: 50, maxRadius: 8, mode: 'both' } as const;
+    const native = client.detectDust(request);
+    await flushAsyncWork();
+    expect(worker.postedMessages[1].type).toBe('native-dust-plan');
+    answer(1, plan);
+    // The engine measures; which marks to keep is decided here.
+    expect(await native).toEqual([{ id: expect.stringMatching(/^dust-auto-/), kind: 'spot', source: 'auto', cx: 0.5, cy: 0.5, radius: 0.004 }]);
+    const [command, body] = nativeState.invoke.mock.calls.at(-1) as [string, Uint8Array];
+    expect(command).toBe('search_dust');
+    const length = new DataView(body.buffer).getUint32(0, true);
+    expect(JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)))).toMatchObject({
+      path: '/scan.nef', dust: { base: [0.2, 0.3, 0.4], maxRadius: 8, mode: 'both', soft: true }, lengths: { gains: 0, decode: 0, encode: 0, density: 3 },
+    });
+
+    nativeState.invoke.mockRejectedValue('Other scans are being read.');
+    const fallback = client.detectDust(request);
+    await flushAsyncWork();
+    answer(2, plan);
+    await vi.waitFor(() => expect(worker.postedMessages[3]?.type).toBe('dust-detect'));
+    answer(3, { type: 'dust-detect', detectedMarks: [] });
+    expect(await fallback).toEqual([]);
+    nativeState.isTauri.mockReturnValue(false);
+    nativeState.invoke.mockReset();
   });
 
   it('routes RAW 16-bit exports directly to the worker without retaining the high-depth buffer in the recovery cache', async () => {
@@ -1180,8 +1506,8 @@ describe('ImageWorkerClient', () => {
 
     await expect(pending).resolves.toMatchObject({ documentId: 'doc-1' });
     const gpuArguments = gpuState.instance.processPreviewImage.mock.calls[0];
-    expect(gpuArguments).toContainEqual(filmBaseEstimate);
-    expect(gpuArguments).toContainEqual(densityBalance);
+    expect(gpuArguments[1].estimatedFilmBaseSample).toEqual(filmBaseEstimate);
+    expect(gpuArguments[1].estimatedDensityBalance).toEqual(densityBalance);
   });
 
   it('requests large preview bitmaps from the worker and returns the transferred bitmap', async () => {
@@ -1940,5 +2266,40 @@ describe('ImageWorkerClient', () => {
       code: 'GPU_FAILURE',
       level: 'error',
     }));
+  });
+
+  it('passes progress on and keeps a slow request alive while it reports', async () => {
+    vi.useFakeTimers();
+    try {
+      const { ImageWorkerClient } = await import('./imageWorkerClient');
+      const { getActivities } = await import('./activityStore');
+      const client = new ImageWorkerClient();
+      const worker = MockWorker.instances[0];
+      const pending = client.detectDust({ documentId: 'doc-1' } as Parameters<typeof client.detectDust>[0]);
+      await vi.advanceTimersByTimeAsync(0);
+      const { id } = worker.postedMessages[0];
+      const report = (step: string, fraction: number | null) => worker.onmessage?.({ data: { id, progress: { step, fraction } } } as MessageEvent);
+
+      // Well past the 10 s limit in all, but never 10 s without news.
+      for (const fraction of [0.3, 0.5, 0.4]) {
+        await vi.advanceTimersByTimeAsync(9_000);
+        report('Checking marks', fraction);
+      }
+      expect(worker.terminate).not.toHaveBeenCalled();
+      expect(getActivities()).toMatchObject([{ kind: 'dust', step: 'Checking marks', fraction: 0.5 }]);
+
+      worker.onmessage?.({ data: { id, ok: true, payload: { type: 'dust-detect', detectedMarks: [] } } } as MessageEvent);
+      await expect(pending).resolves.toEqual([]);
+      expect(getActivities()).toEqual([]);
+
+      // Silence still counts as a crash.
+      const stuck = client.detectDust({ documentId: 'doc-1' } as Parameters<typeof client.detectDust>[0]);
+      const failure = expect(stuck).rejects.toThrow('timed out');
+      await vi.advanceTimersByTimeAsync(10_001);
+      await failure;
+      expect(getActivities()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

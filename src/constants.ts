@@ -28,6 +28,8 @@ export const DEFAULT_DUST_REMOVAL: DustRemovalSettings = {
 function normalizeDustMark(mark: DustMark | (Partial<DustMark> & Record<string, unknown>)): DustMark | null {
   const source = mark.source === 'auto' ? 'auto' : 'manual';
   const kind = mark.kind === 'path' ? 'path' : 'spot';
+  const review = source === 'auto' && mark.review === true ? { review: true as const }
+    : mark.suggested === true ? { suggested: true as const } : {};
 
   if (kind === 'path') {
     const rawPoints = 'points' in mark && Array.isArray(mark.points) ? mark.points : [];
@@ -62,6 +64,7 @@ function normalizeDustMark(mark: DustMark | (Partial<DustMark> & Record<string, 
       points,
       radius: clamp(Number(mark.radius ?? 0), 0, 1),
       source,
+      ...review,
       ...(widthAlongPath ? { widthAlongPath } : {}),
     };
   }
@@ -73,6 +76,7 @@ function normalizeDustMark(mark: DustMark | (Partial<DustMark> & Record<string, 
     cy: clamp(Number(('cy' in mark ? mark.cy : 0) ?? 0), 0, 1),
     radius: clamp(Number(mark.radius ?? 0), 0, 1),
     source,
+    ...review,
   };
 }
 
@@ -86,6 +90,9 @@ export function resolveDustRemovalSettings(dustRemoval?: Partial<DustRemovalSett
     marks: (dustRemoval?.marks ?? DEFAULT_DUST_REMOVAL.marks)
       .map((mark) => normalizeDustMark(mark))
       .filter((mark): mark is DustMark => mark !== null),
+    ...(dustRemoval?.dismissed?.length ? {
+      dismissed: dustRemoval.dismissed.map((point) => ({ x: clamp(Number(point?.x ?? 0), 0, 1), y: clamp(Number(point?.y ?? 0), 0, 1) })),
+    } : {}),
   };
 }
 
@@ -225,7 +232,7 @@ export const MAX_IMAGE_PIXELS = 120_000_000;
 export const MAX_IMAGE_DIMENSION = 18_000;
 export const MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024;
 export const MAX_HIGH_DEPTH_RAW_PIXELS = 60_000_000;
-export const MAX_OPEN_TABS = 8;
+export const MAX_OPEN_TABS = 40;
 export const PREVIEW_LEVELS = [512, 1024, 2048, 4096];
 export const DIAGNOSTICS_LIMIT = 100;
 export const DARKSLIDE_PRESET_FILE_VERSION = '1.0.0';
@@ -441,21 +448,10 @@ export const DENSITY_TO_POSITIVE_GAMMA = 2.2;
 // Single source of truth — every threshold in the film-base pipeline reads
 // from here; never inline these numbers.
 export const FILM_BASE_CONFIDENCE = {
-  // Below this luminance (0-255) a candidate cannot be "clear film base"
-  // for a negative; it is holder/paper/dense image content.
-  minPlausibleLuminance: 96,
-  // Minimum contiguous candidate coverage (fraction of scanned region).
-  minRegionFraction: 0.005,
-  // Max per-channel std-dev inside a candidate region (texture gate).
-  maxRegionStdDev: 14,
   // Estimate accepted outright at or above this confidence.
   accept: 0.6,
   // Between reject and accept: used, but flagged low-confidence.
   reject: 0.3,
-  // Ceiling for the borderless in-frame estimator: always below `accept`
-  // (so the estimate is used but flagged) yet comfortably above `reject`
-  // (so a strong in-frame patch is never demoted to the percentile fallback).
-  inFrameConfidenceCap: 0.55,
   // If more than this fraction of the positive histogram lands in the
   // bottom 8/255 after inversion, the base is catastrophic.
   maxCrushedFraction: 0.85,
@@ -576,7 +572,7 @@ export const FILM_PROFILES: FilmProfile[] = [
     filmType: 'negative',
     category: 'Ilford',
     description: 'Ultra high-speed B&W with dramatic contrast and punchy tones.',
-    defaultSettings: createDefaultSettings({ saturation: 0, contrast: 40, highlightProtection: 18, blackPoint: 18, whitePoint: 240 }),
+    defaultSettings: createDefaultSettings({ saturation: 0, contrast: 40, highlightProtection: 18, blackPoint: 12, whitePoint: 240 }),
     tonalCharacter: TONAL_CHARACTERS['delta-3200'],
   }),
   createBuiltinProfile({
@@ -1116,7 +1112,7 @@ export const FILM_PROFILES: FilmProfile[] = [
     filmType: 'negative',
     category: 'Kodak',
     description: 'Push-friendly high-speed Kodak B&W profile for low light with strong mids and protected highlights.',
-    defaultSettings: createDefaultSettings({ saturation: 0, contrast: 39, highlightProtection: 20, blackPoint: 17, whitePoint: 240 }),
+    defaultSettings: createDefaultSettings({ saturation: 0, contrast: 39, highlightProtection: 20, blackPoint: 12, whitePoint: 240 }),
     tonalCharacter: TONAL_CHARACTERS['ektapan-p3200'],
   }),
   createBuiltinProfile({
@@ -1382,10 +1378,93 @@ export const FILM_PROFILES: FilmProfile[] = [
   }),
 ];
 
+// Kept subtle. Frontier and Noritsu follow what labs and photographers agree on
+// about those scanners; nothing solid was found about the Agfa d-Lab. Sources in
+// Docs/film-bench-findings.md, section 14.
 export const LAB_STYLE_PROFILES: LabStyleProfile[] = [
   {
-    id: 'lab-frontier-classic',
+    id: 'lab-frontier-classic-2',
     name: 'Lab: Frontier Classic',
+    description: 'Punchy and vivid, with deep blacks, golden skin and slightly cool shadows.',
+    toneCurve: [{ x: 0, y: 0 }, { x: 32, y: 27 }, { x: 64, y: 59 }, { x: 128, y: 128 }, { x: 192, y: 197 }, { x: 232, y: 236 }, { x: 255, y: 252 }],
+    channelCurves: {
+      r: [{ x: 0, y: 0 }, { x: 56, y: 53 }, { x: 150, y: 156 }, { x: 255, y: 255 }],
+      g: [{ x: 0, y: 0 }, { x: 56, y: 56 }, { x: 150, y: 150 }, { x: 255, y: 254 }],
+      b: [{ x: 0, y: 2 }, { x: 56, y: 58 }, { x: 150, y: 145 }, { x: 255, y: 250 }],
+    },
+    tonalCharacterOverride: { shadowLift: 0.02, highlightRolloff: 0.55 },
+    saturationBias: 6,
+    temperatureBias: 0,
+    blackAndWhiteToneCurve: [{ x: 0, y: 0 }, { x: 32, y: 29 }, { x: 64, y: 61 }, { x: 128, y: 128 }, { x: 192, y: 194 }, { x: 255, y: 254 }],
+  },
+  {
+    id: 'lab-frontier-modern-2',
+    name: 'Lab: Frontier Modern',
+    description: 'A lighter touch of the Frontier look: a little punch, mild golden skin.',
+    toneCurve: [{ x: 0, y: 0 }, { x: 32, y: 29 }, { x: 64, y: 61 }, { x: 128, y: 128 }, { x: 192, y: 195 }, { x: 232, y: 234 }, { x: 255, y: 253 }],
+    channelCurves: {
+      r: [{ x: 0, y: 0 }, { x: 56, y: 55 }, { x: 150, y: 153 }, { x: 255, y: 255 }],
+      g: [{ x: 0, y: 0 }, { x: 128, y: 128 }, { x: 255, y: 254 }],
+      b: [{ x: 0, y: 1 }, { x: 56, y: 57 }, { x: 150, y: 148 }, { x: 255, y: 252 }],
+    },
+    tonalCharacterOverride: { shadowLift: 0.02, highlightRolloff: 0.45 },
+    saturationBias: 3,
+    temperatureBias: 0,
+    blackAndWhiteToneCurve: [{ x: 0, y: 0 }, { x: 32, y: 30 }, { x: 64, y: 62 }, { x: 128, y: 128 }, { x: 192, y: 193 }, { x: 255, y: 254 }],
+  },
+  {
+    id: 'lab-noritsu-2',
+    name: 'Lab: Noritsu',
+    description: 'Softer and flatter, with open shadows, peach skin and muted color.',
+    toneCurve: [{ x: 0, y: 4 }, { x: 32, y: 38 }, { x: 64, y: 69 }, { x: 128, y: 130 }, { x: 192, y: 190 }, { x: 232, y: 228 }, { x: 255, y: 251 }],
+    channelCurves: {
+      r: [{ x: 0, y: 0 }, { x: 56, y: 57 }, { x: 150, y: 154 }, { x: 255, y: 255 }],
+      g: [{ x: 0, y: 0 }, { x: 56, y: 56 }, { x: 150, y: 149 }, { x: 255, y: 254 }],
+      b: [{ x: 0, y: 0 }, { x: 56, y: 56 }, { x: 150, y: 149 }, { x: 255, y: 253 }],
+    },
+    tonalCharacterOverride: { shadowLift: 0.04, highlightRolloff: 0.42 },
+    saturationBias: -4,
+    temperatureBias: 0,
+    blackAndWhiteToneCurve: [{ x: 0, y: 2 }, { x: 32, y: 35 }, { x: 64, y: 66 }, { x: 128, y: 128 }, { x: 192, y: 190 }, { x: 255, y: 253 }],
+  },
+  {
+    id: 'lab-neutral',
+    name: 'Lab: Neutral',
+    description: 'Minimal transfer curve and color bias for manual grading.',
+    toneCurve: [{ x: 0, y: 0 }, { x: 255, y: 255 }],
+    tonalCharacterOverride: { shadowLift: 0.02, highlightRolloff: 0.35 },
+    saturationBias: 0,
+    temperatureBias: 0,
+  },
+  {
+    id: 'lab-agfa-2',
+    name: 'Lab: Agfa d-Lab',
+    description: 'Cooler midtones with muted saturation and slight green bias.',
+    toneCurve: [
+      { x: 0, y: 4 },
+      { x: 40, y: 38 },
+      { x: 100, y: 100 },
+      { x: 170, y: 176 },
+      { x: 230, y: 234 },
+      { x: 255, y: 250 },
+    ],
+    channelCurves: {
+      g: [{ x: 0, y: 2 }, { x: 128, y: 132 }, { x: 255, y: 252 }],
+      b: [{ x: 0, y: 2 }, { x: 128, y: 130 }, { x: 255, y: 250 }],
+    },
+    tonalCharacterOverride: { shadowLift: 0.06, highlightRolloff: 0.48, midtoneAnchor: -0.005 },
+    saturationBias: -4,
+    temperatureBias: -3,
+    blackAndWhiteToneCurve: [{ x: 0, y: 0 }, { x: 32, y: 30 }, { x: 64, y: 62 }, { x: 128, y: 128 }, { x: 192, y: 193 }, { x: 255, y: 254 }],
+  },
+];
+
+// The styles as they were in 1.3. Edits and presets saved with one keep their
+// look; new pictures are offered the styles above. Do not improve them.
+export const LEGACY_LAB_STYLE_PROFILES: LabStyleProfile[] = [
+  {
+    id: 'lab-frontier-classic',
+    name: 'Lab: Frontier Classic (1.3)',
     description: 'Warm, saturated color with lifted blacks and a gentle shoulder.',
     toneCurve: [
       { x: 0, y: 10 },
@@ -1406,7 +1485,7 @@ export const LAB_STYLE_PROFILES: LabStyleProfile[] = [
   },
   {
     id: 'lab-frontier-modern',
-    name: 'Lab: Frontier Modern',
+    name: 'Lab: Frontier Modern (1.3)',
     description: 'Cleaner highlights with a lighter Frontier-style color signature.',
     toneCurve: [
       { x: 0, y: 6 },
@@ -1426,7 +1505,7 @@ export const LAB_STYLE_PROFILES: LabStyleProfile[] = [
   },
   {
     id: 'lab-noritsu',
-    name: 'Lab: Noritsu',
+    name: 'Lab: Noritsu (1.3)',
     description: 'Cooler, straighter midtones with slightly firmer contrast.',
     toneCurve: [
       { x: 0, y: 2 },
@@ -1440,17 +1519,8 @@ export const LAB_STYLE_PROFILES: LabStyleProfile[] = [
     temperatureBias: -5,
   },
   {
-    id: 'lab-neutral',
-    name: 'Lab: Neutral',
-    description: 'Minimal transfer curve and color bias for manual grading.',
-    toneCurve: [{ x: 0, y: 0 }, { x: 255, y: 255 }],
-    tonalCharacterOverride: { shadowLift: 0.02, highlightRolloff: 0.35 },
-    saturationBias: 0,
-    temperatureBias: 0,
-  },
-  {
     id: 'lab-agfa',
-    name: 'Lab: Agfa d-Lab',
+    name: 'Lab: Agfa d-Lab (1.3)',
     description: 'Cooler midtones with muted saturation and slight green bias.',
     toneCurve: [
       { x: 0, y: 4 },
@@ -1471,5 +1541,29 @@ export const LAB_STYLE_PROFILES: LabStyleProfile[] = [
 ];
 
 export const LAB_STYLE_PROFILES_MAP: Record<string, LabStyleProfile> = Object.fromEntries(
-  LAB_STYLE_PROFILES.map((profile) => [profile.id, profile]),
+  [...LAB_STYLE_PROFILES, ...LEGACY_LAB_STYLE_PROFILES].map((profile) => [profile.id, profile]),
 );
+
+const BLACK_AND_WHITE_LAB_STYLES: Record<string, LabStyleProfile> = Object.fromEntries(
+  Object.values(LAB_STYLE_PROFILES_MAP).map((profile) => (
+    [profile.id, profile.blackAndWhiteToneCurve
+      ? { ...profile, toneCurve: profile.blackAndWhiteToneCurve, channelCurves: undefined, tonalCharacterOverride: undefined }
+      : profile]
+  )),
+);
+
+/** The lab style to render with, or null when the picture has none. */
+export function resolveLabStyle(
+  labStyleId: string | null | undefined,
+  profile: Pick<FilmProfile, 'type'>,
+  settings: Pick<ConversionSettings, 'blackAndWhite'>,
+): LabStyleProfile | null {
+  if (!labStyleId) return null;
+  const monochrome = profile.type === 'bw' || settings.blackAndWhite.enabled;
+  return (monochrome ? BLACK_AND_WHITE_LAB_STYLES : LAB_STYLE_PROFILES_MAP)[labStyleId] ?? null;
+}
+
+/** The current version of a style, for new pictures. */
+export function getCurrentLabStyleId(labStyleId: string): string {
+  return LEGACY_LAB_STYLE_PROFILES.some((profile) => profile.id === labStyleId) ? `${labStyleId}-2` : labStyleId;
+}

@@ -50,6 +50,21 @@ export function addRecentFile(entry: Omit<RecentFileEntry, 'timestamp'>): void {
 export function clearRecentFiles(): void {
   localStorage.removeItem(STORAGE_KEY);
   void syncRecentFilesToMenu();
+  void forgetClearedFiles();
+}
+
+/** Withdraws access to the cleared files, except those a saved session reopens. */
+async function forgetClearedFiles(): Promise<void> {
+  try {
+    const [{ forgetOpenedFiles, isDesktopShell }, { loadSessions }] = await Promise.all([
+      import('./fileBridge'),
+      import('./sessionStore'),
+    ]);
+    if (!isDesktopShell()) return;
+    await forgetOpenedFiles((await loadSessions()).flatMap((session) => session.frames.map((frame) => frame.path)));
+  } catch {
+    // Best-effort: the files stay readable, as they were before.
+  }
 }
 
 export async function syncRecentFilesToMenu(): Promise<void> {

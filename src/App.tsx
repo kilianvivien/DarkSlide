@@ -1,32 +1,37 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Analytics } from '@vercel/analytics/react';
-import { DEFAULT_DUST_REMOVAL, DEFAULT_EXPORT_OPTIONS, DEFAULT_NOTIFICATION_SETTINGS, FILM_PROFILES, LAB_STYLE_PROFILES, LAB_STYLE_PROFILES_MAP, LIGHT_SOURCE_PROFILES, resolveDustRemovalSettings } from './constants';
+import { DEFAULT_DUST_REMOVAL, DEFAULT_EXPORT_OPTIONS, DEFAULT_NOTIFICATION_SETTINGS, FILM_PROFILES, getCurrentLabStyleId, LAB_STYLE_PROFILES, LIGHT_SOURCE_PROFILES, resolveLabStyle, resolveDustRemovalSettings } from './constants';
+import { DustAnswers, withAnswers, withMarks } from './utils/dustReview';
+import { useEvent } from './hooks/useEvent';
 import { AppShell } from './components/AppShell';
 import { RollInfoModal } from './components/RollInfoModal';
+import { DustReviewModal } from './components/DustReviewModal';
 import { UpdateBanner } from './components/UpdateBanner';
 import { APP_VERSION_LABEL } from './appVersion';
 import { ColorMatrix, ConversionSettings, CropTab, DocumentHistoryEntry, EditorTool, ExportOptions, FilmProfile, HistogramMode, InputProfileSpec, InteractionQuality, MaskTuning, NotificationSettings, PointPickerMode, RenderBackendDiagnostics, Roll, TonalCharacter, WorkspaceDocument } from './types';
 import { useCustomPresets } from './hooks/useCustomPresets';
 import { useAppShortcuts } from './hooks/useAppShortcuts';
+import { isModalOpen } from './hooks/useModalA11y';
 import { useDocumentTabs } from './hooks/useDocumentTabs';
 import { isEditorTool } from './components/ToolRail';
 import { useRenderQueue } from './hooks/useRenderQueue';
 import { useWorkspaceCommands } from './hooks/useWorkspaceCommands';
 import { useCustomLightSources } from './hooks/useCustomLightSources';
 import { useViewportZoom, WheelZoomOptions } from './hooks/useViewportZoom';
+import { useRollMatching } from './hooks/useRollMatching';
 import { useRolls } from './hooks/useRolls';
+import { useSessionRecovery } from './hooks/useSessionRecovery';
+import { MissingScansModal } from './components/MissingScansModal';
 import { isUpdateOffered, updateDownloadPercent, useAutoUpdate } from './hooks/useAutoUpdate';
 import { appendDiagnostic } from './utils/diagnostics';
-import { confirmDeleteRoll, confirmFilmBaseReanalysis, confirmIncludeManualCrops, confirmOverwriteAutoAdjust, confirmReplacePresetLibrary, confirmRestartForUpdate, confirmSyncFilmBase, confirmSyncSettings, isDesktopShell, openDirectory, openImageFileByPath, openPresetBackupFile, promptText, registerBeforeUnloadGuard, savePresetBackupFile, saveExportBlob, saveToDirectory } from './utils/fileBridge';
+import { confirmDeleteRoll, confirmFilmBaseReanalysis, confirmIncludeManualCrops, confirmOverwriteAutoAdjust, confirmReplacePresetLibrary, confirmRestartForUpdate, confirmSyncFilmBase, confirmSyncSettings, isDesktopShell, openDroppedFiles, openImageFileByPath, openPresetBackupFile, promptText, registerBeforeUnloadGuard, savePresetBackupFile } from './utils/fileBridge';
 import { AUTO_APPLY_NONE_PRESET_ID, loadPreferences, savePreferences, UserPreferences } from './utils/preferenceStore';
 import { ImageWorkerClient } from './utils/imageWorkerClient';
 import { cubeLutSignature } from './utils/cubeLut';
 import { computeHighlightDensity, getTransformedDimensions } from './utils/imagePipeline';
 import { applyStabilizedFrameToTab, planRollFrames, RollFrameMeasurement } from './utils/rollCropStabilization';
-import { captureThumbnail, FilmstripThumbnail, getThumbnailKey } from './utils/filmstripThumbnails';
-import { applySelectionClick, FilmstripSelection, reconcileSelection } from './utils/filmstripSelection';
+import { captureFramePicture, captureThumbnail, getThumbnailKey, readFramePicture } from './utils/filmstripThumbnails';
 import { mergeSyncedSettings } from './utils/settingsSync';
-import { FrameExportProgress } from './components/ExportFramesControl';
 import { appendDocumentHistory } from './hooks/useDocumentTabs';
 import { analyzeMonochromeSuggestion } from './utils/autoAnalysis';
 import { createPresetBackupFile, validatePresetBackupFile } from './utils/presetStore';
@@ -36,9 +41,12 @@ import { BlockingOverlayState, createDocumentColorManagement, formatError, getCa
 import { loadMaxResidentDocs, MaxResidentDocs } from './utils/residentDocsStore';
 import { createFromCurrentSettings, loadQuickExportPresets, saveQuickExportPresets } from './utils/quickExportStore';
 import { usesColorChannelPipeline } from './utils/pipelineIntent';
-import { resolveDocumentProfile, resolveProfileApplication } from './utils/presetRecipe';
+import { refitTone, resolveDocumentProfile, resolveProfileApplication, switchConversion } from './utils/presetRecipe';
+import { useFilmstrip } from './hooks/useFilmstrip';
+import { useDustDetection } from './hooks/useDustDetection';
+import { saveAutoDust } from './utils/autoDustStore';
+import { useFrameExport } from './hooks/useFrameExport';
 import { useContactSheet } from './hooks/useContactSheet';
-import { loadFilmstripCollapsed, saveFilmstripCollapsed } from './utils/filmstripVisibility';
 import { normalizeExportOptions } from './utils/exportOptions';
 
 function createDocumentHistoryEntry(document: Pick<WorkspaceDocument, 'settings' | 'labStyleId'>): DocumentHistoryEntry {
@@ -51,6 +59,9 @@ function createDocumentHistoryEntry(document: Pick<WorkspaceDocument, 'settings'
 // How long the viewport must hold still before the preview is re-rendered at
 // its new resolution.
 const VIEWPORT_RESIZE_SETTLE_MS = 160;
+
+// Keeps the start of a desktop error, such as "File not found".
+const formatFullError = (error: unknown) => formatError(error, { preservePrefix: true });
 
 export default function App() {
   const RENDER_INDICATOR_DELAY_MS = 450;
@@ -121,7 +132,6 @@ export default function App() {
   const [previewProfileId, setPreviewProfileId] = useState<string | null>(null);
   const [dustBrushActive, setDustBrushActive] = useState(false);
   const [selectedDustMarkId, setSelectedDustMarkId] = useState<string | null>(null);
-  const [isDetectingDust, setIsDetectingDust] = useState(false);
   const [cropTab, setCropTab] = useState<CropTab>(() => initialPreferences?.cropTab ?? 'Film');
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showBatchModal, setShowBatchModal] = useState(false);
@@ -190,7 +200,7 @@ export default function App() {
   ));
   const [defaultLabStyleId, setDefaultLabStyleId] = useState<string>(() => (
     typeof window !== 'undefined'
-      ? window.localStorage.getItem('darkslide_default_lab_style') ?? ''
+      ? getCurrentLabStyleId(window.localStorage.getItem('darkslide_default_lab_style') ?? '')
       : ''
   ));
   const [defaultImportPresetId, setDefaultImportPresetId] = useState<string | null>(() => initialPreferences?.autoApplyPresetId ?? null);
@@ -200,6 +210,11 @@ export default function App() {
   const displayCanvasRef = useRef<HTMLCanvasElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const workerClientRef = useRef<ImageWorkerClient | null>(null);
+  const {
+    filmstripSelection, handleFilmstripFrameClick, handleClearFilmstripSelection,
+    filmstripCollapsed, handleToggleFilmstrip, filmstripThumbnails, setFilmstripThumbnails,
+    framePicturesRef, isRunningSelectionAction, setIsRunningSelectionAction,
+  } = useFilmstrip({ tabs, activeTabId, setActiveTabId, status: documentState?.status, workerClientRef });
   const activeDocumentIdRef = useRef<string | null>(null);
   const activeRenderRequestRef = useRef<{ documentId: string; revision: number } | null>(null);
   const hasVisiblePreviewRef = useRef(false);
@@ -212,7 +227,8 @@ export default function App() {
     /** Settled, processed render of the real crop: worth a filmstrip thumbnail. */
     captureThumbnail: boolean;
   } | null>(null);
-  const [filmstripThumbnails, setFilmstripThumbnails] = useState<Record<string, FilmstripThumbnail>>({});
+
+  const drawnDocumentIdRef = useRef<string | null>(null);
   const currentPreviewImageDataRef = useRef<ImageData | null>(null);
   const previewRetryFrameRef = useRef<number | null>(null);
   const interactivePreviewFrameRef = useRef<number | null>(null);
@@ -439,6 +455,7 @@ export default function App() {
   }, [allLightSourceProfiles]);
   const {
     rolls,
+    getRollById,
     updateRoll,
     deleteRoll,
     assignToRoll,
@@ -520,10 +537,9 @@ export default function App() {
     });
   }, [defaultImportPresetId, persistedProfiles]);
 
-  const getRollById = useCallback((rollId: string | null) => (
-    rollId ? rolls.get(rollId) ?? null : null
-  ), [rolls]);
-  const activeRoll = useMemo(() => getRollById(documentState?.rollId ?? null), [documentState?.rollId, getRollById]);
+  const activeRoll = rolls.get(documentState?.rollId ?? '') ?? null;
+  // Changes with the rolls, so that the filmstrip draws again.
+  const getShownRoll = useCallback((rollId: string | null) => rolls.get(rollId ?? '') ?? null, [rolls]);
 
   const resolveRollId = useCallback((nativePath: string | null | undefined) => {
     if (!nativePath) {
@@ -539,10 +555,10 @@ export default function App() {
   const activeProfile = documentState
     ? resolveDocumentProfile(documentState, profilesById, fallbackProfile)
     : fallbackProfile;
-  const activeLabStyle = useMemo(
-    () => (documentState?.labStyleId ? LAB_STYLE_PROFILES_MAP[documentState.labStyleId] ?? null : null),
-    [documentState?.labStyleId],
-  );
+  // Review of the doubtful dust marks, one at a time. It belongs to one document.
+  const [dustReview, setDustReview] = useState<{ documentId: string; inspect: boolean } | null>(null);
+  const isDustReviewOpen = dustReview !== null && dustReview.documentId === documentState?.id;
+  const activeLabStyle = documentState ? resolveLabStyle(documentState.labStyleId, activeProfile, documentState.settings) : null;
   const previewProfile = documentState && previewProfileId && previewProfileId !== documentState.profileId
     ? profilesById.get(previewProfileId) ?? null
     : null;
@@ -551,23 +567,23 @@ export default function App() {
   // does not jump while browsing.
   const profilePreviewState = useMemo(() => {
     if (!documentState || !previewProfile) return null;
-    const applied = resolveProfileApplication(previewProfile, documentState);
+    const applied = resolveProfileApplication(previewProfile, documentState, { profile: activeProfile, defaultLightSourceId });
     const settings: ConversionSettings = {
       ...applied.settings,
       crop: structuredClone(documentState.settings.crop),
       rotation: documentState.settings.rotation,
       levelAngle: documentState.settings.levelAngle,
       dustRemoval: applied.settings.dustRemoval && documentState.settings.dustRemoval
-        ? { ...applied.settings.dustRemoval, marks: documentState.settings.dustRemoval.marks }
+        ? { ...applied.settings.dustRemoval, marks: documentState.settings.dustRemoval.marks, dismissed: documentState.settings.dustRemoval.dismissed }
         : applied.settings.dustRemoval,
     };
     return {
       profile: previewProfile,
       settings,
-      labStyle: applied.labStyleId ? LAB_STYLE_PROFILES_MAP[applied.labStyleId] ?? null : null,
+      labStyle: resolveLabStyle(applied.labStyleId, previewProfile, settings),
       lightSourceId: applied.lightSourceId,
     };
-  }, [documentState, previewProfile]);
+  }, [activeProfile, defaultLightSourceId, documentState, previewProfile]);
   const renderProfile = profilePreviewState?.profile ?? activeProfile;
   const savePresetTags = useMemo(() => (
     documentState
@@ -960,12 +976,8 @@ export default function App() {
       return;
     }
 
-    void worker
-      .trimResidentDocuments(maxResidentDocs, activeTabId)
-      .then(() => refreshRenderBackendDiagnostics())
-      .catch(() => {
-        // Ignore resident-doc trimming failures and keep the editor responsive.
-      });
+    worker.trimResidentDocuments(maxResidentDocs, activeTabId);
+    void refreshRenderBackendDiagnostics();
   }, [activeTabId, maxResidentDocs, refreshRenderBackendDiagnostics, tabs.length]);
 
   useEffect(() => {
@@ -1124,6 +1136,17 @@ export default function App() {
     }
   }, []);
 
+  const keepFramePicture = useCallback((document: WorkspaceDocument, source: HTMLCanvasElement) => {
+    const { id, settings } = document;
+    const url = captureThumbnail(source);
+    if (!url) return;
+    setFilmstripThumbnails((current) => ({ ...current, [id]: { url, key: getThumbnailKey(document) } }));
+    void captureFramePicture(source).then((picture) => {
+      const isOpen = tabsRef.current.some((tab) => tab.id === id);
+      if (picture && isOpen) framePicturesRef.current.set(id, { picture, angle: settings.rotation + settings.levelAngle });
+    });
+  }, [tabsRef, framePicturesRef, setFilmstripThumbnails]);
+
   const flushPendingPreview = useCallback(function attemptPreviewDraw(attempt = 0) {
     const pendingPreview = pendingPreviewRef.current;
     if (!pendingPreview) {
@@ -1141,13 +1164,10 @@ export default function App() {
     const canvasDrawMs = drawPreview(pendingPreview.imageData, pendingPreview.imageBitmap);
     if (canvasDrawMs !== null) {
       pendingPreviewRef.current = null;
+      drawnDocumentIdRef.current = pendingPreview.documentId;
       if (pendingPreview.captureThumbnail && displayCanvasRef.current) {
-        const url = captureThumbnail(displayCanvasRef.current);
         const thumbnailDocument = tabsRef.current.find((tab) => tab.id === pendingPreview.documentId)?.document ?? null;
-        if (url && thumbnailDocument) {
-          const key = getThumbnailKey(thumbnailDocument);
-          setFilmstripThumbnails((current) => ({ ...current, [pendingPreview.documentId]: { url, key } }));
-        }
+        if (thumbnailDocument) keepFramePicture(thumbnailDocument, displayCanvasRef.current);
       }
       setRenderedPreviewAngle(pendingPreview.angle);
       setPreviewVisibility(true);
@@ -1178,7 +1198,24 @@ export default function App() {
     previewRetryFrameRef.current = window.requestAnimationFrame(() => {
       attemptPreviewDraw(attempt + 1);
     });
-  }, [drawPreview, setPreviewVisibility, tabsRef]);
+  }, [drawPreview, keepFramePicture, setPreviewVisibility, tabsRef]);
+
+  // Reading a scan again takes a second or two. Until then, show the frame as
+  // it last looked instead of the one that was open before.
+  useEffect(() => {
+    const kept = activeTabId ? framePicturesRef.current.get(activeTabId) : undefined;
+    if (!activeTabId || !kept || !workerClientRef.current?.isAsleep(activeTabId)) return undefined;
+    let isCurrent = true;
+    drawnDocumentIdRef.current = null;
+    void readFramePicture(kept.picture).then((picture) => {
+      if (!isCurrent || !picture || drawnDocumentIdRef.current === activeTabId) return;
+      drawPreview(picture, null);
+      setRenderedPreviewAngle(kept.angle);
+      setPreviewVisibility(true);
+      lastCompletedSettledRenderKeyRef.current = null;
+    }).catch(() => undefined);
+    return () => { isCurrent = false; };
+  }, [activeTabId, drawPreview, setPreviewVisibility, framePicturesRef]);
 
   useEffect(() => {
     if (!displayCanvasRef.current) {
@@ -1558,7 +1595,7 @@ export default function App() {
     // Preview renders and a full-resolution export share one worker thread and
     // one GPU device. Queue previews until the export is done rather than
     // interleaving them with it.
-    paused: isExportInFlight,
+    paused: isExportInFlight || isDustReviewOpen,
   });
 
   useEffect(() => {
@@ -1823,8 +1860,63 @@ export default function App() {
     ultraSmoothDragEnabled,
   ]);
 
+  /** How a frame converts with its own settings, preset, lab style and light source. */
+  const getDocumentLook = useCallback((document: WorkspaceDocument) => {
+    const profile = resolveDocumentProfile(document, profilesById, fallbackProfile);
+    const labStyle = resolveLabStyle(document.labStyleId, profile, document.settings);
+    return {
+      documentId: document.id,
+      settings: document.settings,
+      isColor: usesColorChannelPipeline(profile),
+      profileId: profile.id,
+      filmType: profile.filmType,
+      inputProfileId: getResolvedInputProfileId(document.source, document.colorManagement),
+      flareFloor: document.estimatedFlare,
+      lightSourceBias: lightSourceProfilesById.get(document.lightSourceId ?? 'auto')?.spectralBias ?? [1, 1, 1] as [number, number, number],
+      maskTuning: profile.maskTuning,
+      colorMatrix: profile.colorMatrix,
+      tonalCharacter: profile.tonalCharacter,
+      cubeLut: profile.lut ?? null,
+      labStyleToneCurve: labStyle?.toneCurve,
+      labStyleChannelCurves: labStyle?.channelCurves,
+      labTonalCharacterOverride: labStyle?.tonalCharacterOverride,
+      labSaturationBias: labStyle?.saturationBias ?? 0,
+      labTemperatureBias: labStyle?.temperatureBias ?? 0,
+    };
+  }, [fallbackProfile, lightSourceProfilesById, profilesById]);
+
+  // When several scans open in a row, each one leaves the screen before its
+  // first preview is ready, so its filmstrip picture is made on the way.
+  const pictureFrame = useCallback(async (document: WorkspaceDocument) => {
+    try {
+      const result = await workerClientRef.current?.render({
+        ...getDocumentLook(document),
+        estimatedDensityBalance: document.estimatedDensityBalance ?? null,
+        outputProfileId: document.colorManagement.outputProfileId,
+        revision: 0,
+        targetMaxDimension: 1024,
+        comparisonMode: 'processed',
+        background: true,
+      });
+      if (!result) return;
+      const canvas = window.document.createElement('canvas');
+      canvas.width = result.width;
+      canvas.height = result.height;
+      getCanvas2dContext(canvas)?.putImageData(normalizePreviewImageData(result.imageData, result.width, result.height), 0, 0);
+      keepFramePicture(document, canvas);
+    } catch {
+      // The frame still opens; its picture comes with its first preview.
+    }
+  }, [getDocumentLook, keepFramePicture]);
+
+  const invalidatePreview = useCallback(() => { lastCompletedSettledRenderKeyRef.current = null; }, []);
+  const { matchOpenedFrames, matchRoll, setRollReference, undoRollMatch, pictureOpenedFrame } = useRollMatching({
+    tabsRef, workerClientRef, profilesById, fallbackProfile, updateTabById, getRollById, updateRoll, pictureFrame, invalidatePreview,
+  });
+
   const {
     importFile,
+    importFiles,
     handleSettingsChange,
     handleLabStyleChange,
     handleSidebarTabChange,
@@ -1966,7 +2058,12 @@ export default function App() {
     getErrorCode,
     resolveRollId,
     getRollById,
+    pictureFrame: pictureOpenedFrame,
+    onFramesOpened: matchOpenedFrames,
   });
+
+  const sessionRecovery = useSessionRecovery({ tabs, activeTabId, setActiveTabId, importFile, formatError: formatFullError });
+  const flushSession = sessionRecovery.flush;
 
   const handleOverlayLevelAngleChange = useCallback((levelAngle: number) => {
     handleSettingsChange({ levelAngle });
@@ -1987,6 +2084,11 @@ export default function App() {
     void import('@tauri-apps/api/webview')
       .then(({ getCurrentWebview }) => getCurrentWebview().onDragDropEvent((event) => {
         const payload = event.payload;
+        // An open dialog takes its own drops or none.
+        if (isModalOpen()) {
+          setIsDragActive(false);
+          return;
+        }
         if (payload.type === 'enter' || payload.type === 'over') {
           setIsDragActive(true);
           return;
@@ -1998,22 +2100,14 @@ export default function App() {
 
         setIsDragActive(false);
         void (async () => {
-          for (const path of payload.paths) {
-            try {
-              const result = await openImageFileByPath(path);
-              if (result) {
-                await importFile(result.file, result.path, result.size);
-              }
-            } catch (dropError) {
-              const message = formatError(dropError, { preservePrefix: true });
-              appendDiagnostic({
-                level: 'error',
-                code: 'DROP_IMPORT_FAILED',
-                message,
-                context: { path },
-              });
-              setError(`Could not import dropped file. ${message}`);
-            }
+          try {
+            const dropped = await openDroppedFiles(payload.paths);
+            if (dropped.length === 0) setError('There are no scans in this folder.');
+            await importFiles(dropped);
+          } catch (dropError) {
+            const message = formatError(dropError, { preservePrefix: true });
+            appendDiagnostic({ level: 'error', code: 'DROP_IMPORT_FAILED', message, context: { paths: payload.paths.length } });
+            setError(`Could not import dropped file. ${message}`);
           }
         })();
       }))
@@ -2036,7 +2130,7 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [importFile, usesNativeFileDialogs]);
+  }, [importFiles, usesNativeFileDialogs]);
 
   useEffect(() => {
     convertToBlackAndWhiteActionRef.current = (documentId: string) => {
@@ -2183,22 +2277,20 @@ export default function App() {
   }, []);
 
   const handleDustRemovalChange = useCallback((dustRemoval: ConversionSettings['dustRemoval']) => {
+    // The choice also holds for the scans opened next.
+    const enabled = dustRemoval?.autoEnabled ?? false;
+    if (enabled !== (documentState?.settings.dustRemoval?.autoEnabled ?? false)) saveAutoDust(enabled);
     handleSettingsChange({
       dustRemoval: resolveDustRemovalSettings(dustRemoval ?? DEFAULT_DUST_REMOVAL),
     });
-  }, [handleSettingsChange]);
+  }, [documentState?.settings.dustRemoval?.autoEnabled, handleSettingsChange]);
 
   const handleDustOverlayChange = useCallback((marks: NonNullable<ConversionSettings['dustRemoval']>['marks']) => {
     const resolvedDustRemoval = resolveDustRemovalSettings(documentState?.settings.dustRemoval ?? DEFAULT_DUST_REMOVAL);
     if (selectedDustMarkId && !marks.some((mark) => mark.id === selectedDustMarkId)) {
       setSelectedDustMarkId(null);
     }
-    handleSettingsChange({
-      dustRemoval: {
-        ...resolvedDustRemoval,
-        marks,
-      },
-    });
+    handleSettingsChange({ dustRemoval: withMarks(resolvedDustRemoval, marks) });
   }, [documentState?.settings.dustRemoval, handleSettingsChange, selectedDustMarkId]);
 
   const handlePresetSelection = useCallback((profile: FilmProfile) => {
@@ -2357,6 +2449,7 @@ export default function App() {
           ...previous,
           estimatedFilmBaseSample: applied.estimatedFilmBaseSample,
           estimatedFilmBase: applied.estimatedFilmBase,
+          rollMatch: null,
           estimatedDensityBalance: applied.estimatedDensityBalance,
         }
         : previous);
@@ -2379,6 +2472,39 @@ export default function App() {
       setIsReanalyzingFilmBase(false);
     }
   }, [documentState, setDocumentState, showTransientNotice, setError, tabsRef]);
+
+  // Switches a reopened 1.3 edit between its own analysis and today's. The
+  // settings stay untouched, so switching back restores the saved look.
+  const handleToggleConversionUpdate = useCallback(async () => {
+    const worker = workerClientRef.current;
+    const update = documentState?.conversionUpdate;
+    if (!worker || !documentState || !update) return;
+    const documentId = documentState.id;
+    const active = update.active === 'saved' ? 'current' : 'saved';
+    const analysis = update[active];
+    try {
+      const applied = await worker.applyFilmBaseEstimate({
+        documentId,
+        estimatedFilmBase: analysis.filmBase,
+        estimatedDensityBalance: analysis.densityBalance,
+      });
+      updateTabById(documentId, (tab) => ({
+        ...tab,
+        document: {
+          ...tab.document,
+          estimatedFilmBaseSample: applied.estimatedFilmBaseSample,
+          estimatedFilmBase: applied.estimatedFilmBase,
+          estimatedDensityBalance: applied.estimatedDensityBalance,
+          estimatedFlare: analysis.flare,
+          ...switchConversion(tab.document, activeProfile, active),
+          dirty: true,
+        },
+      }));
+      lastCompletedSettledRenderKeyRef.current = null;
+    } catch (updateError) {
+      setError(`Could not switch the conversion. ${formatError(updateError)}`);
+    }
+  }, [activeProfile, documentState, setError, updateTabById]);
 
   const handleToggleDustBrush = useCallback(() => {
     handleDustBrushActiveChange(!dustBrushActive);
@@ -2436,79 +2562,52 @@ export default function App() {
     });
   }, [documentState, handleSettingsChange, pushHistoryEntry, selectedDustMarkId]);
 
-  const handleDetectDust = useCallback(async () => {
+  const getDocumentFilmType = useCallback((document: WorkspaceDocument) => (
+    resolveDocumentProfile(document, profilesById, fallbackProfile).filmType
+  ), [fallbackProfile, profilesById]);
+  const recordUndoStep = useCallback((document: WorkspaceDocument) => {
+    pushHistoryEntry(createDocumentHistoryEntry(document));
+  }, [pushHistoryEntry]);
+  const { detectNow: handleDetectDust, isDetecting: isDetectingDust, withAutoDust } = useDustDetection({
+    tabsRef, workerClientRef, activeDocument: documentState, getFilmType: getDocumentFilmType, updateTabById,
+    recordUndoStep, showNotice: showTransientNotice,
+  });
+
+  const loadDustCrops = useEvent((markId: string) => {
     const worker = workerClientRef.current;
-    if (!worker || !documentState || isDetectingDust) {
-      return;
+    if (!worker || !documentState) {
+      return Promise.reject(new Error('No image is open.'));
     }
-
-    const dustRemoval = resolveDustRemovalSettings(documentState.settings.dustRemoval ?? DEFAULT_DUST_REMOVAL);
-    setIsDetectingDust(true);
-    try {
-      const detectedMarks = await worker.detectDust(
-        {
-          documentId: documentState.id,
-          settings: documentState.settings,
-          isColor: usesColorChannelPipeline({ type: activeProfile.type }),
-          profileId: activeProfile.id,
-          filmType: activeProfile.filmType,
-          cubeLut: activeProfile.lut ?? null,
-          flareFloor: documentState.estimatedFlare ?? null,
-          lightSourceBias: lightSourceProfilesById.get(documentState.lightSourceId ?? 'auto')?.spectralBias ?? [1, 1, 1],
-          sensitivity: dustRemoval.autoSensitivity,
-          maxRadius: dustRemoval.autoMaxRadius,
-          mode: dustRemoval.autoDetectMode,
-        },
-      );
-      const latestDocument = tabsRef.current.find((tab) => tab.id === documentState.id)?.document ?? null;
-      if (!latestDocument) {
-        return;
-      }
-
-      const latestDustRemoval = resolveDustRemovalSettings(latestDocument.settings.dustRemoval ?? DEFAULT_DUST_REMOVAL);
-      const manualMarks = latestDustRemoval.marks.filter((mark) => mark.source === 'manual');
-      pushHistoryEntry(createDocumentHistoryEntry(latestDocument));
-      handleSettingsChange({
-        dustRemoval: {
-          ...latestDustRemoval,
-          marks: [...manualMarks, ...detectedMarks],
-        },
-      });
-    } catch (error) {
-      showTransientNotice(formatError(error));
-    } finally {
-      setIsDetectingDust(false);
-    }
-  }, [activeProfile.filmType, activeProfile.id, activeProfile.lut, activeProfile.type, documentState, handleSettingsChange, isDetectingDust, lightSourceProfilesById, pushHistoryEntry, showTransientNotice, tabsRef]);
-
-  const lastAutoDustDetectionKeyRef = useRef<string | null>(null);
-  useEffect(() => {
-    const dustRemoval = documentState?.settings.dustRemoval;
-    if (!documentState || !dustRemoval?.autoEnabled) {
-      lastAutoDustDetectionKeyRef.current = null;
-      return;
-    }
-
-    const key = [
-      documentState.id,
-      dustRemoval.autoDetectMode,
-      dustRemoval.autoSensitivity,
-      dustRemoval.autoMaxRadius,
-    ].join(':');
-
-    if (lastAutoDustDetectionKeyRef.current === null) {
-      lastAutoDustDetectionKeyRef.current = key;
-      void handleDetectDust();
-      return;
-    }
-
-    if (lastAutoDustDetectionKeyRef.current === key) {
-      return;
-    }
-
-    lastAutoDustDetectionKeyRef.current = key;
-    void handleDetectDust();
-  }, [documentState, handleDetectDust]);
+    return worker.dustCrops({
+      documentId: documentState.id,
+      markId,
+      settings: documentState.settings,
+      isColor: usesColorChannelPipeline({ type: activeProfile.type }),
+      profileId: activeProfile.id,
+      filmType: activeProfile.filmType,
+      inputProfileId: getResolvedInputProfileId(documentState.source, documentState.colorManagement),
+      outputProfileId: documentState.colorManagement.outputProfileId,
+      maskTuning: activeProfile.maskTuning,
+      colorMatrix: activeProfile.colorMatrix,
+      tonalCharacter: activeProfile.tonalCharacter,
+      cubeLut: activeProfile.lut ?? null,
+      labStyleToneCurve: activeLabStyle?.toneCurve,
+      labStyleChannelCurves: activeLabStyle?.channelCurves,
+      labTonalCharacterOverride: activeLabStyle?.tonalCharacterOverride,
+      labSaturationBias: activeLabStyle?.saturationBias ?? 0,
+      labTemperatureBias: activeLabStyle?.temperatureBias ?? 0,
+      flareFloor: documentState.estimatedFlare,
+      lightSourceBias: lightSourceProfilesById.get(documentState.lightSourceId ?? 'auto')?.spectralBias ?? [1, 1, 1],
+    });
+  });
+  const handleDustReviewFinish = useEvent((answers: DustAnswers) => {
+    setDustReview(null);
+    if (!documentState || Object.keys(answers).length === 0) return;
+    pushHistoryEntry(createDocumentHistoryEntry(documentState));
+    handleSettingsChange({
+      dustRemoval: withAnswers(resolveDustRemovalSettings(documentState.settings.dustRemoval ?? DEFAULT_DUST_REMOVAL), answers),
+    });
+  });
 
   useEffect(() => {
     const marks = documentState?.settings.dustRemoval?.marks ?? [];
@@ -2548,7 +2647,11 @@ export default function App() {
       return;
     }
 
-    const defaults = activeProfile.defaultSettings;
+    // A tone fitted on import is not a manual change.
+    const defaults = refitTone(
+      { ...activeProfile.defaultSettings, fittedTone: activeProfile.defaultSettings.fittedTone ?? { exposure: 0, blackPoint: 0 } },
+      documentState.settings.fittedTone,
+    );
     const hasManualAdjustments = mode === 'whiteBalance'
       ? documentState.settings.temperature !== defaults.temperature
         || documentState.settings.tint !== defaults.tint
@@ -2625,6 +2728,7 @@ export default function App() {
       exposure: result.exposure,
       blackPoint: result.blackPoint,
       whitePoint: result.whitePoint,
+      fittedTone: undefined,
     };
 
     if (result.temperature !== null && result.tint !== null) {
@@ -2763,45 +2867,6 @@ export default function App() {
     );
   }, [showTransientNotice, tabsRef, updateTabById]);
 
-  // ── Filmstrip selection ───────────────────────────────────────────────
-  const [filmstripSelection, setFilmstripSelection] = useState<FilmstripSelection>({ ids: [], anchorId: null });
-  const [isRunningSelectionAction, setIsRunningSelectionAction] = useState(false);
-  const tabIdsInOrder = useMemo(() => tabs.map((tab) => tab.id), [tabs]);
-
-  useEffect(() => {
-    setFilmstripSelection((current) => reconcileSelection(current, tabIdsInOrder, activeTabId));
-  }, [activeTabId, tabIdsInOrder]);
-
-  // Drop thumbnails of closed frames.
-  useEffect(() => {
-    setFilmstripThumbnails((current) => {
-      const stale = Object.keys(current).filter((id) => !tabIdsInOrder.includes(id));
-      if (stale.length === 0) return current;
-      const next = { ...current };
-      for (const id of stale) delete next[id];
-      return next;
-    });
-  }, [tabIdsInOrder]);
-
-  const handleFilmstripFrameClick = useCallback((tabId: string, modifiers: { toggle: boolean; range: boolean }) => {
-    setFilmstripSelection((current) => applySelectionClick(
-      { ids: current.ids, anchorId: current.anchorId ?? activeTabId },
-      tabIdsInOrder,
-      tabId,
-      modifiers,
-    ));
-    // Only a plain click opens the clicked frame. Cmd/Ctrl- and Shift-clicks
-    // change the selection and keep the current frame open, so it stays the
-    // source for "Sync look".
-    if (!modifiers.toggle && !modifiers.range) {
-      setActiveTabId(tabId);
-    }
-  }, [activeTabId, setActiveTabId, tabIdsInOrder]);
-
-  const handleClearFilmstripSelection = useCallback(() => {
-    setFilmstripSelection({ ids: activeTabId ? [activeTabId] : [], anchorId: activeTabId });
-  }, [activeTabId]);
-
   const handleSyncSettingsToFrames = useCallback((sourceId: string, targetIds: string[]) => {
     const source = tabsRef.current.find((tab) => tab.id === sourceId)?.document ?? null;
     if (!source || targetIds.length === 0) return;
@@ -2813,7 +2878,7 @@ export default function App() {
           ...before,
           document: {
             ...before.document,
-            settings: mergeSyncedSettings(source.settings, before.document.settings),
+            settings: refitTone(mergeSyncedSettings(source.settings, before.document.settings), before.document.startupTone),
             profileId: source.profileId,
             labStyleId: source.labStyleId,
             lightSourceId: source.lightSourceId,
@@ -2835,7 +2900,7 @@ export default function App() {
     } finally {
       setIsRunningSelectionAction(false);
     }
-  }, [stabilizeCropsForTabs]);
+  }, [stabilizeCropsForTabs, setIsRunningSelectionAction]);
 
 
   const handleApplyRollFilmBase = useCallback(async (rollId: string) => {
@@ -2853,6 +2918,15 @@ export default function App() {
       sourceDocument.settings.filmBaseSampleProfileId ?? sourceDocument.colorManagement.outputProfileId);
     showTransientNotice(`Applied ${roll.name} film base to the full roll.`, 'success');
   }, [applyFilmBaseToRoll, getRollById, showTransientNotice, tabsRef]);
+
+  const handleMatchRoll = useCallback(async (rollId: string, matching = matchRoll(rollId)) => {
+    if (!(await matching)) {
+      showTransientNotice('Matching needs at least three open frames of the same film with clear film in view.');
+    }
+  }, [matchRoll, showTransientNotice]);
+  const handleSetRollReference = useCallback((rollId: string, tabId: string | null) => (
+    handleMatchRoll(rollId, setRollReference(rollId, tabId))
+  ), [handleMatchRoll, setRollReference]);
 
   const handleRemoveFromRoll = useCallback((tabId: string) => {
     assignToRoll([tabId], null);
@@ -2879,116 +2953,13 @@ export default function App() {
     setActiveRollInfoId(null);
   }, [assignToRoll, deleteRoll, getDocumentsInRoll, rolls]);
 
-  // Exports one open frame with its own settings and profile. `optionsOverride`
-  // applies shared output settings (format, size, colour) while the frame
-  // keeps its own file name.
-  const renderDocumentExport = useCallback(async (documentId: string, optionsOverride?: ExportOptions) => {
-    const worker = workerClientRef.current;
-    const tab = tabsRef.current.find((candidate) => candidate.id === documentId) ?? null;
-    if (!worker || !tab) {
-      return null;
-    }
-
-    const profile = resolveDocumentProfile(tab.document, profilesById, fallbackProfile);
-    const labStyle = tab.document.labStyleId ? LAB_STYLE_PROFILES_MAP[tab.document.labStyleId] ?? null : null;
-    const lightSourceBias = lightSourceProfilesById.get(tab.document.lightSourceId ?? 'auto')?.spectralBias ?? [1, 1, 1];
-    const result = await worker.export({
-      documentId,
-      settings: tab.document.settings,
-      isColor: usesColorChannelPipeline(profile),
-      profileId: profile.id,
-      filmType: profile.filmType,
-      inputProfileId: getResolvedInputProfileId(tab.document.source, tab.document.colorManagement),
-      outputProfileId: (optionsOverride ?? tab.document.exportOptions).outputProfileId,
-      options: optionsOverride
-        ? { ...optionsOverride, filenameBase: tab.document.exportOptions.filenameBase }
-        : tab.document.exportOptions,
-      sourceExif: tab.document.source.exif,
-      flareFloor: tab.document.estimatedFlare,
-      lightSourceBias,
-      maskTuning: profile.maskTuning,
-      colorMatrix: profile.colorMatrix,
-      tonalCharacter: profile.tonalCharacter,
-      cubeLut: profile.lut ?? null,
-      labStyleToneCurve: labStyle?.toneCurve,
-      labStyleChannelCurves: labStyle?.channelCurves,
-      labTonalCharacterOverride: labStyle?.tonalCharacterOverride,
-      labSaturationBias: labStyle?.saturationBias ?? 0,
-      labTemperatureBias: labStyle?.temperatureBias ?? 0,
-      highlightDensityEstimate: tab.document.histogram ? computeHighlightDensity(tab.document.histogram) : 0,
-    });
-    return { result, worker, tab };
-  }, [fallbackProfile, lightSourceProfilesById, profilesById, tabsRef]);
-
-  // Exports several frames, each with its own look, using the output settings
-  // of the frame being edited (the Export panel). Unlike Convert Files, no
-  // shared recipe is applied.
-  const [frameExportProgress, setFrameExportProgress] = useState<FrameExportProgress | null>(null);
-  const frameExportCancelledRef = useRef(false);
-
-  const handleExportFrames = useCallback(async (tabIds: string[]) => {
-    if (tabIds.length === 0 || frameExportProgress) return;
-    let outputPath: string | null = null;
-    if (usesNativeFileDialogs) {
-      outputPath = await openDirectory();
-      if (!outputPath) return;
-    }
-
-    const sharedOptions = tabsRef.current.find((tab) => tab.id === activeTabId)?.document.exportOptions;
-    frameExportCancelledRef.current = false;
-    setIsRunningSelectionAction(true);
-    let exported = 0;
-    const failures: string[] = [];
-    try {
-      for (const [index, tabId] of tabIds.entries()) {
-        if (frameExportCancelledRef.current) break;
-        const name = tabsRef.current.find((tab) => tab.id === tabId)?.document.source.name ?? tabId;
-        setFrameExportProgress({ done: index, total: tabIds.length, currentName: name });
-        try {
-          const rendered = await renderDocumentExport(tabId, sharedOptions);
-          if (!rendered) continue;
-          if (outputPath) {
-            await saveToDirectory(rendered.result.blob, rendered.result.filename, outputPath);
-            await rendered.worker.evictPreviews(tabId).catch(() => undefined);
-          } else {
-            await saveExportBlob(rendered.result.blob, rendered.result.filename, (sharedOptions ?? rendered.tab.document.exportOptions).format);
-          }
-          exported += 1;
-        } catch (exportError) {
-          failures.push(name);
-          appendDiagnostic({ level: 'error', code: 'FRAME_EXPORT_FAILED', message: formatError(exportError), context: { tabId } });
-        }
-      }
-    } finally {
-      setFrameExportProgress(null);
-      setIsRunningSelectionAction(false);
-    }
-
-    const cancelled = frameExportCancelledRef.current;
-    showTransientNotice(
-      failures.length
-        ? `Exported ${exported} of ${tabIds.length} frames. Failed: ${failures.join(', ')}.`
-        : `${cancelled ? 'Export cancelled after' : 'Exported'} ${exported} frame${exported === 1 ? '' : 's'}${outputPath && exported > 0 ? ` to ${outputPath}` : ''}.`,
-      failures.length || cancelled ? 'warning' : 'success',
-    );
-  }, [activeTabId, frameExportProgress, renderDocumentExport, showTransientNotice, tabsRef, usesNativeFileDialogs]);
-
-  const handleExportFramesInScope = useCallback((scope: 'selected' | 'all') => {
-    void handleExportFrames(scope === 'selected' ? filmstripSelection.ids : tabsRef.current.map((tab) => tab.id));
-  }, [filmstripSelection.ids, handleExportFrames, tabsRef]);
-
-  const handleCancelFrameExport = useCallback(() => {
-    // Stops after the frame currently being written.
-    frameExportCancelledRef.current = true;
-  }, []);
-
-  const [filmstripCollapsed, setFilmstripCollapsed] = useState(loadFilmstripCollapsed);
-  const handleToggleFilmstrip = useCallback(() => {
-    setFilmstripCollapsed((current) => {
-      saveFilmstripCollapsed(!current);
-      return !current;
-    });
-  }, []);
+  const {
+    handleExportFrames, frameExportProgress, handleExportFramesInScope,
+    retryableFrames, handleRetryFailedFrames, handleCancelFrameExport,
+  } = useFrameExport({
+    tabs, tabsRef, activeTabId, selectedIds: filmstripSelection.ids, workerClientRef, usesNativeFileDialogs,
+    getDocumentLook, setIsRunningSelectionAction, showTransientNotice, notificationSettings, withAutoDust,
+  });
 
   const handleContactSheetSaved = useCallback((message: string) => showTransientNotice(message, 'success'), [showTransientNotice]);
   const contactSheet = useContactSheet({
@@ -3033,18 +3004,21 @@ export default function App() {
       return;
     }
     try {
+      await flushSession();
       await restartForUpdate();
     } catch (error) {
       showTransientNotice(`Could not restart: ${error instanceof Error ? error.message : String(error)}`);
     }
-  }, [restartForUpdate, showTransientNotice, tabsRef]);
+  }, [flushSession, restartForUpdate, showTransientNotice, tabsRef]);
 
   const handleOpenFilesByPath = useCallback(async (paths: string[]) => {
-    for (const path of paths) {
+    const openedIds: string[] = [];
+    for (const [index, path] of paths.entries()) {
       try {
         const result = await openImageFileByPath(path);
         if (result) {
-          await importFile(result.file, result.path, result.size);
+          const id = await importFile(result.file, result.path, result.size, paths.length > 1 ? { index, total: paths.length } : undefined);
+          if (id) openedIds.push(id);
         }
       } catch (openError) {
         const message = formatError(openError);
@@ -3057,7 +3031,8 @@ export default function App() {
         setError(`Could not open file. ${message}`);
       }
     }
-  }, [importFile]);
+    if (paths.length > 1) await matchOpenedFrames(openedIds);
+  }, [importFile, matchOpenedFrames]);
 
   useAppShortcuts({
     tabs,
@@ -3067,6 +3042,7 @@ export default function App() {
     isCropOverlayVisible,
     dustBrushActive,
     usesNativeFileDialogs,
+    showSettingsModal,
     setShowSettingsModal,
     setIsSpaceHeld,
     onUndo: handleUndo,
@@ -3187,7 +3163,7 @@ export default function App() {
       updateLastCheckedAt={updateState.lastCheckedAt}
       isCheckingForUpdates={updateState.phase === 'checking'}
       activeRoll={activeRoll}
-      getRollById={getRollById}
+      getRollById={getShownRoll}
       profilesById={profilesById}
       lightSourceProfilesById={lightSourceProfilesById}
       zoom={zoom}
@@ -3224,14 +3200,22 @@ export default function App() {
       frameExportProgress={frameExportProgress}
       onExportFramesInScope={handleExportFramesInScope}
       onCancelFrameExport={handleCancelFrameExport}
+      failedFrames={retryableFrames}
+      onRetryFailedFrames={handleRetryFailedFrames}
       onReset={handleReset}
       onOpenInEditor={() => { void handleOpenInEditor(); }}
       onDownload={() => { void handleDownload(); }}
       onFileChange={handleFileChange}
+      previousSessions={sessionRecovery.previousSessions}
+      onRestoreSession={(session) => void sessionRecovery.restore(session)}
+      onForgetSession={(session) => void sessionRecovery.forget(session)}
       onRecentImport={importFile}
       onReorderTabs={handleReorderTabs}
       onSyncRollSettings={handleSyncRollSettings}
       onApplyRollFilmBase={handleApplyRollFilmBase}
+      onMatchRoll={handleMatchRoll}
+      onSetRollReference={handleSetRollReference}
+      onUndoRollMatch={undoRollMatch}
       onRemoveFromRoll={handleRemoveFromRoll}
       onOpenRollInfo={handleOpenRollInfo}
       onSettingsChange={handleSettingsChange}
@@ -3247,6 +3231,7 @@ export default function App() {
       onLevelAngleChange={handleOverlayLevelAngleChange}
       onToggleFilmBasePicker={handleFilmBasePickerToggle}
       onReanalyzeFilmBase={handleReanalyzeFilmBase}
+      onToggleConversionUpdate={handleToggleConversionUpdate}
       onExportClick={handleExportClick}
       onQuickExport={(preset) => { void handleQuickExport(preset); }}
       onSaveQuickExportPreset={handleSaveQuickExportPreset}
@@ -3257,7 +3242,8 @@ export default function App() {
       onRedetectFrame={handleRedetectFrame}
       onCropDone={handleCropDone}
       onResetCrop={handleResetCrop}
-      onDetectDust={() => { void handleDetectDust(); }}
+      onDetectDust={handleDetectDust}
+      onReviewDust={(inspect = false) => documentState && setDustReview({ documentId: documentState.id, inspect })}
       onDustBrushActiveChange={handleDustBrushActiveChange}
       onSelectedDustMarkIdChange={setSelectedDustMarkId}
       onDustBrushInteractionStart={handleDustBrushInteractionStart}
@@ -3337,6 +3323,20 @@ export default function App() {
       )}
 
 
+      <MissingScansModal
+        frames={sessionRecovery.missing?.frames ?? []}
+        onLocate={() => void sessionRecovery.locateMissing().catch((error: unknown) => setError(formatError(error)))}
+        onRetry={() => void sessionRecovery.retryMissing()}
+        onLater={sessionRecovery.keepMissing}
+        onForget={() => { if (sessionRecovery.missing) void sessionRecovery.forget(sessionRecovery.missing.session); }}
+      />
+      <DustReviewModal
+        isOpen={isDustReviewOpen}
+        inspect={dustReview?.inspect}
+        marks={isDustReviewOpen ? (documentState?.settings.dustRemoval?.marks ?? []).filter((mark) => dustReview?.inspect ? mark.source === 'auto' && !mark.review : mark.review) : []}
+        loadCrops={loadDustCrops}
+        onFinish={handleDustReviewFinish}
+      />
       <RollInfoModal
         isOpen={Boolean(activeRollInfoId)}
         roll={getRollById(activeRollInfoId)}

@@ -26,8 +26,8 @@ import { CurvesControl } from './CurvesControl';
 import { Histogram } from './Histogram';
 import { Slider } from './Slider';
 import { GroupSwitch } from './GroupSwitch';
-import { ExportFramesControl, FrameExportProgress } from './ExportFramesControl';
-import { ARMED, FIELD_LABEL, HEADER_ACTION, PANEL_BUTTON, panelToggleButton, SECTION_TITLE, SEGMENT_TRACK, SELECT_INPUT, segmentItem } from './ui';
+import { ExportFramesControl, FailedFrame, FrameExportProgress } from './ExportFramesControl';
+import { ARMED, FIELD_LABEL, HEADER_ACTION, PANEL_BUTTON, panelToggleButton, SECTION_TITLE, segmentTrack, SELECT_INPUT, segmentItem } from './ui';
 
 const noop = () => undefined;
 
@@ -35,7 +35,7 @@ const noop = () => undefined;
 const GROUP_DISABLED_CLASS = 'opacity-45 transition-opacity hover:opacity-80';
 import { DustPane } from './DustPane';
 import { getColorProfileDescription } from '../utils/colorProfiles';
-import { DEFAULT_DUST_REMOVAL, FILM_BASE_CONFIDENCE, resolveDustRemovalSettings } from '../constants';
+import { DEFAULT_DUST_REMOVAL, FILM_BASE_CONFIDENCE, LEGACY_LAB_STYLE_PROFILES, resolveDustRemovalSettings } from '../constants';
 
 // Pane switches wait for the old pane to leave, so both halves stay short and
 // use tweens: motion's default spring on x took several hundred ms to settle
@@ -130,6 +130,8 @@ function computeAutoBalance(data: HistogramData, isColor: boolean): Curves {
   };
 }
 
+const EXPORT_FORMATS: ExportFormat[] = ['image/jpeg', 'image/png', 'image/webp', 'image/tiff'];
+
 interface SidebarProps {
   settings: ConversionSettings;
   exportOptions: ExportOptions;
@@ -157,9 +159,12 @@ interface SidebarProps {
   isPickingFilmBase: boolean;
   isReanalyzingFilmBase?: boolean;
   estimatedFilmBase?: FilmBaseEstimate | null;
+  isRollMatched?: boolean;
   filmBaseSampleSource?: 'manual' | 'roll' | null;
   onTogglePicker: () => void;
   onReanalyzeFilmBase?: () => void;
+  conversionUpdateState?: 'saved' | 'current' | null;
+  onToggleConversionUpdate?: () => void;
   onExport: () => void;
   onQuickExport: (preset: QuickExportPreset) => void;
   onSaveQuickExportPreset: () => void;
@@ -170,6 +175,8 @@ interface SidebarProps {
   frameExportProgress?: FrameExportProgress | null;
   onExportFrames?: (scope: 'selected' | 'all') => void;
   onCancelFrameExport?: () => void;
+  failedFrames?: FailedFrame[];
+  onRetryFailedFrames?: () => void;
   isExporting: boolean;
   contentScrollTop?: number;
   onContentScrollTopChange?: (scrollTop: number) => void;
@@ -187,6 +194,7 @@ interface SidebarProps {
   onAutoWhiteBalance?: () => void;
   onDustRemovalChange?: (dustRemoval: ConversionSettings['dustRemoval']) => void;
   onDetectDust?: () => void;
+  onReviewDust?: (inspect?: boolean) => void;
   isDetectingDust?: boolean;
   dustBrushActive?: boolean;
   onDustBrushActiveChange?: (active: boolean) => void;
@@ -219,9 +227,12 @@ export const Sidebar = memo(function Sidebar({
   isPickingFilmBase,
   isReanalyzingFilmBase = false,
   estimatedFilmBase = null,
+  isRollMatched = false,
   filmBaseSampleSource = null,
   onTogglePicker,
   onReanalyzeFilmBase,
+  conversionUpdateState = null,
+  onToggleConversionUpdate,
   onExport,
   onQuickExport,
   onSaveQuickExportPreset,
@@ -241,6 +252,7 @@ export const Sidebar = memo(function Sidebar({
   onAutoWhiteBalance,
   onDustRemovalChange,
   onDetectDust,
+  onReviewDust,
   isDetectingDust = false,
   dustBrushActive = false,
   onDustBrushActiveChange,
@@ -250,10 +262,14 @@ export const Sidebar = memo(function Sidebar({
   frameExportProgress = null,
   onExportFrames = noop,
   onCancelFrameExport = noop,
+  failedFrames,
+  onRetryFailedFrames = noop,
   contentScrollTop = 0,
   onContentScrollTopChange,
 }: SidebarProps) {
   const isColor = activeProfile?.type === 'color';
+  // On a negative the film base already cancels the color of the light.
+  const showLightSource = activeProfile?.filmType === 'slide';
   const contentRef = useRef<HTMLDivElement>(null);
   void sourceMetadata;
   void estimatedFlare;
@@ -268,7 +284,9 @@ export const Sidebar = memo(function Sidebar({
     : filmBaseSampleSource === 'roll'
       ? 'Sampled for the roll'
       : estimatedFilmBase
-        ? estimatedFilmBase.source === 'frame-rebate'
+        ? isRollMatched
+          ? estimatedFilmBase.source === 'roll' ? 'Taken from the roll' : 'Matched to the roll'
+          : estimatedFilmBase.source === 'frame-rebate'
           ? 'Found in the frame edge'
           : estimatedFilmBase.source === 'in-frame'
             ? 'In-frame estimate'
@@ -533,13 +551,29 @@ export const Sidebar = memo(function Sidebar({
                       </p>
                     )}
                   </div>
+                  {conversionUpdateState && onToggleConversionUpdate && (
+                    <div className="mt-2 flex items-center gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/30 px-3 py-2">
+                      <p className="min-w-0 flex-1 text-[11px] leading-snug text-zinc-400">
+                        {conversionUpdateState === 'saved'
+                          ? 'This edit keeps its DarkSlide 1.3 conversion.'
+                          : 'Using the new conversion.'}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={onToggleConversionUpdate}
+                        className="shrink-0 rounded-md px-2 py-1 text-[11px] font-medium text-zinc-200 transition-colors hover:bg-zinc-800"
+                      >
+                        {conversionUpdateState === 'saved' ? 'Update conversion' : 'Back to 1.3'}
+                      </button>
+                    </div>
+                  )}
                 </section>
 
                 <section>
                   <h2 className={SECTION_TITLE}>
                     <Settings2 size={12} /> Scanning Corrections
                     <button
-                      data-tip="Correct for light source color cast, lab-specific color shifts, and lens flare from the scanner or enlarger."
+                      data-tip="A lab style adds the look of a lab scanner. Flare correction removes the haze a lens or light adds. Slides also have a light source setting."
                       aria-label="Scanning corrections help"
                       className="ml-1 text-zinc-700 hover:text-zinc-500 transition-colors"
                       tabIndex={-1}
@@ -548,17 +582,21 @@ export const Sidebar = memo(function Sidebar({
                     </button>
                   </h2>
                   <div className="mb-4 grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-2.5 px-1">
-                    <label htmlFor="develop-light-source" className={FIELD_LABEL}>Light Source</label>
-                    <select
-                      id="develop-light-source"
-                      value={lightSourceId ?? 'auto'}
-                      onChange={(event) => handleLightSourceSelect(event.target.value)}
-                      className={SELECT_INPUT}
-                    >
-                      {lightSourceProfiles.map((profile) => (
-                        <option key={profile.id} value={profile.id}>{profile.name}</option>
-                      ))}
-                    </select>
+                    {showLightSource && (
+                      <>
+                        <label htmlFor="develop-light-source" className={FIELD_LABEL}>Light Source</label>
+                        <select
+                          id="develop-light-source"
+                          value={lightSourceId ?? 'auto'}
+                          onChange={(event) => handleLightSourceSelect(event.target.value)}
+                          className={SELECT_INPUT}
+                        >
+                          {lightSourceProfiles.map((profile) => (
+                            <option key={profile.id} value={profile.id}>{profile.name}</option>
+                          ))}
+                        </select>
+                      </>
+                    )}
                     <label htmlFor="develop-lab-style" className={FIELD_LABEL}>Lab Style</label>
                     <select
                       id="develop-lab-style"
@@ -568,6 +606,9 @@ export const Sidebar = memo(function Sidebar({
                     >
                       <option value="none">None</option>
                       {labStyleProfiles.map((profile) => (
+                        <option key={profile.id} value={profile.id}>{profile.name}</option>
+                      ))}
+                      {LEGACY_LAB_STYLE_PROFILES.filter((profile) => profile.id === activeLabStyleId).map((profile) => (
                         <option key={profile.id} value={profile.id}>{profile.name}</option>
                       ))}
                     </select>
@@ -810,6 +851,7 @@ export const Sidebar = memo(function Sidebar({
                   dustRemoval={dustRemoval}
                   onSettingsChange={(nextDustRemoval) => onDustRemovalChange?.(nextDustRemoval)}
                   onDetectNow={() => onDetectDust?.()}
+                  onReview={(inspect) => onReviewDust?.(inspect)}
                   isDetecting={isDetectingDust}
                   onInteractionStart={onInteractionStart}
                   onInteractionEnd={onInteractionEnd}
@@ -833,6 +875,8 @@ export const Sidebar = memo(function Sidebar({
                   onExportCurrent={onExport}
                   onExportFrames={onExportFrames}
                   onCancel={onCancelFrameExport}
+                  failures={failedFrames}
+                  onRetryFailed={onRetryFailedFrames}
                 />
 
                 <section>
@@ -895,8 +939,8 @@ export const Sidebar = memo(function Sidebar({
                   <div className="space-y-3">
                     <div className="space-y-1.5">
                       <label className={`block ${FIELD_LABEL}`}>Format</label>
-                      <div className={`${SEGMENT_TRACK} grid-cols-4`}>
-                        {(['image/jpeg', 'image/png', 'image/webp', 'image/tiff'] as ExportFormat[]).map((format) => (
+                      <div {...segmentTrack(EXPORT_FORMATS.length, EXPORT_FORMATS.indexOf(exportOptions.format))}>
+                        {EXPORT_FORMATS.map((format) => (
                           <button
                             key={format}
                             type="button"
@@ -938,7 +982,7 @@ export const Sidebar = memo(function Sidebar({
                     {showBitDepthControl && (
                       <div className="space-y-1.5">
                         <label className={`block ${FIELD_LABEL}`}>Bit Depth</label>
-                        <div className={`${SEGMENT_TRACK} grid-cols-2`}>
+                        <div {...segmentTrack(2, exportOptions.bitDepth === 8 ? 0 : 1)}>
                           {([8, 16] as const).map((bitDepth) => (
                             <button
                               key={bitDepth}

@@ -39,6 +39,7 @@ export function getBatchEffectiveSettings(settings: ConversionSettings, ignoreCr
     effectiveSettings.dustRemoval = {
       ...effectiveSettings.dustRemoval,
       marks: [],
+      dismissed: undefined,
     };
   }
 

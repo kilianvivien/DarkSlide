@@ -33,6 +33,7 @@
     "coverage",
     "src-tauri/target",
     "src/utils/imageWorker.ts",
-    "src/utils/calibrationWorker.ts"
+    "src/utils/calibrationWorker.ts",
+    "src/utils/conversionWorker.ts"
   ]
 }
