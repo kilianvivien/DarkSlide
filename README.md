@@ -81,6 +81,10 @@ Pre-built macOS binaries are not notarized. To open the app:
 
 From 1.3.2, the desktop app updates itself from GitHub releases; copies of 1.3.1 or earlier need one manual download.
 
+## In development — v1.4.0
+
+This branch adds roll matching, automatic dust review and a native desktop RAW pipeline. See the [1.4.0 release notes](.github/release-notes/v1.4.0.md) for supported formats and limitations, and [the release checks](PERFORMANCE.md#release-checks-for-140) for the private scan bench.
+
 ## Latest release — v1.3.3
 
 A maintenance release with no changes to editing, conversion or export:

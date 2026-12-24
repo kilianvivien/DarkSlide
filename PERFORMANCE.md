@@ -91,8 +91,25 @@ rendering enabled and disabled. On six sleeping frames with the next scan decode
 render took 189–209 ms when the worker repeated calibration and 87–106 ms
 when it reused the saved calibration. All six matched the preview, crop and
 dust results from before sleep. Timings cover the client render call after
-prefetch, excluding display presentation. A 36-frame run remains a separate
-release check.
+prefetch, excluding display presentation.
+
+### 36-frame desktop check, 24 December 2026
+
+The isolated macOS build exported 36 RAW files with automatic crop and dust
+repair to 16-bit TIFF twice per launch. All 144 files matched the corresponding
+first-pass output byte for byte.
+
+| Launch | First pass | Immediate repeat | Combined peak |
+| --- | ---: | ---: | ---: |
+| 1 | 27.23 s | 178.45 s | 1,564 MB |
+| 2 | 26.18 s | 72.73 s | 1,554 MB |
+
+Both launches met the 3 GB memory target. Only the first passes met the
+60-second time target. The slowdown affected decode, detection and export at
+different frames on each run. A brief system sample during the second trial
+showed 68–72% idle CPU and no recorded thermal warning. This does not isolate
+the cause. Check sustained exports on an idle Mac, recording foreground state
+and system load alongside the frame timings.
 
 ## Measured results
 
@@ -297,3 +314,13 @@ Measured in a desktop build on an M4 Pro, 8 frames of 24 MP, second of two runs.
 - Opening a RAW in the worker takes 130 ms instead of 180, so about 0.63 s to the
   first preview instead of 0.68.
 - Same results on the 24 bench scans, and 16 roll exports the same byte for byte.
+
+## Release checks for 1.4.0
+
+Every pull request runs `npm run bench:quick`. It checks the Rust kernels, conversion consistency and scanner dust, then compares WebGPU and WASM on the 24 bundled sample tiles. Chrome must be available. The comparison fails above one code value of difference.
+
+Before tagging a release, run `npm run bench:release` from the project root on the machine with the private negatives in `Resources/Bench/scans`. It rebuilds WASM, verifies each scan against the manifest, runs the film bench, and checks native analysis and export against the reference implementations. The scan bench reuses the local decoded cache. Refresh it after decoder changes. Read the report in `Resources/Bench/results/release-<version>/report.html` and review the quality metrics before shipping.
+
+Commit the generated `evaluation/bench/release-check.json` with the tested sources. Run `node evaluation/bench/release.mjs --verify` to check the record without access to the private files. The release workflow checks the version, scan count and source digest before creating or updating a release. This guards against a stale run. CI relies on the local report because the private scans stay on the test machine. Keep the negatives, full reports and rendered images private.
+
+The desktop roll test remains separate. Run it on an otherwise idle machine. File batches with automatic spot detection read three additional files before the first export to establish the four-frame reference for stationary dust. Only the small traces are kept after each file closes. A batch with fewer than four files or only scratch detection skips this extra work.

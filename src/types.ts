@@ -950,6 +950,8 @@ export interface ConversionAnalysisResult {
 }
 
 export interface DustDetectRequest {
+  /** File batches compare only their own scanner traces. */
+  batchTraceIds?: string[];
   documentId: string;
   // Only the framing is used: dust is found on the scan, whatever the look.
   settings: ConversionSettings;

@@ -2,14 +2,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultSettings } from '../constants';
 import type { ConversionSettings } from '../types';
-import { convertBand, planBands, type ConversionArguments } from './conversionBands';
+import { convertBand, planBands } from './conversionBands';
+import type { ConversionRecipe } from './imagePipeline';
 import type { BandRequest } from './conversionPool';
 
 const WIDTH = 1600;
 const HEIGHT = 1300;
-const args = (overrides: Partial<ConversionSettings> = {}): ConversionArguments => [
-  createDefaultSettings({ exposure: 12, filmBaseSample: { r: 210, g: 181, b: 128 }, ...overrides }), true, 'processed',
-];
+const args = (overrides: Partial<ConversionSettings> = {}): ConversionRecipe => ({
+  settings: createDefaultSettings({ exposure: 12, filmBaseSample: { r: 210, g: 181, b: 128 }, ...overrides }),
+  isColor: true,
+  comparisonMode: 'processed',
+});
 const spatial = args({ sharpen: { enabled: true, radius: 2.4, amount: 80 }, noiseReduction: { enabled: true, luminanceStrength: 60 } });
 const floats = () => Float32Array.from({ length: WIDTH * HEIGHT * 3 }, (_, i) => ((i * 7919) % 65536) / 65535);
 const bytes = () => Uint8ClampedArray.from({ length: WIDTH * HEIGHT * 4 }, (_, i) => (i * 7919) >>> 5);
@@ -60,7 +63,7 @@ describe('converting in bands', () => {
     convertBand({ band: { data: expected, width: WIDTH, height: HEIGHT, above: 0, below: 0 }, args: spatial });
     const actual = make();
     const progress: number[] = [];
-    await convertInParallel({ data: actual, width: WIDTH, height: HEIGHT }, (fraction) => progress.push(fraction), ...spatial);
+    await convertInParallel({ data: actual, width: WIDTH, height: HEIGHT }, (fraction) => progress.push(fraction), spatial);
     stopConversionHelpers();
     expect(HelperWorker.started).toBe(4);
     expect(progress).toEqual([...progress].sort((a, b) => a - b));
@@ -74,16 +77,16 @@ describe('converting in bands', () => {
     const expected = bytes();
     convertBand({ band: { data: expected, width: WIDTH, height: HEIGHT, above: 0, below: 0 }, args: args() });
     const actual = bytes();
-    await convertInParallel({ data: actual, width: WIDTH, height: HEIGHT }, () => {}, ...args());
+    await convertInParallel({ data: actual, width: WIDTH, height: HEIGHT }, () => {}, args());
     expect(Buffer.from(actual.buffer).equals(Buffer.from(expected.buffer))).toBe(true);
   }, 60_000);
 
   it('reports a helper that fails and recovers for the next export', async () => {
     const { convertInParallel, stopConversionHelpers } = await load();
     HelperWorker.fail = true;
-    await expect(convertInParallel({ data: bytes(), width: WIDTH, height: HEIGHT }, () => {}, ...args())).rejects.toThrow('no memory');
+    await expect(convertInParallel({ data: bytes(), width: WIDTH, height: HEIGHT }, () => {}, args())).rejects.toThrow('no memory');
     HelperWorker.fail = false;
-    await convertInParallel({ data: bytes(), width: WIDTH, height: HEIGHT }, () => {}, ...args());
+    await convertInParallel({ data: bytes(), width: WIDTH, height: HEIGHT }, () => {}, args());
     expect(HelperWorker.started).toBe(8);
     stopConversionHelpers();
   }, 60_000);

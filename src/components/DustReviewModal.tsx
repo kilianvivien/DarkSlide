@@ -9,6 +9,7 @@ import { PRIMARY_BUTTON, segmentItem, segmentTrack } from './ui';
 
 type DustReviewModalProps = {
   isOpen: boolean;
+  inspect?: boolean;
   marks: DustMark[];
   loadCrops: (markId: string) => Promise<DustCropsResult>;
   /** Called once when the review ends, with the answers given so far. */
@@ -49,7 +50,7 @@ function CropView({ label, view, repaired, ring }: { label: string; view: DustCr
   );
 }
 
-function ReviewSession({ marks: initialMarks, loadCrops, onFinish, titleId }: Omit<DustReviewModalProps, 'isOpen'> & { titleId: string }) {
+function ReviewSession({ marks: initialMarks, inspect, loadCrops, onFinish, titleId }: Omit<DustReviewModalProps, 'isOpen'> & { titleId: string }) {
   // The list stays as it was when the review opened.
   const [marks] = useState(initialMarks);
   const [index, setIndex] = useState(0);
@@ -91,15 +92,15 @@ function ReviewSession({ marks: initialMarks, loadCrops, onFinish, titleId }: Om
     setRepaired(false);
   }, []);
   const answer = useCallback((isDust: boolean) => {
-    if (!mark) return;
+    if (!mark || inspect) return;
     setAnswers((current) => ({ ...current, [mark.id]: isDust }));
     go(index + 1);
-  }, [go, index, mark]);
+  }, [go, index, inspect, mark]);
   const skip = useCallback(() => {
-    if (!mark) return;
+    if (!mark || inspect) return;
     setAnswers(({ [mark.id]: _removed, ...rest }) => rest);
     go(index + 1);
-  }, [go, index, mark]);
+  }, [go, index, inspect, mark]);
   const finish = useCallback(() => onFinish(answers), [answers, onFinish]);
 
   useEffect(() => {
@@ -109,6 +110,10 @@ function ReviewSession({ marks: initialMarks, loadCrops, onFinish, titleId }: Om
       const actions: Record<string, () => void> = mark
         ? { y: () => answer(true), n: () => answer(false), s: skip, ' ': () => setRepaired((value) => !value) }
         : {};
+      if (inspect) {
+        if (index > 0) actions.arrowleft = () => go(index - 1);
+        if (index + 1 < marks.length) actions.arrowright = () => go(index + 1);
+      }
       if (index > 0) actions.backspace = () => go(index - 1);
       const action = actions[key];
       if (!action) return;
@@ -118,7 +123,7 @@ function ReviewSession({ marks: initialMarks, loadCrops, onFinish, titleId }: Om
     };
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [answer, go, index, mark, skip]);
+  }, [answer, go, index, inspect, mark, marks.length, skip]);
 
   const values = Object.values(answers);
   const repairedCount = values.filter(Boolean).length;
@@ -127,7 +132,7 @@ function ReviewSession({ marks: initialMarks, loadCrops, onFinish, titleId }: Om
   return (
     <>
       <div className="flex items-center gap-4 px-6 pt-5">
-        <h2 id={titleId} className="text-sm font-semibold text-zinc-100">{mark?.kind === 'path' ? 'Is this a hair or scratch?' : 'Is this dust?'}</h2>
+        <h2 id={titleId} className="text-sm font-semibold text-zinc-100">{inspect ? 'Automatic repairs' : mark?.kind === 'path' ? 'Is this a hair or scratch?' : 'Is this dust?'}</h2>
         <span className="font-mono text-xs text-zinc-500" aria-live="polite">{Math.min(index + 1, marks.length)} of {marks.length}</span>
         <button type="button" onClick={finish} aria-label="Close review" className="ml-auto rounded-lg p-1.5 text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-200">
           <X size={15} />
@@ -157,6 +162,11 @@ function ReviewSession({ marks: initialMarks, loadCrops, onFinish, titleId }: Om
             <button type="button" onClick={() => go(index - 1)} disabled={index === 0} className="flex items-center gap-1.5 rounded-lg px-2 py-2 text-xs text-zinc-500 transition-colors hover:text-zinc-200 disabled:invisible">
               <Undo2 size={13} /> Back
             </button>
+            {inspect ? (
+              <button type="button" onClick={() => index + 1 < marks.length ? go(index + 1) : finish()} className={`${PRIMARY_BUTTON} ml-auto rounded-xl px-5 py-2.5 text-[13px]`}>
+                {index + 1 < marks.length ? 'Next repair' : 'Done'}
+              </button>
+            ) : <>
             <button type="button" onClick={skip} className="ml-auto rounded-lg px-3 py-2.5 text-[13px] text-zinc-400 transition-colors hover:text-zinc-100">
               Skip <kbd className={`${KEY_HINT} border-zinc-700 text-zinc-500`}>S</kbd>
             </button>
@@ -166,6 +176,7 @@ function ReviewSession({ marks: initialMarks, loadCrops, onFinish, titleId }: Om
             <button type="button" onClick={() => answer(true)} className={`${PRIMARY_BUTTON} rounded-xl px-5 py-2.5 text-[13px]`}>
               Yes, repair it <kbd className={`${KEY_HINT} border-zinc-400 text-zinc-600`}>Y</kbd>
             </button>
+            </>}
           </div>
         </div>
       ) : (

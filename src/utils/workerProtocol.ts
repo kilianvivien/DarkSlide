@@ -43,6 +43,7 @@ import type {
 } from '../types';
 
 export interface DisposePayload {
+  keepBatchTrace?: boolean;
   documentId: string;
   /** Only the pixels go: the frame stays open and is read again when needed. */
   asleep?: boolean;

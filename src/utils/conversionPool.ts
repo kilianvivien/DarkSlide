@@ -1,6 +1,7 @@
-import { type Band, type BandPixels, convertBand, planBands, type ConversionArguments } from './conversionBands';
+import { type Band, type BandPixels, convertBand, planBands } from './conversionBands';
+import type { ConversionRecipe } from './imagePipeline';
 
-export type BandRequest = { band: Band; args: ConversionArguments };
+export type BandRequest = { band: Band; args: ConversionRecipe };
 export type BandReply = { type: 'ready' } | { type: 'done'; data: BandPixels } | { type: 'failed'; message: string };
 
 type Image = { data: BandPixels; width: number; height: number };
@@ -52,7 +53,7 @@ export function stopConversionHelpers() {
   helpers = null;
 }
 
-function convertWith(workers: Worker[], image: Image, onProgress: (fraction: number) => void, args: ConversionArguments) {
+function convertWith(workers: Worker[], image: Image, onProgress: (fraction: number) => void, args: ConversionRecipe) {
   const { data, width, height } = image;
   const stride = data.length / height;
   const bands = planBands(height, workers.length * BANDS_PER_HELPER, args);
@@ -96,7 +97,7 @@ function convertWith(workers: Worker[], image: Image, onProgress: (fraction: num
  * large and the system allows helper workers. The pixels are the same either
  * way.
  */
-export function convertInParallel(image: Image, onProgress: (fraction: number) => void, ...args: ConversionArguments): Promise<void> {
+export function convertInParallel(image: Image, onProgress: (fraction: number) => void, args: ConversionRecipe): Promise<void> {
   const run = async () => {
     clearTimeout(idleTimer);
     if (image.width * image.height >= MIN_PIXELS) {

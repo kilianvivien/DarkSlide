@@ -1506,8 +1506,8 @@ describe('ImageWorkerClient', () => {
 
     await expect(pending).resolves.toMatchObject({ documentId: 'doc-1' });
     const gpuArguments = gpuState.instance.processPreviewImage.mock.calls[0];
-    expect(gpuArguments).toContainEqual(filmBaseEstimate);
-    expect(gpuArguments).toContainEqual(densityBalance);
+    expect(gpuArguments[1].estimatedFilmBaseSample).toEqual(filmBaseEstimate);
+    expect(gpuArguments[1].estimatedDensityBalance).toEqual(densityBalance);
   });
 
   it('requests large preview bitmaps from the worker and returns the transferred bitmap', async () => {

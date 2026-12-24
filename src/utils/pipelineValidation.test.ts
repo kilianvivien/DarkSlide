@@ -55,12 +55,14 @@ describe('pipeline validation corpus', () => {
       const imageData = buildFixtureImage(fixture.patches);
       processImageData(
         imageData,
-        profile.defaultSettings,
-        profile.type === 'color',
-        'processed',
-        profile.maskTuning,
-        profile.colorMatrix,
-        profile.tonalCharacter,
+        {
+          settings: profile.defaultSettings,
+          isColor: profile.type === 'color',
+          comparisonMode: 'processed',
+          maskTuning: profile.maskTuning,
+          colorMatrix: profile.colorMatrix,
+          tonalCharacter: profile.tonalCharacter,
+        },
       );
 
       const patchDiffs = fixture.patches.map((patch) => {

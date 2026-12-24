@@ -55,11 +55,23 @@ describe('Rust image kernel parity', () => {
           curves: { rgb: [{ x: 0, y: 0 }, { x: 98, y: 113 }, { x: 255, y: 255 }], red: [{ x: 0, y: 0 }, { x: 255, y: 245 }], green: [{ x: 0, y: 0 }, { x: 255, y: 255 }], blue: [{ x: 0, y: 10 }, { x: 255, y: 255 }] },
         });
         const samples = Float32Array.from({ length: 9000 }, (_, i) => ((i * 7919) % 65536) / 65535);
-        const run = () => processFloatRaster({ width: 100, height: 30, data: samples.slice() }, settings, true, 'processed',
-          undefined, [1.05, -0.03, -0.02, -0.02, 1.04, -0.02, 0.01, -0.03, 1.02],
-          { shadowLift: 0.12, midtoneAnchor: 0.03, highlightRolloff: 0.45 },
-          undefined, undefined, undefined, 0, 0, 0.37, input, output, null, film,
-          [0.001, 0.002, 0.003], [1, 2, 3], [0.91, 1, 0.82]).data;
+        const run = () => processFloatRaster({ width: 100, height: 30, data: samples.slice() }, {
+          settings,
+          isColor: true,
+          comparisonMode: 'processed',
+          colorMatrix: [1.05, -0.03, -0.02, -0.02, 1.04, -0.02, 0.01, -0.03, 1.02],
+          tonalCharacter: { shadowLift: 0.12, midtoneAnchor: 0.03, highlightRolloff: 0.45 },
+          labSaturationBias: 0,
+          labTemperatureBias: 0,
+          highlightDensityEstimate: 0.37,
+          inputProfileId: input,
+          outputProfileId: output,
+          profileId: null,
+          filmType: film,
+          residualBaseOffset: [0.001, 0.002, 0.003],
+          flareFloor: [1, 2, 3],
+          lightSourceBias: [0.91, 1, 0.82],
+        }).data;
         setImageKernels(null); const expected = run();
         setImageKernels(kernels); const actual = run();
         let error = 0;
@@ -76,7 +88,7 @@ describe('Rust image kernel parity', () => {
     });
     for (const exposure of [0, 60]) {
       const settings = createDefaultSettings({ exposure, temperature: 12, filmBaseSample: { r: 210, g: 181, b: 128 } });
-      const run = () => processFloatRaster({ width: 100, height: 100, data: samples.slice() }, settings, true, 'processed').data;
+      const run = () => processFloatRaster({ width: 100, height: 100, data: samples.slice() }, { settings, isColor: true, comparisonMode: 'processed' }).data;
       setImageKernels(null); const expected = run();
       setImageKernels(kernels); const actual = run();
       let error = 0;
@@ -88,7 +100,7 @@ describe('Rust image kernel parity', () => {
     const settings = createDefaultSettings({ exposure: 20, temperature: 12, filmBaseSample: { r: 210, g: 181, b: 128 } });
     const run = () => {
       const data = Uint8ClampedArray.from({ length: 256 * 256 * 4 }, (_, i) => (i * 7919) >>> 5);
-      const histogram = processImageData({ width: 256, height: 256, data } as unknown as ImageData, settings, true, 'processed');
+      const histogram = processImageData({ width: 256, height: 256, data } as unknown as ImageData, { settings, isColor: true, comparisonMode: 'processed' });
       return { data, histogram };
     };
     setImageKernels(null); const expected = run();

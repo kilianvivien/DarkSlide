@@ -1257,28 +1257,30 @@ export class ImageWorkerClient {
       const tileImage = useGPU && this.gpuPipeline
         ? await this.gpuPipeline.processTile(
           rawTile,
-          settings,
-          isColor,
-          comparisonMode,
-          maskTuning,
-          colorMatrix,
-          tonalCharacter,
-          labStyleToneCurve,
-          labStyleChannelCurves,
-          labTonalCharacterOverride,
-          labSaturationBias,
-          labTemperatureBias,
-          highlightDensityEstimate,
-          inputProfileId,
-          outputProfileId,
-          profileId ?? null,
-          filmType,
-          estimatedFilmBaseSample,
-          estimatedDensityBalance,
-          residualBaseOffset ?? null,
-          flareFloor,
-          lightSourceBias,
-          cubeLut ?? null,
+          {
+            settings,
+            isColor,
+            comparisonMode,
+            maskTuning,
+            colorMatrix,
+            tonalCharacter,
+            labStyleToneCurve,
+            labStyleChannelCurves,
+            labTonalCharacterOverride,
+            labSaturationBias,
+            labTemperatureBias,
+            highlightDensityEstimate,
+            inputProfileId,
+            outputProfileId,
+            profileId: profileId ?? null,
+            filmType,
+            estimatedFilmBaseSample,
+            estimatedDensityBalance,
+            residualBaseOffset: residualBaseOffset ?? null,
+            flareFloor,
+            lightSourceBias,
+            cubeLut: cubeLut ?? null,
+          },
         )
         : trimTileImageData(rawTile);
 
@@ -1339,28 +1341,30 @@ export class ImageWorkerClient {
       const gpuStartedAt = performance.now();
       const processedImage = await this.gpuPipeline.processPreviewImage(
         rawPreview.imageData,
-        settings,
-        isColor,
-        comparisonMode,
-        maskTuning,
-        colorMatrix,
-        tonalCharacter,
-        labStyleToneCurve,
-        labStyleChannelCurves,
-        labTonalCharacterOverride,
-        labSaturationBias,
-        labTemperatureBias,
-        highlightDensityEstimate,
-        inputProfileId,
-        outputProfileId,
-        profileId ?? null,
-        filmType,
-        estimatedFilmBaseSample,
-        estimatedDensityBalance,
-        previewResidualBaseOffset,
-        flareFloor,
-        lightSourceBias,
-        cubeLut ?? null,
+        {
+          settings,
+          isColor,
+          comparisonMode,
+          maskTuning,
+          colorMatrix,
+          tonalCharacter,
+          labStyleToneCurve,
+          labStyleChannelCurves,
+          labTonalCharacterOverride,
+          labSaturationBias,
+          labTemperatureBias,
+          highlightDensityEstimate,
+          inputProfileId,
+          outputProfileId,
+          profileId: profileId ?? null,
+          filmType,
+          estimatedFilmBaseSample,
+          estimatedDensityBalance,
+          residualBaseOffset: previewResidualBaseOffset,
+          flareFloor,
+          lightSourceBias,
+          cubeLut: cubeLut ?? null,
+        },
         prepared.sourceKey ? `${this.workerEpoch}|${prepared.sourceKey}` : undefined,
       );
       phaseTimings.gpuProcessReadbackMs = Math.round(performance.now() - gpuStartedAt);
@@ -2337,7 +2341,7 @@ export class ImageWorkerClient {
     }
   }
 
-  disposeDocument(documentId: string) {
+  disposeDocument(documentId: string, options?: { keepBatchTrace: boolean }) {
     this.cachedPreviewSource = null;
     const cached = this.decodeCache.get(documentId);
     if (cached?.evictionTimeout != null) {
@@ -2351,7 +2355,7 @@ export class ImageWorkerClient {
     this.documentUsers.delete(documentId);
     this.lastUsed.delete(documentId);
     this.activePreviewJobIds.delete(documentId);
-    return this.request<{ disposed: true }>('dispose', { documentId });
+    return this.request<{ disposed: true }>('dispose', { documentId, ...options });
   }
 
   evictPreviews(documentId: string) {

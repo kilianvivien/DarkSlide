@@ -142,9 +142,26 @@ function render(r: Raster, scan: Scan, a: Analysis, cameraMatrix: ColorMatrix | 
   const { profile, settings: look, isColor } = profileFor(scan, preset, raster);
   const settings = withStartupTone(look, profile, a.startup);
   const residual = computeResidualBaseOffset(a.preview, settings, isColor, 'negative', 'srgb', 'srgb', [1, 1, 1], a.flare, profile.id, a.base, a.balance);
-  const run = (highlight: number, custom = settings) => processFloatRaster({ ...small, data: small.data.slice() }, custom, isColor, 'processed', profile.maskTuning,
-    composeCameraColorMatrix(profile.colorMatrix, cameraMatrix), profile.tonalCharacter, undefined, undefined, undefined, 0, 0, highlight,
-    'srgb', 'srgb', profile.id, 'negative', residual, a.flare, [1, 1, 1], a.base, a.balance);
+  const run = (highlight: number, custom = settings) => processFloatRaster({ ...small, data: small.data.slice() }, {
+    settings: custom,
+    isColor,
+    comparisonMode: 'processed',
+    maskTuning: profile.maskTuning,
+    colorMatrix: composeCameraColorMatrix(profile.colorMatrix, cameraMatrix),
+    tonalCharacter: profile.tonalCharacter,
+    labSaturationBias: 0,
+    labTemperatureBias: 0,
+    highlightDensityEstimate: highlight,
+    inputProfileId: 'srgb',
+    outputProfileId: 'srgb',
+    profileId: profile.id,
+    filmType: 'negative',
+    residualBaseOffset: residual,
+    flareFloor: a.flare,
+    lightSourceBias: [1, 1, 1],
+    estimatedFilmBaseSample: a.base,
+    estimatedDensityBalance: a.balance,
+  });
   const image = run(0);
   const out = new Uint8ClampedArray(small.width * small.height * 4).fill(255);
   const histogram = { r: new Array(256).fill(0), g: new Array(256).fill(0), b: new Array(256).fill(0), l: new Array(256).fill(0) };

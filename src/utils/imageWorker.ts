@@ -101,7 +101,7 @@ import { estimateLegacyFilmBase, estimateLegacyFlare } from './legacyAnalysis';
 import { applyDustRemoval, applyDustRemoval16 } from './dustRemoval';
 import { copyQuarterTurn, getHighDepthGeometry } from './highDepthGeometry';
 import { flatFieldMatches, type FlatFieldProfile, getFlatFieldTables } from './flatField';
-import type { ConversionArguments } from './conversionBands';
+import type { ConversionRecipe } from './imagePipeline';
 import type { NativeDustPlan } from './nativeAnalysis';
 import type { NativeExportPlan } from './nativeExport';
 import { getSourceBounds, getVisibleMarks, moveMarkToSquare, projectDustMarksToTransformedSpace, squareAround } from './dustGeometry';
@@ -167,6 +167,7 @@ interface StoredDocument {
 // What each open scan shows of dust on the scanner. Small, so it stays while the
 // frame's pixels are freed.
 const scanTraces = new Map<string, ScanTrace>();
+const batchTraces = new Map<string, ScanTrace>();
 
 function requireCanvas(document: StoredDocument) {
   if (!document.sourceCanvas) throw new Error('The original scan is held by the desktop engine.');
@@ -772,28 +773,30 @@ function getPinnedHighlightDensity(
 
   const histogram = processImageData(
     analysisImageData,
-    analysisSettings,
-    payload.isColor,
-    'processed',
-    payload.maskTuning ? { ...payload.maskTuning, highlightProtectionBias: 0 } : undefined,
-    payload.colorMatrix,
-    payload.tonalCharacter,
-    payload.labStyleToneCurve,
-    payload.labStyleChannelCurves,
-    payload.labTonalCharacterOverride,
-    payload.labSaturationBias ?? 0,
-    payload.labTemperatureBias ?? 0,
-    0,
-    payload.inputProfileId ?? 'srgb',
-    payload.outputProfileId ?? 'srgb',
-    payload.profileId ?? null,
-    payload.filmType ?? 'negative',
-    residualBaseOffset,
-    payload.flareFloor ?? null,
-    payload.lightSourceBias ?? [1, 1, 1],
-    document.estimatedFilmBase,
-    document.estimatedDensityBalance,
-    payload.cubeLut ?? null,
+    {
+      settings: analysisSettings,
+      isColor: payload.isColor,
+      comparisonMode: 'processed',
+      maskTuning: payload.maskTuning ? { ...payload.maskTuning, highlightProtectionBias: 0 } : undefined,
+      colorMatrix: payload.colorMatrix,
+      tonalCharacter: payload.tonalCharacter,
+      labStyleToneCurve: payload.labStyleToneCurve,
+      labStyleChannelCurves: payload.labStyleChannelCurves,
+      labTonalCharacterOverride: payload.labTonalCharacterOverride,
+      labSaturationBias: payload.labSaturationBias ?? 0,
+      labTemperatureBias: payload.labTemperatureBias ?? 0,
+      highlightDensityEstimate: 0,
+      inputProfileId: payload.inputProfileId ?? 'srgb',
+      outputProfileId: payload.outputProfileId ?? 'srgb',
+      profileId: payload.profileId ?? null,
+      filmType: payload.filmType ?? 'negative',
+      residualBaseOffset,
+      flareFloor: payload.flareFloor ?? null,
+      lightSourceBias: payload.lightSourceBias ?? [1, 1, 1],
+      estimatedFilmBaseSample: document.estimatedFilmBase,
+      estimatedDensityBalance: document.estimatedDensityBalance,
+      cubeLut: payload.cubeLut ?? null,
+    },
   );
 
   return rememberAnalysisResult(document.highlightDensityCache, cacheKey, computeHighlightDensity(histogram));
@@ -1097,7 +1100,10 @@ function releaseEvictedCropJobs(jobs: StoredTileJob[]) {
   jobs.forEach((job) => releaseCanvasIfUnreferenced(job.transformedCanvas));
 }
 
-function handleDispose(documentId: string, asleep = false) {
+function handleDispose(documentId: string, asleep = false, keepBatchTrace = false) {
+  const trace = scanTraces.get(documentId);
+  if (keepBatchTrace && trace) batchTraces.set(documentId, trace);
+  if (!keepBatchTrace && !asleep) batchTraces.delete(documentId);
   if (!asleep) scanTraces.delete(documentId);
   const document = documents.get(documentId);
   if (!document) {
@@ -1402,8 +1408,11 @@ function prepareDustSearch(payload: DustDetectRequest) {
   // The slider is in pixels of a 2048 px picture.
   const maxRadius = payload.maxRadius * Math.max(1, Math.max(width, height) / 2048);
   const trace = scanTraces.get(payload.documentId);
+  const peers = payload.batchTraceIds
+    ? payload.batchTraceIds.flatMap((id) => id !== payload.documentId && batchTraces.has(id) ? [batchTraces.get(id)!] : [])
+    : Array.from(scanTraces.values());
   const scannerDust = trace && payload.mode !== 'scratches'
-    ? findScannerDust(trace, Array.from(scanTraces.values()), maxRadius)
+    ? findScannerDust(trace, peers, maxRadius)
     : [];
   const options = {
     sensitivity: payload.sensitivity,
@@ -1491,28 +1500,30 @@ async function handleDustCrops(payload: DustCropsRequest): Promise<DustCropsResu
       releaseCanvas(small);
       processImageData(
         image,
-        settings,
-        payload.isColor,
-        'processed',
-        payload.maskTuning,
-        payload.colorMatrix,
-        payload.tonalCharacter,
-        payload.labStyleToneCurve,
-        payload.labStyleChannelCurves,
-        payload.labTonalCharacterOverride,
-        payload.labSaturationBias ?? 0,
-        payload.labTemperatureBias ?? 0,
-        highlightDensity,
-        payload.inputProfileId ?? 'srgb',
-        payload.outputProfileId ?? 'srgb',
-        payload.profileId ?? null,
-        payload.filmType ?? 'negative',
-        residualBaseOffset,
-        payload.flareFloor ?? null,
-        payload.lightSourceBias ?? [1, 1, 1],
-        document.estimatedFilmBase,
-        document.estimatedDensityBalance,
-        payload.cubeLut ?? null,
+        {
+          settings,
+          isColor: payload.isColor,
+          comparisonMode: 'processed',
+          maskTuning: payload.maskTuning,
+          colorMatrix: payload.colorMatrix,
+          tonalCharacter: payload.tonalCharacter,
+          labStyleToneCurve: payload.labStyleToneCurve,
+          labStyleChannelCurves: payload.labStyleChannelCurves,
+          labTonalCharacterOverride: payload.labTonalCharacterOverride,
+          labSaturationBias: payload.labSaturationBias ?? 0,
+          labTemperatureBias: payload.labTemperatureBias ?? 0,
+          highlightDensityEstimate: highlightDensity,
+          inputProfileId: payload.inputProfileId ?? 'srgb',
+          outputProfileId: payload.outputProfileId ?? 'srgb',
+          profileId: payload.profileId ?? null,
+          filmType: payload.filmType ?? 'negative',
+          residualBaseOffset,
+          flareFloor: payload.flareFloor ?? null,
+          lightSourceBias: payload.lightSourceBias ?? [1, 1, 1],
+          estimatedFilmBaseSample: document.estimatedFilmBase,
+          estimatedDensityBalance: document.estimatedDensityBalance,
+          cubeLut: payload.cubeLut ?? null,
+        },
       );
       return image;
     };
@@ -2009,28 +2020,30 @@ function handleAutoAnalyze(payload: AutoAnalyzeRequest) {
   const pinnedHighlightDensity = getPinnedHighlightDensity(document, payload, residualBaseOffset);
   const toneHistogram = processImageData(
     toneImageData,
-    payload.settings,
-    payload.isColor,
-    'processed',
-    payload.maskTuning,
-    payload.colorMatrix,
-    payload.tonalCharacter,
-    payload.labStyleToneCurve,
-    payload.labStyleChannelCurves,
-    payload.labTonalCharacterOverride,
-    payload.labSaturationBias ?? 0,
-    payload.labTemperatureBias ?? 0,
-    pinnedHighlightDensity,
-    payload.inputProfileId ?? 'srgb',
-    payload.outputProfileId ?? 'srgb',
-    payload.profileId ?? null,
-    payload.filmType ?? 'negative',
-    residualBaseOffset,
-    payload.flareFloor ?? null,
-    payload.lightSourceBias ?? [1, 1, 1],
-    document.estimatedFilmBase,
-    document.estimatedDensityBalance,
-    payload.cubeLut ?? null,
+    {
+      settings: payload.settings,
+      isColor: payload.isColor,
+      comparisonMode: 'processed',
+      maskTuning: payload.maskTuning,
+      colorMatrix: payload.colorMatrix,
+      tonalCharacter: payload.tonalCharacter,
+      labStyleToneCurve: payload.labStyleToneCurve,
+      labStyleChannelCurves: payload.labStyleChannelCurves,
+      labTonalCharacterOverride: payload.labTonalCharacterOverride,
+      labSaturationBias: payload.labSaturationBias ?? 0,
+      labTemperatureBias: payload.labTemperatureBias ?? 0,
+      highlightDensityEstimate: pinnedHighlightDensity,
+      inputProfileId: payload.inputProfileId ?? 'srgb',
+      outputProfileId: payload.outputProfileId ?? 'srgb',
+      profileId: payload.profileId ?? null,
+      filmType: payload.filmType ?? 'negative',
+      residualBaseOffset,
+      flareFloor: payload.flareFloor ?? null,
+      lightSourceBias: payload.lightSourceBias ?? [1, 1, 1],
+      estimatedFilmBaseSample: document.estimatedFilmBase,
+      estimatedDensityBalance: document.estimatedDensityBalance,
+      cubeLut: payload.cubeLut ?? null,
+    },
   );
 
   const whiteBalanceImageData = ctx.getImageData(0, 0, transformed.width, transformed.height);
@@ -2067,8 +2080,8 @@ function handleAutoAnalyze(payload: AutoAnalyzeRequest) {
   } satisfies AutoAnalyzeResult;
 }
 
-async function convertPreview(image: ImageData, args: ConversionArguments, native?: boolean) {
-  const recipe = native && buildKernelRecipe(...args);
+async function convertPreview(image: ImageData, args: ConversionRecipe, native?: boolean) {
+  const recipe = native && buildKernelRecipe(args);
   if (recipe) {
     const { parameters, curves } = recipe;
     try {
@@ -2077,11 +2090,11 @@ async function convertPreview(image: ImageData, args: ConversionArguments, nativ
       if (pixels.byteLength !== image.data.byteLength) throw new Error('Incomplete preview.');
       image.data.set(new Uint8Array(pixels));
     } catch {
-      return processImageData(image, ...args);
+      return processImageData(image, args);
     }
-    return finishBytePreview(image, resolveEffectiveSettings(args[0], args[3]), args[2]);
+    return finishBytePreview(image, resolveEffectiveSettings(args.settings, args.maskTuning), args.comparisonMode);
   }
-  return processImageData(image, ...args);
+  return processImageData(image, args);
 }
 
 /** 8-bit exports and CPU previews share the same rounding and repair order. */
@@ -2128,30 +2141,30 @@ async function handleRender(payload: RenderRequest & { nativePreview?: boolean }
     : 0;
   const histogram = payload.skipProcessing
     ? buildEmptyHistogram()
-    : await convertPreview(imageData, [
-      payload.settings,
-      payload.isColor,
-      payload.comparisonMode,
-      payload.maskTuning,
-      payload.colorMatrix,
-      payload.tonalCharacter,
-      payload.labStyleToneCurve,
-      payload.labStyleChannelCurves,
-      payload.labTonalCharacterOverride,
-      payload.labSaturationBias ?? 0,
-      payload.labTemperatureBias ?? 0,
-      pinnedHighlightDensity,
-      payload.inputProfileId ?? 'srgb',
-      payload.outputProfileId ?? 'srgb',
-      payload.profileId ?? null,
-      payload.filmType ?? 'negative',
+    : await convertPreview(imageData, {
+      settings: payload.settings,
+      isColor: payload.isColor,
+      comparisonMode: payload.comparisonMode,
+      maskTuning: payload.maskTuning,
+      colorMatrix: payload.colorMatrix,
+      tonalCharacter: payload.tonalCharacter,
+      labStyleToneCurve: payload.labStyleToneCurve,
+      labStyleChannelCurves: payload.labStyleChannelCurves,
+      labTonalCharacterOverride: payload.labTonalCharacterOverride,
+      labSaturationBias: payload.labSaturationBias ?? 0,
+      labTemperatureBias: payload.labTemperatureBias ?? 0,
+      highlightDensityEstimate: pinnedHighlightDensity,
+      inputProfileId: payload.inputProfileId ?? 'srgb',
+      outputProfileId: payload.outputProfileId ?? 'srgb',
+      profileId: payload.profileId ?? null,
+      filmType: payload.filmType ?? 'negative',
       residualBaseOffset,
-      payload.flareFloor ?? null,
-      payload.lightSourceBias ?? [1, 1, 1],
-      document.estimatedFilmBase,
-      document.estimatedDensityBalance,
-      payload.cubeLut ?? null,
-    ], payload.nativePreview);
+      flareFloor: payload.flareFloor ?? null,
+      lightSourceBias: payload.lightSourceBias ?? [1, 1, 1],
+      estimatedFilmBaseSample: document.estimatedFilmBase,
+      estimatedDensityBalance: document.estimatedDensityBalance,
+      cubeLut: payload.cubeLut ?? null,
+    }, payload.nativePreview);
   const highlightDensity = usesProcessedPipeline ? pinnedHighlightDensity : computeHighlightDensity(histogram);
 
   // Resolve the base provenance/confidence the render actually used so the main
@@ -2327,36 +2340,36 @@ const FORMAT_NAMES: Record<ExportRequest['options']['format'], string> = {
 };
 
 /** Everything a full-size conversion needs besides the pixels, with the pinned analysis. */
-function getConversionArguments(document: StoredDocument, payload: ExportRequest): ConversionArguments {
+function getConversionRecipe(document: StoredDocument, payload: ExportRequest): ConversionRecipe {
   const inputProfileId = payload.inputProfileId ?? 'srgb';
   const outputProfileId = payload.outputProfileId ?? 'srgb';
   const lightSourceBias = payload.lightSourceBias ?? [1, 1, 1];
   const residualBaseOffset = getPinnedResidualBaseOffset(document, payload.settings, payload.isColor, payload.filmType ?? 'negative',
     inputProfileId, outputProfileId, lightSourceBias, payload.flareFloor ?? null, payload.profileId ?? null);
-  return [
-    payload.settings,
-    payload.isColor,
-    'processed',
-    payload.maskTuning,
-    payload.colorMatrix,
-    payload.tonalCharacter,
-    payload.labStyleToneCurve,
-    payload.labStyleChannelCurves,
-    payload.labTonalCharacterOverride,
-    payload.labSaturationBias ?? 0,
-    payload.labTemperatureBias ?? 0,
-    getPinnedHighlightDensity(document, payload, residualBaseOffset),
+  return {
+    settings: payload.settings,
+    isColor: payload.isColor,
+    comparisonMode: 'processed',
+    maskTuning: payload.maskTuning,
+    colorMatrix: payload.colorMatrix,
+    tonalCharacter: payload.tonalCharacter,
+    labStyleToneCurve: payload.labStyleToneCurve,
+    labStyleChannelCurves: payload.labStyleChannelCurves,
+    labTonalCharacterOverride: payload.labTonalCharacterOverride,
+    labSaturationBias: payload.labSaturationBias ?? 0,
+    labTemperatureBias: payload.labTemperatureBias ?? 0,
+    highlightDensityEstimate: getPinnedHighlightDensity(document, payload, residualBaseOffset),
     inputProfileId,
     outputProfileId,
-    payload.profileId ?? null,
-    payload.filmType ?? 'negative',
+    profileId: payload.profileId ?? null,
+    filmType: payload.filmType ?? 'negative',
     residualBaseOffset,
-    payload.flareFloor ?? null,
+    flareFloor: payload.flareFloor ?? null,
     lightSourceBias,
-    document.estimatedFilmBase,
-    document.estimatedDensityBalance,
-    payload.cubeLut ?? null,
-  ];
+    estimatedFilmBaseSample: document.estimatedFilmBase,
+    estimatedDensityBalance: document.estimatedDensityBalance,
+    cubeLut: payload.cubeLut ?? null,
+  };
 }
 
 /**
@@ -2373,7 +2386,7 @@ async function handleNativeExportPlan(payload: ExportRequest): Promise<NativeExp
   const { crop, turns, rotatedWidth, rotatedHeight, cosine, sine } = getHighDepthGeometry(width, height, payload.settings);
   const target = getTargetDimensions(crop.width, crop.height, payload.options.targetMaxDimension);
   if (target.width !== crop.width || target.height !== crop.height) return null;
-  const recipe = buildKernelRecipe(...getConversionArguments(document, payload));
+  const recipe = buildKernelRecipe(getConversionRecipe(document, payload));
   if (!recipe) return null;
   const { path, mirror, flatField } = nativeSource;
   return {
@@ -2437,7 +2450,7 @@ async function handleExport(payload: ExportRequest, report: ProgressReport) {
       await convertInParallel(
         transformed,
         converting,
-        ...getConversionArguments(document, payload),
+        getConversionRecipe(document, payload),
       );
     }
 
@@ -2469,7 +2482,7 @@ async function handleExport(payload: ExportRequest, report: ProgressReport) {
   await convertInParallel(
     imageData,
     converting,
-    ...getConversionArguments(document, payload),
+    getConversionRecipe(document, payload),
   );
 
   writing(0);
@@ -2537,28 +2550,30 @@ function handleContactSheetCell(payload: ContactSheetCellRequest): ContactSheetC
   const cellHighlightDensity = getPinnedHighlightDensity(document, cellAnalysisArgs, residualBaseOffset);
   processImageData(
     imageData,
-    settings,
-    cellAnalysisArgs.isColor,
-    'processed',
-    profile.maskTuning,
-    cellAnalysisArgs.colorMatrix,
-    profile.tonalCharacter,
-    payload.labStyleToneCurve,
-    payload.labStyleChannelCurves,
-    payload.labTonalCharacterOverride,
-    payload.labSaturationBias ?? 0,
-    payload.labTemperatureBias ?? 0,
-    cellHighlightDensity,
-    cellInputProfileId,
-    outputProfileId,
-    profile.id,
-    profile.filmType ?? 'negative',
-    residualBaseOffset,
-    payload.flareFloor ?? null,
-    payload.lightSourceBias ?? [1, 1, 1],
-    document.estimatedFilmBase,
-    document.estimatedDensityBalance,
-    profile.lut ?? null,
+    {
+      settings,
+      isColor: cellAnalysisArgs.isColor,
+      comparisonMode: 'processed',
+      maskTuning: profile.maskTuning,
+      colorMatrix: cellAnalysisArgs.colorMatrix,
+      tonalCharacter: profile.tonalCharacter,
+      labStyleToneCurve: payload.labStyleToneCurve,
+      labStyleChannelCurves: payload.labStyleChannelCurves,
+      labTonalCharacterOverride: payload.labTonalCharacterOverride,
+      labSaturationBias: payload.labSaturationBias ?? 0,
+      labTemperatureBias: payload.labTemperatureBias ?? 0,
+      highlightDensityEstimate: cellHighlightDensity,
+      inputProfileId: cellInputProfileId,
+      outputProfileId,
+      profileId: profile.id,
+      filmType: profile.filmType ?? 'negative',
+      residualBaseOffset,
+      flareFloor: payload.flareFloor ?? null,
+      lightSourceBias: payload.lightSourceBias ?? [1, 1, 1],
+      estimatedFilmBaseSample: document.estimatedFilmBase,
+      estimatedDensityBalance: document.estimatedDensityBalance,
+      cubeLut: profile.lut ?? null,
+    },
   );
 
   return { imageData };
@@ -2633,7 +2648,7 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
   try {
     switch (request.type) {
       case 'dispose':
-        reply(request, handleDispose(request.payload.documentId, request.payload.asleep));
+        reply(request, handleDispose(request.payload.documentId, request.payload.asleep, request.payload.keepBatchTrace));
         return;
       case 'decode':
         reply(request, await handleDecode(request.payload, reportTo(request)));

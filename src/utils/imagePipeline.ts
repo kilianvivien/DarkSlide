@@ -1306,28 +1306,56 @@ function resolveLinearGains(settings: ConversionSettings, isColor: boolean, labT
   return [red * exposureGain, green * exposureGain, blue * exposureGain];
 }
 
+export interface ConversionRecipe {
+  settings: ConversionSettings;
+  isColor: boolean;
+  comparisonMode: 'processed' | 'original';
+  maskTuning?: MaskTuning;
+  colorMatrix?: ColorMatrix;
+  tonalCharacter?: TonalCharacter;
+  labStyleToneCurve?: CurvePoint[];
+  labStyleChannelCurves?: CurveChannelOverrides;
+  labTonalCharacterOverride?: Partial<TonalCharacter>;
+  labSaturationBias?: number;
+  labTemperatureBias?: number;
+  highlightDensityEstimate?: number;
+  inputProfileId?: InputProfileSpec;
+  outputProfileId?: ColorProfileId;
+  profileId?: string | null;
+  filmType?: FilmProfileType;
+  residualBaseOffset?: ResidualBaseOffset | null;
+  flareFloor?: [number, number, number] | null;
+  lightSourceBias?: [number, number, number];
+  estimatedFilmBaseSample?: FilmBaseSample | FilmBaseEstimate | null;
+  estimatedDensityBalance?: DensityBalance | null;
+  cubeLut?: CubeLut | null;
+}
+
 export function buildProcessingParameters(
-  settings: ConversionSettings,
-  isColor: boolean,
-  comparisonMode: 'processed' | 'original',
-  maskTuning?: MaskTuning,
-  colorMatrix?: ColorMatrix,
-  tonalCharacter?: TonalCharacter,
-  labTonalCharacterOverride?: Partial<TonalCharacter>,
-  labSaturationBias = 0,
-  labTemperatureBias = 0,
-  highlightDensityEstimate = 0,
-  inputProfileId: InputProfileSpec = 'srgb',
-  outputProfileId: ColorProfileId = 'srgb',
-  profileId: string | null = null,
-  filmType: FilmProfileType = 'negative',
-  residualBaseOffset: ResidualBaseOffset | null = null,
-  flareFloor: [number, number, number] | null = null,
-  lightSourceBias: [number, number, number] = [1, 1, 1],
-  estimatedFilmBaseSample: FilmBaseSample | FilmBaseEstimate | null = null,
-  estimatedDensityBalance: DensityBalance | null = null,
-  cubeLut: CubeLut | null = null,
+  conversion: ConversionRecipe,
 ) {
+  const {
+    settings,
+    isColor,
+    comparisonMode,
+    maskTuning,
+    colorMatrix,
+    tonalCharacter,
+    labTonalCharacterOverride,
+    labSaturationBias = 0,
+    labTemperatureBias = 0,
+    highlightDensityEstimate = 0,
+    inputProfileId = 'srgb',
+    outputProfileId = 'srgb',
+    profileId = null,
+    filmType = 'negative',
+    residualBaseOffset = null,
+    flareFloor = null,
+    lightSourceBias = [1, 1, 1],
+    estimatedFilmBaseSample = null,
+    estimatedDensityBalance = null,
+    cubeLut = null,
+  } = conversion;
   const effectiveSettings = resolveEffectiveSettings(settings, maskTuning);
   const effectiveTonalCharacter = tonalCharacter
     ? { ...tonalCharacter, ...labTonalCharacterOverride }
@@ -1476,8 +1504,8 @@ export function buildProcessingParameters(
   ];
 }
 
-export function buildProcessingUniforms(...args: Parameters<typeof buildProcessingParameters>) {
-  return new Float32Array(buildProcessingParameters(...args));
+export function buildProcessingUniforms(conversion: ConversionRecipe) {
+  return new Float32Array(buildProcessingParameters(conversion));
 }
 
 export function buildCurveLutBuffer(
@@ -1725,30 +1753,39 @@ function applySharpen(imageData: ImageData, radius: number, amount: number): voi
 
 export function processImageData(
   imageData: ImageData,
-  settings: ConversionSettings,
-  isColor: boolean,
-  comparisonMode: 'processed' | 'original',
-  maskTuning?: MaskTuning,
-  colorMatrix?: ColorMatrix,
-  tonalCharacter?: TonalCharacter,
-  labStyleToneCurve?: CurvePoint[],
-  labStyleChannelCurves?: CurveChannelOverrides,
-  labTonalCharacterOverride?: Partial<TonalCharacter>,
-  labSaturationBias = 0,
-  labTemperatureBias = 0,
-  highlightDensityEstimate = 0,
-  inputProfileId: InputProfileSpec = 'srgb',
-  outputProfileId: ColorProfileId = 'srgb',
-  profileId: string | null = null,
-  filmType: FilmProfileType = 'negative',
-  residualBaseOffset: ResidualBaseOffset | null = null,
-  flareFloor: [number, number, number] | null = null,
-  lightSourceBias: [number, number, number] = [1, 1, 1],
-  estimatedFilmBaseSample: FilmBaseSample | FilmBaseEstimate | null = null,
-  estimatedDensityBalance: DensityBalance | null = null,
-  cubeLut: CubeLut | null = null,
+  conversion: ConversionRecipe,
 ): HistogramData {
+  const {
+    settings,
+    isColor,
+    comparisonMode,
+    maskTuning,
+    colorMatrix,
+    tonalCharacter,
+    labStyleToneCurve,
+    labStyleChannelCurves,
+    labTonalCharacterOverride,
+    labSaturationBias = 0,
+    labTemperatureBias = 0,
+    highlightDensityEstimate = 0,
+    inputProfileId = 'srgb',
+    outputProfileId = 'srgb',
+    profileId = null,
+    filmType = 'negative',
+    residualBaseOffset = null,
+    flareFloor = null,
+    lightSourceBias = [1, 1, 1],
+    estimatedFilmBaseSample = null,
+    estimatedDensityBalance = null,
+    cubeLut = null,
+  } = conversion;
   const effectiveSettings = resolveEffectiveSettings(settings, maskTuning);
+  const kernels = getImageKernels();
+  const recipe = kernels && buildKernelRecipe(conversion);
+  if (recipe) {
+    kernels.processBytes(imageData.data, recipe.parameters, recipe.curves);
+    return finishBytePreview(imageData, effectiveSettings, comparisonMode);
+  }
   const effectiveTonalCharacter = tonalCharacter
     ? { ...tonalCharacter, ...labTonalCharacterOverride }
     : (labTonalCharacterOverride ? {
@@ -1785,18 +1822,7 @@ export function processImageData(
     lightSourceBias,
   );
 
-  const kernels = getImageKernels();
-  const useRust = kernels && typeof inputProfileId === 'string' && !cubeLut;
-  if (useRust) {
-    const parameters = new Float64Array([...buildProcessingParameters(settings, isColor, comparisonMode,
-      maskTuning, colorMatrix, tonalCharacter, labTonalCharacterOverride, labSaturationBias, labTemperatureBias,
-      highlightDensityEstimate, inputProfileId, outputProfileId, profileId, filmType, residualBaseOffset,
-      flareFloor, lightSourceBias, estimatedFilmBaseSample, estimatedDensityBalance, null),
-      inputProfileId === outputProfileId ? 0 : 1]);
-    kernels.processBytes(data, parameters, joinCurveTables(curveTables));
-  }
-
-  for (let index = 0; !useRust && index < data.length; index += 4) {
+  for (let index = 0; index < data.length; index += 4) {
     let r = data[index] / 255;
     let g = data[index + 1] / 255;
     let b = data[index + 2] / 255;
@@ -1923,37 +1949,22 @@ export interface KernelRecipe {
 
 /** Null when only the TypeScript path can convert: parsed ICC inputs and LUTs. */
 export function buildKernelRecipe(
-  settings: ConversionSettings,
-  isColor: boolean,
-  comparisonMode: 'processed' | 'original',
-  maskTuning?: MaskTuning,
-  colorMatrix?: ColorMatrix,
-  tonalCharacter?: TonalCharacter,
-  labStyleToneCurve?: CurvePoint[],
-  labStyleChannelCurves?: CurveChannelOverrides,
-  labTonalCharacterOverride?: Partial<TonalCharacter>,
-  labSaturationBias = 0,
-  labTemperatureBias = 0,
-  highlightDensityEstimate = 0,
-  inputProfileId: InputProfileSpec = 'srgb',
-  outputProfileId: ColorProfileId = 'srgb',
-  profileId: string | null = null,
-  filmType: FilmProfileType = 'negative',
-  residualBaseOffset: ResidualBaseOffset | null = null,
-  flareFloor: [number, number, number] | null = null,
-  lightSourceBias: [number, number, number] = [1, 1, 1],
-  estimatedFilmBaseSample: FilmBaseSample | FilmBaseEstimate | null = null,
-  estimatedDensityBalance: DensityBalance | null = null,
-  cubeLut: CubeLut | null = null,
+  conversion: ConversionRecipe,
 ): KernelRecipe | null {
+  const {
+    settings,
+    maskTuning,
+    labStyleToneCurve,
+    labStyleChannelCurves,
+    inputProfileId = 'srgb',
+    outputProfileId = 'srgb',
+    cubeLut = null,
+  } = conversion;
   if (typeof inputProfileId !== 'string' || cubeLut) return null;
   const effective = resolveEffectiveSettings(settings, maskTuning);
   const { noiseReduction, sharpen } = effective;
   return {
-    parameters: new Float64Array([...buildProcessingParameters(settings, isColor, comparisonMode,
-      maskTuning, colorMatrix, tonalCharacter, labTonalCharacterOverride, labSaturationBias, labTemperatureBias,
-      highlightDensityEstimate, inputProfileId, outputProfileId, profileId, filmType, residualBaseOffset,
-      flareFloor, lightSourceBias, estimatedFilmBaseSample, estimatedDensityBalance, null),
+    parameters: new Float64Array([...buildProcessingParameters(conversion),
       inputProfileId === outputProfileId ? 0 : 1]),
     curves: joinCurveTables(buildFloatCurveTables(effective, labStyleToneCurve, labStyleChannelCurves)),
     spatial: {
@@ -1974,30 +1985,40 @@ export function buildKernelRecipe(
 // per-pixel tonal resolution.
 export function processFloatRaster(
   raster: FloatRgbRaster,
-  settings: ConversionSettings,
-  isColor: boolean,
-  comparisonMode: 'processed' | 'original',
-  maskTuning?: MaskTuning,
-  colorMatrix?: ColorMatrix,
-  tonalCharacter?: TonalCharacter,
-  labStyleToneCurve?: CurvePoint[],
-  labStyleChannelCurves?: CurveChannelOverrides,
-  labTonalCharacterOverride?: Partial<TonalCharacter>,
-  labSaturationBias = 0,
-  labTemperatureBias = 0,
-  highlightDensityEstimate = 0,
-  inputProfileId: InputProfileSpec = 'srgb',
-  outputProfileId: ColorProfileId = 'srgb',
-  profileId: string | null = null,
-  filmType: FilmProfileType = 'negative',
-  residualBaseOffset: ResidualBaseOffset | null = null,
-  flareFloor: [number, number, number] | null = null,
-  lightSourceBias: [number, number, number] = [1, 1, 1],
-  estimatedFilmBaseSample: FilmBaseSample | FilmBaseEstimate | null = null,
-  estimatedDensityBalance: DensityBalance | null = null,
-  cubeLut: CubeLut | null = null,
+  conversion: ConversionRecipe,
 ): FloatRgbRaster {
+  const {
+    settings,
+    isColor,
+    comparisonMode,
+    maskTuning,
+    colorMatrix,
+    tonalCharacter,
+    labStyleToneCurve,
+    labStyleChannelCurves,
+    labTonalCharacterOverride,
+    labSaturationBias = 0,
+    labTemperatureBias = 0,
+    highlightDensityEstimate = 0,
+    inputProfileId = 'srgb',
+    outputProfileId = 'srgb',
+    profileId = null,
+    filmType = 'negative',
+    residualBaseOffset = null,
+    flareFloor = null,
+    lightSourceBias = [1, 1, 1],
+    estimatedFilmBaseSample = null,
+    estimatedDensityBalance = null,
+    cubeLut = null,
+  } = conversion;
   const effectiveSettings = resolveEffectiveSettings(settings, maskTuning);
+  const channels = raster.channels ?? 3;
+  const kernels = getImageKernels();
+  const recipe = kernels && buildKernelRecipe(conversion);
+  if (recipe) {
+    kernels.process(raster.data, channels, recipe.parameters, recipe.curves);
+    return finishFloatRaster({ ...raster, channels }, effectiveSettings, comparisonMode);
+  }
   const effectiveTonalCharacter = tonalCharacter
     ? { ...tonalCharacter, ...labTonalCharacterOverride }
     : (labTonalCharacterOverride ? {
@@ -2007,7 +2028,6 @@ export function processFloatRaster(
     } : undefined);
 
   const data = raster.data;
-  const channels = raster.channels ?? 3;
   const curveTables = buildFloatCurveTables(effectiveSettings, labStyleToneCurve, labStyleChannelCurves);
   const toneParams = resolveToneStageParams(effectiveSettings, highlightDensityEstimate, effectiveTonalCharacter);
   const saturationFactor = clamp((effectiveSettings.saturation + labSaturationBias) / 100, 0, 2);
@@ -2034,14 +2054,7 @@ export function processFloatRaster(
     lightSourceBias,
   );
 
-  const kernels = getImageKernels();
-  const recipe = kernels && buildKernelRecipe(settings, isColor, comparisonMode, maskTuning, colorMatrix, tonalCharacter,
-    labStyleToneCurve, labStyleChannelCurves, labTonalCharacterOverride, labSaturationBias, labTemperatureBias,
-    highlightDensityEstimate, inputProfileId, outputProfileId, profileId, filmType, residualBaseOffset, flareFloor,
-    lightSourceBias, estimatedFilmBaseSample, estimatedDensityBalance, cubeLut);
-  if (recipe) kernels.process(data, channels, recipe.parameters, recipe.curves);
-
-  for (let pixel = 0; !recipe && pixel < raster.width * raster.height; pixel += 1) {
+  for (let pixel = 0; pixel < raster.width * raster.height; pixel += 1) {
     const index = pixel * channels;
     let r = data[index] ?? 0;
     let g = data[index + 1] ?? 0;
@@ -2127,7 +2140,10 @@ export function processFloatRaster(
     data[index + 2] = clamp(b, 0, 1);
   }
 
-  const result: FloatRgbRaster = { ...raster, channels };
+  return finishFloatRaster({ ...raster, channels }, effectiveSettings, comparisonMode);
+}
+
+function finishFloatRaster(result: FloatRgbRaster, effectiveSettings: ConversionSettings, comparisonMode: ConversionRecipe['comparisonMode']) {
 
   // Spatial operations (after per-pixel pipeline), mirroring processImageData.
   if (comparisonMode === 'processed') {

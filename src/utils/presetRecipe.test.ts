@@ -32,11 +32,30 @@ function render(document: WorkspaceDocument, profile: FilmProfile, settings = do
   const lab = document.labStyleId ? LAB_STYLE_PROFILES_MAP[document.labStyleId] : undefined;
   // Fractional samples exercise the 16-bit/float export path, not only 8-bit UI.
   const data = new Float32Array([0.51, 0.41, 0.21, 0.3, 0.25, 0.12, 0.12, 0.08, 0.04, 0.65, 0.55, 0.3]);
-  return processFloatRaster({ width: 4, height: 1, data }, settings, profile.type === 'color', 'processed',
-    profile.maskTuning, profile.colorMatrix, profile.tonalCharacter, lab?.toneCurve, lab?.channelCurves,
-    lab?.tonalCharacterOverride, lab?.saturationBias ?? 0, lab?.temperatureBias ?? 0, 0.0383, 'srgb', 'srgb',
-    profile.id, profile.filmType ?? 'negative', null, null, [1, 0.94, 0.88],
-    document.estimatedFilmBase, document.estimatedDensityBalance, profile.lut).data;
+  return processFloatRaster({ width: 4, height: 1, data }, {
+    settings,
+    isColor: profile.type === 'color',
+    comparisonMode: 'processed',
+    maskTuning: profile.maskTuning,
+    colorMatrix: profile.colorMatrix,
+    tonalCharacter: profile.tonalCharacter,
+    labStyleToneCurve: lab?.toneCurve,
+    labStyleChannelCurves: lab?.channelCurves,
+    labTonalCharacterOverride: lab?.tonalCharacterOverride,
+    labSaturationBias: lab?.saturationBias ?? 0,
+    labTemperatureBias: lab?.temperatureBias ?? 0,
+    highlightDensityEstimate: 0.0383,
+    inputProfileId: 'srgb',
+    outputProfileId: 'srgb',
+    profileId: profile.id,
+    filmType: profile.filmType ?? 'negative',
+    residualBaseOffset: null,
+    flareFloor: null,
+    lightSourceBias: [1, 0.94, 0.88],
+    estimatedFilmBaseSample: document.estimatedFilmBase,
+    estimatedDensityBalance: document.estimatedDensityBalance,
+    cubeLut: profile.lut,
+  }).data;
 }
 
 describe('preset conversion recipes', () => {

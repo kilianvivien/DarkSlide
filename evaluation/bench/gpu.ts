@@ -19,11 +19,11 @@ export async function compare(samples: string, wasm: string) {
       for (let offset = 0; offset < bytes.length; offset += length) {
         const image = () => new ImageData(bytes.slice(offset, offset + length), size, size);
         const reference = image();
-        processImageData(reference, settings, color, mode);
+        processImageData(reference, { settings, isColor: color, comparisonMode: mode });
         const actual = await gpu.processTile({
           imageData: image(), width: size, height: size, x: 0, y: 0, documentId: 'bench', jobId: 'gpu',
           haloLeft: 0, haloRight: 0, haloTop: 0, haloBottom: 0,
-        }, settings, color, mode);
+        }, { settings, isColor: color, comparisonMode: mode });
         if (actual.data.length !== length) throw new Error('Incomplete GPU tile');
         for (let i = 0; i < length; i++) {
           const delta = Math.abs(reference.data[i] - actual.data[i]);

@@ -23,16 +23,14 @@ import { useSessionRecovery } from './hooks/useSessionRecovery';
 import { MissingScansModal } from './components/MissingScansModal';
 import { isUpdateOffered, updateDownloadPercent, useAutoUpdate } from './hooks/useAutoUpdate';
 import { appendDiagnostic } from './utils/diagnostics';
-import { confirmDeleteRoll, confirmFilmBaseReanalysis, confirmIncludeManualCrops, confirmOverwriteAutoAdjust, confirmReplacePresetLibrary, confirmRestartForUpdate, confirmSyncFilmBase, confirmSyncSettings, isDesktopShell, openDirectory, openImageFileByPath, openPresetBackupFile, promptText, registerBeforeUnloadGuard, savePresetBackupFile, saveExportBlob, saveToDirectory } from './utils/fileBridge';
+import { confirmDeleteRoll, confirmFilmBaseReanalysis, confirmIncludeManualCrops, confirmOverwriteAutoAdjust, confirmReplacePresetLibrary, confirmRestartForUpdate, confirmSyncFilmBase, confirmSyncSettings, isDesktopShell, openImageFileByPath, openPresetBackupFile, promptText, registerBeforeUnloadGuard, savePresetBackupFile } from './utils/fileBridge';
 import { AUTO_APPLY_NONE_PRESET_ID, loadPreferences, savePreferences, UserPreferences } from './utils/preferenceStore';
 import { ImageWorkerClient } from './utils/imageWorkerClient';
 import { cubeLutSignature } from './utils/cubeLut';
 import { computeHighlightDensity, getTransformedDimensions } from './utils/imagePipeline';
 import { applyStabilizedFrameToTab, planRollFrames, RollFrameMeasurement } from './utils/rollCropStabilization';
-import { captureFramePicture, captureThumbnail, FilmstripThumbnail, getThumbnailKey, readFramePicture } from './utils/filmstripThumbnails';
-import { applySelectionClick, FilmstripSelection, reconcileSelection } from './utils/filmstripSelection';
+import { captureFramePicture, captureThumbnail, getThumbnailKey, readFramePicture } from './utils/filmstripThumbnails';
 import { mergeSyncedSettings } from './utils/settingsSync';
-import { FailedFrame, FrameExportProgress } from './components/ExportFramesControl';
 import { appendDocumentHistory } from './hooks/useDocumentTabs';
 import { analyzeMonochromeSuggestion } from './utils/autoAnalysis';
 import { createPresetBackupFile, validatePresetBackupFile } from './utils/presetStore';
@@ -43,8 +41,9 @@ import { loadMaxResidentDocs, MaxResidentDocs } from './utils/residentDocsStore'
 import { createFromCurrentSettings, loadQuickExportPresets, saveQuickExportPresets } from './utils/quickExportStore';
 import { usesColorChannelPipeline } from './utils/pipelineIntent';
 import { refitTone, resolveDocumentProfile, resolveProfileApplication } from './utils/presetRecipe';
+import { useFilmstrip } from './hooks/useFilmstrip';
+import { useFrameExport } from './hooks/useFrameExport';
 import { useContactSheet } from './hooks/useContactSheet';
-import { loadFilmstripCollapsed, saveFilmstripCollapsed } from './utils/filmstripVisibility';
 import { normalizeExportOptions } from './utils/exportOptions';
 
 function createDocumentHistoryEntry(document: Pick<WorkspaceDocument, 'settings' | 'labStyleId'>): DocumentHistoryEntry {
@@ -209,6 +208,11 @@ export default function App() {
   const displayCanvasRef = useRef<HTMLCanvasElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const workerClientRef = useRef<ImageWorkerClient | null>(null);
+  const {
+    filmstripSelection, handleFilmstripFrameClick, handleClearFilmstripSelection,
+    filmstripCollapsed, handleToggleFilmstrip, filmstripThumbnails, setFilmstripThumbnails,
+    framePicturesRef, isRunningSelectionAction, setIsRunningSelectionAction,
+  } = useFilmstrip({ tabs, activeTabId, setActiveTabId, status: documentState?.status, workerClientRef });
   const activeDocumentIdRef = useRef<string | null>(null);
   const activeRenderRequestRef = useRef<{ documentId: string; revision: number } | null>(null);
   const hasVisiblePreviewRef = useRef(false);
@@ -221,9 +225,7 @@ export default function App() {
     /** Settled, processed render of the real crop: worth a filmstrip thumbnail. */
     captureThumbnail: boolean;
   } | null>(null);
-  const [filmstripThumbnails, setFilmstripThumbnails] = useState<Record<string, FilmstripThumbnail>>({});
-  // The last picture of each frame, for frames that must load their file again.
-  const framePicturesRef = useRef(new Map<string, { picture: Blob; angle: number }>());
+
   const drawnDocumentIdRef = useRef<string | null>(null);
   const currentPreviewImageDataRef = useRef<ImageData | null>(null);
   const previewRetryFrameRef = useRef<number | null>(null);
@@ -552,8 +554,8 @@ export default function App() {
     ? resolveDocumentProfile(documentState, profilesById, fallbackProfile)
     : fallbackProfile;
   // Review of the doubtful dust marks, one at a time. It belongs to one document.
-  const [dustReviewDocumentId, setDustReviewDocumentId] = useState<string | null>(null);
-  const isDustReviewOpen = dustReviewDocumentId !== null && dustReviewDocumentId === documentState?.id;
+  const [dustReview, setDustReview] = useState<{ documentId: string; inspect: boolean } | null>(null);
+  const isDustReviewOpen = dustReview !== null && dustReview.documentId === documentState?.id;
   const activeLabStyle = documentState ? resolveLabStyle(documentState.labStyleId, activeProfile, documentState.settings) : null;
   const previewProfile = documentState && previewProfileId && previewProfileId !== documentState.profileId
     ? profilesById.get(previewProfileId) ?? null
@@ -1141,7 +1143,7 @@ export default function App() {
       const isOpen = tabsRef.current.some((tab) => tab.id === id);
       if (picture && isOpen) framePicturesRef.current.set(id, { picture, angle: settings.rotation + settings.levelAngle });
     });
-  }, [tabsRef]);
+  }, [tabsRef, framePicturesRef, setFilmstripThumbnails]);
 
   const flushPendingPreview = useCallback(function attemptPreviewDraw(attempt = 0) {
     const pendingPreview = pendingPreviewRef.current;
@@ -1211,7 +1213,7 @@ export default function App() {
       lastCompletedSettledRenderKeyRef.current = null;
     }).catch(() => undefined);
     return () => { isCurrent = false; };
-  }, [activeTabId, drawPreview, setPreviewVisibility]);
+  }, [activeTabId, drawPreview, setPreviewVisibility, framePicturesRef]);
 
   useEffect(() => {
     if (!displayCanvasRef.current) {
@@ -2622,7 +2624,7 @@ export default function App() {
     });
   });
   const handleDustReviewFinish = useEvent((answers: DustAnswers) => {
-    setDustReviewDocumentId(null);
+    setDustReview(null);
     if (!documentState || Object.keys(answers).length === 0) return;
     pushHistoryEntry(createDocumentHistoryEntry(documentState));
     handleSettingsChange({
@@ -2917,57 +2919,6 @@ export default function App() {
     );
   }, [showTransientNotice, tabsRef, updateTabById]);
 
-  // ── Filmstrip selection ───────────────────────────────────────────────
-  const [filmstripSelection, setFilmstripSelection] = useState<FilmstripSelection>({ ids: [], anchorId: null });
-  const [isRunningSelectionAction, setIsRunningSelectionAction] = useState(false);
-  const tabIdsInOrder = useMemo(() => tabs.map((tab) => tab.id), [tabs]);
-
-  useEffect(() => {
-    setFilmstripSelection((current) => reconcileSelection(current, tabIdsInOrder, activeTabId));
-  }, [activeTabId, tabIdsInOrder]);
-
-  useEffect(() => {
-    if (!activeTabId || documentState?.status !== 'ready' || isRunningSelectionAction) return;
-    const index = tabIdsInOrder.indexOf(activeTabId);
-    const next = index >= 0 && tabIdsInOrder[index + 1];
-    if (!next) return;
-    const timer = window.setTimeout(() => workerClientRef.current?.warmNeighbour(next), 350);
-    return () => window.clearTimeout(timer);
-  }, [activeTabId, documentState?.status, isRunningSelectionAction, tabIdsInOrder]);
-
-  // Drop thumbnails of closed frames.
-  useEffect(() => {
-    for (const id of framePicturesRef.current.keys()) {
-      if (!tabIdsInOrder.includes(id)) framePicturesRef.current.delete(id);
-    }
-    setFilmstripThumbnails((current) => {
-      const stale = Object.keys(current).filter((id) => !tabIdsInOrder.includes(id));
-      if (stale.length === 0) return current;
-      const next = { ...current };
-      for (const id of stale) delete next[id];
-      return next;
-    });
-  }, [tabIdsInOrder]);
-
-  const handleFilmstripFrameClick = useCallback((tabId: string, modifiers: { toggle: boolean; range: boolean }) => {
-    setFilmstripSelection((current) => applySelectionClick(
-      { ids: current.ids, anchorId: current.anchorId ?? activeTabId },
-      tabIdsInOrder,
-      tabId,
-      modifiers,
-    ));
-    // Only a plain click opens the clicked frame. Cmd/Ctrl- and Shift-clicks
-    // change the selection and keep the current frame open, so it stays the
-    // source for "Sync look".
-    if (!modifiers.toggle && !modifiers.range) {
-      setActiveTabId(tabId);
-    }
-  }, [activeTabId, setActiveTabId, tabIdsInOrder]);
-
-  const handleClearFilmstripSelection = useCallback(() => {
-    setFilmstripSelection({ ids: activeTabId ? [activeTabId] : [], anchorId: activeTabId });
-  }, [activeTabId]);
-
   const handleSyncSettingsToFrames = useCallback((sourceId: string, targetIds: string[]) => {
     const source = tabsRef.current.find((tab) => tab.id === sourceId)?.document ?? null;
     if (!source || targetIds.length === 0) return;
@@ -3001,7 +2952,7 @@ export default function App() {
     } finally {
       setIsRunningSelectionAction(false);
     }
-  }, [stabilizeCropsForTabs]);
+  }, [stabilizeCropsForTabs, setIsRunningSelectionAction]);
 
 
   const handleApplyRollFilmBase = useCallback(async (rollId: string) => {
@@ -3054,109 +3005,13 @@ export default function App() {
     setActiveRollInfoId(null);
   }, [assignToRoll, deleteRoll, getDocumentsInRoll, rolls]);
 
-  // Exports one open frame with its own settings and profile. `optionsOverride`
-  // applies shared output settings (format, size, colour) while the frame
-  // keeps its own file name.
-  const renderDocumentExport = useCallback(async (documentId: string, optionsOverride?: ExportOptions) => {
-    const worker = workerClientRef.current;
-    const tab = tabsRef.current.find((candidate) => candidate.id === documentId) ?? null;
-    if (!worker || !tab) {
-      return null;
-    }
-
-    const result = await worker.export({
-      ...getDocumentLook(tab.document),
-      outputProfileId: (optionsOverride ?? tab.document.exportOptions).outputProfileId,
-      options: optionsOverride
-        ? { ...optionsOverride, filenameBase: tab.document.exportOptions.filenameBase }
-        : tab.document.exportOptions,
-      sourceExif: tab.document.source.exif,
-      highlightDensityEstimate: tab.document.histogram ? computeHighlightDensity(tab.document.histogram) : 0,
-    });
-    return { result, worker, tab };
-  }, [getDocumentLook, tabsRef]);
-
-  // Exports several frames, each with its own look, using the output settings
-  // of the frame being edited (the Export panel). Unlike Convert Files, no
-  // shared recipe is applied.
-  const [frameExportProgress, setFrameExportProgress] = useState<FrameExportProgress | null>(null);
-  const frameExportCancelledRef = useRef(false);
-  const [failedFrames, setFailedFrames] = useState<{ frames: FailedFrame[]; outputPath: string | null }>({ frames: [], outputPath: null });
-
-  const handleExportFrames = useCallback(async (tabIds: string[], retryPath: string | null = null) => {
-    if (tabIds.length === 0 || frameExportProgress) return;
-    let outputPath = retryPath;
-    if (usesNativeFileDialogs && !outputPath) {
-      outputPath = await openDirectory();
-      if (!outputPath) return;
-    }
-
-    const sharedOptions = tabsRef.current.find((tab) => tab.id === activeTabId)?.document.exportOptions;
-    frameExportCancelledRef.current = false;
-    setIsRunningSelectionAction(true);
-    let exported = 0;
-    const failures: FailedFrame[] = [];
-    setFailedFrames({ frames: failures, outputPath });
-    try {
-      for (const [index, tabId] of tabIds.entries()) {
-        if (frameExportCancelledRef.current) break;
-        const name = tabsRef.current.find((tab) => tab.id === tabId)?.document.source.name ?? tabId;
-        setFrameExportProgress({ done: index, total: tabIds.length, currentName: name });
-        try {
-          const rendered = await renderDocumentExport(tabId, sharedOptions);
-          if (!rendered) continue;
-          if (outputPath) {
-            await saveToDirectory(rendered.result.blob, rendered.result.filename, outputPath);
-            await rendered.worker.evictPreviews(tabId).catch(() => undefined);
-          } else {
-            await saveExportBlob(rendered.result.blob, rendered.result.filename, (sharedOptions ?? rendered.tab.document.exportOptions).format);
-          }
-          exported += 1;
-        } catch (exportError) {
-          failures.push({ id: tabId, name, message: formatError(exportError) });
-          appendDiagnostic({ level: 'error', code: 'FRAME_EXPORT_FAILED', message: formatError(exportError), context: { tabId } });
-        }
-      }
-    } finally {
-      setFrameExportProgress(null);
-      setIsRunningSelectionAction(false);
-    }
-
-    setFailedFrames({ frames: failures, outputPath });
-    const cancelled = frameExportCancelledRef.current;
-    showTransientNotice(
-      failures.length
-        ? `Exported ${exported} of ${tabIds.length} frames. The Export panel lists the ${failures.length} that failed.`
-        : `${cancelled ? 'Export cancelled after' : 'Exported'} ${exported} frame${exported === 1 ? '' : 's'}${outputPath && exported > 0 ? ` to ${outputPath}` : ''}.`,
-      failures.length || cancelled ? 'warning' : 'success',
-    );
-  }, [activeTabId, frameExportProgress, renderDocumentExport, showTransientNotice, tabsRef, usesNativeFileDialogs]);
-
-  const handleExportFramesInScope = useCallback((scope: 'selected' | 'all') => {
-    void handleExportFrames(scope === 'selected' ? filmstripSelection.ids : tabsRef.current.map((tab) => tab.id));
-  }, [filmstripSelection.ids, handleExportFrames, tabsRef]);
-
-  // A frame closed since the export can no longer be retried.
-  const retryableFrames = useMemo(
-    () => failedFrames.frames.filter((frame) => tabs.some((tab) => tab.id === frame.id)),
-    [failedFrames, tabs],
-  );
-  const handleRetryFailedFrames = useCallback(() => {
-    void handleExportFrames(retryableFrames.map((frame) => frame.id), failedFrames.outputPath);
-  }, [failedFrames.outputPath, handleExportFrames, retryableFrames]);
-
-  const handleCancelFrameExport = useCallback(() => {
-    // Stops after the frame currently being written.
-    frameExportCancelledRef.current = true;
-  }, []);
-
-  const [filmstripCollapsed, setFilmstripCollapsed] = useState(loadFilmstripCollapsed);
-  const handleToggleFilmstrip = useCallback(() => {
-    setFilmstripCollapsed((current) => {
-      saveFilmstripCollapsed(!current);
-      return !current;
-    });
-  }, []);
+  const {
+    handleExportFrames, frameExportProgress, handleExportFramesInScope,
+    retryableFrames, handleRetryFailedFrames, handleCancelFrameExport,
+  } = useFrameExport({
+    tabs, tabsRef, activeTabId, selectedIds: filmstripSelection.ids, workerClientRef, usesNativeFileDialogs,
+    getDocumentLook, setIsRunningSelectionAction, showTransientNotice,
+  });
 
   const handleContactSheetSaved = useCallback((message: string) => showTransientNotice(message, 'success'), [showTransientNotice]);
   const contactSheet = useContactSheet({
@@ -3439,7 +3294,7 @@ export default function App() {
       onCropDone={handleCropDone}
       onResetCrop={handleResetCrop}
       onDetectDust={() => { void handleDetectDust(); }}
-      onReviewDust={() => setDustReviewDocumentId(documentState?.id ?? null)}
+      onReviewDust={(inspect = false) => documentState && setDustReview({ documentId: documentState.id, inspect })}
       onDustBrushActiveChange={handleDustBrushActiveChange}
       onSelectedDustMarkIdChange={setSelectedDustMarkId}
       onDustBrushInteractionStart={handleDustBrushInteractionStart}
@@ -3528,7 +3383,8 @@ export default function App() {
       />
       <DustReviewModal
         isOpen={isDustReviewOpen}
-        marks={isDustReviewOpen ? (documentState?.settings.dustRemoval?.marks ?? []).filter((mark) => mark.review) : []}
+        inspect={dustReview?.inspect}
+        marks={isDustReviewOpen ? (documentState?.settings.dustRemoval?.marks ?? []).filter((mark) => dustReview?.inspect ? mark.source === 'auto' && !mark.review : mark.review) : []}
         loadCrops={loadDustCrops}
         onFinish={handleDustReviewFinish}
       />

@@ -270,6 +270,16 @@ export function isFilmBaseClipped(estimate: FilmBaseEstimate | null | undefined)
   return Math.max(r, g, b) >= CLIPPED_FILM_BASE_LEVEL;
 }
 
+// The brightest measured channel limits exposure. The RAW preview uses the
+// sRGB transfer curve, so convert back to linear light before counting stops.
+export function unusedScanStops(estimate: FilmBaseEstimate | null): number | null {
+  if (!estimate || estimate.clamped || estimate.confidence < FILM_BASE_CONFIDENCE.accept
+    || (estimate.source !== 'frame-rebate' && estimate.source !== 'outer-border')) return null;
+  const { r, g, b } = estimate.sample;
+  const peak = decodeProfileChannel('srgb', Math.max(r, g, b) / 255);
+  return peak > 0 && peak <= 0.25 ? Math.floor(-Math.log2(peak)) : null;
+}
+
 const ANALYSIS_MAX_SAMPLES = 260_000;  // bound per-import pixel reads
 
 export function estimateFilmBase(

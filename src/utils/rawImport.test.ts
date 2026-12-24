@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createDefaultSettings, FILM_BASE_CONFIDENCE } from '../constants';
 import { processImageData } from './imagePipeline';
-import { applyFlatFieldToRawResult, isFilmBaseClipped, buildRawInitialSettings, createRawImportProfile, estimateStartupTone, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, normalizeRawIpcBuffer, estimateFilmBase, estimateFilmBase16, estimateFilmBaseSample, estimateFilmBaseSampleFromRgba, getFilmBaseChannelBalance, getFilmBaseCorrectionSettings, getFilmBaseExposure, mirrorFromExifOrientation, RAW_IMPORT_PROFILE_ID, rgb16ToRgba8, rgbToRgba, rotationFromExifOrientation } from './rawImport';
+import { unusedScanStops, applyFlatFieldToRawResult, isFilmBaseClipped, buildRawInitialSettings, createRawImportProfile, estimateStartupTone, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, normalizeRawIpcBuffer, estimateFilmBase, estimateFilmBase16, estimateFilmBaseSample, estimateFilmBaseSampleFromRgba, getFilmBaseChannelBalance, getFilmBaseCorrectionSettings, getFilmBaseExposure, mirrorFromExifOrientation, RAW_IMPORT_PROFILE_ID, rgb16ToRgba8, rgbToRgba, rotationFromExifOrientation } from './rawImport';
 import { rawIpcPayload } from '../test/rawIpcPayload';
 
 // Build an RGB Uint8Array by evaluating a per-pixel function. Pixel coordinates
@@ -371,8 +371,8 @@ describe('rawImport', () => {
     const startupImage = new ImageData(new Uint8ClampedArray(rgbToRgba(rgb, width, height)), width, height);
     const legacyImage = new ImageData(new Uint8ClampedArray(rgbToRgba(rgb, width, height)), width, height);
 
-    const startupHistogram = processImageData(startupImage, startupSettings, true, 'processed');
-    const legacyHistogram = processImageData(legacyImage, legacySettings, true, 'processed');
+    const startupHistogram = processImageData(startupImage, { settings: startupSettings, isColor: true, comparisonMode: 'processed' });
+    const legacyHistogram = processImageData(legacyImage, { settings: legacySettings, isColor: true, comparisonMode: 'processed' });
     const startupMeans = meanInnerChannels(startupImage);
 
     expect(startupSettings.exposure).toBe(baseSettings.exposure);
@@ -732,6 +732,15 @@ describe('RAW capture checks', () => {
     confidence: 0.8,
     rejectedCandidates: 0,
     clamped: false,
+  });
+
+  it('reports whole stops only for a trusted clear base below one quarter linear light', () => {
+    expect(unusedScanStops(sample(136, 125, 99))).toBe(2);
+    expect(unusedScanStops(sample(100, 92, 82))).toBe(2);
+    expect(unusedScanStops(sample(99, 92, 82))).toBe(3);
+    expect(unusedScanStops(sample(100, 138, 82))).toBeNull();
+    expect(unusedScanStops({ ...sample(100, 92, 82), source: 'in-frame' })).toBeNull();
+    expect(unusedScanStops({ ...sample(100, 92, 82), clamped: true })).toBeNull();
   });
 
   it('flags a film base with a channel at the sensor limit', () => {

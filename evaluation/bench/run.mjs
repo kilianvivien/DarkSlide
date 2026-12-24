@@ -67,8 +67,15 @@ const summarise = (set) => {
   const over = (variant, test) => { const all = set.map((r) => r.variants[variant]); return percent(all.filter(test).length, all.length); };
   const recall = (level, kind, column = 0) => { const all = set.map((r) => r.dust.recall[level][kind]); return percent(all.reduce((s, v) => s + v[column], 0), all.reduce((s, v) => s + v[column - (column % 3) + 2], 0)); };
   const total = (key) => set.reduce((s, r) => s + r.dust[key], 0);
+  const visible = set.filter((r) => r.variants['trim-3%'].baseVisible);
+  const stable = visible.filter(({ variants }) => {
+    const before = variants['as-is'].error;
+    const after = variants['trim-3%'].error;
+    return before && after && before.every((v, i) => Math.round(Math.abs(v - after[i]) * 1000) <= 30);
+  });
   return {
     scans: set.length,
+    'base shift within 0.03 D, 3% trimmed with clear film visible': percent(stable.length, visible.length),
     'base within 0.05 D, as scanned': over('as-is', (v) => v.worst <= 0.05),
     'base within 0.05 D, 3% trimmed': over('trim-3%', (v) => v.worst <= 0.05),
     'confident (>= 0.6) but off by > 0.15 D, as scanned': over('as-is', (v) => v.confidence >= 0.6 && v.worst > 0.15),

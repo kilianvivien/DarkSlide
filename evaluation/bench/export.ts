@@ -12,7 +12,7 @@ import { applyFlatField, type FlatFieldProfile, getFlatFieldTables } from '../..
 import { copyQuarterTurn, getHighDepthGeometry } from '../../src/utils/highDepthGeometry';
 import { ImageKernels, setImageKernels } from '../../src/utils/imageKernels';
 import { finalizeExportBlob } from '../../src/utils/imageMetadata';
-import { buildKernelRecipe, computeRawDensityBalance, processFloatRaster } from '../../src/utils/imagePipeline';
+import { type ConversionRecipe, buildKernelRecipe, computeRawDensityBalance, processFloatRaster } from '../../src/utils/imagePipeline';
 import { packNativeExport } from '../../src/utils/nativeExport';
 import { decodeRawIpcPayload, estimateFilmBase16 } from '../../src/utils/rawImport';
 
@@ -81,12 +81,15 @@ try {
     const { rotation, rotatedWidth, rotatedHeight, crop, turns, cosine, sine } = getHighDepthGeometry(width, height, settings);
     const turned = copyQuarterTurn(source, width, height, rotation, crop)
       ?? kernels.transform(source, width, height, crop.width, crop.height, [crop.x, crop.y, rotatedWidth, rotatedHeight, cosine, sine, 0]);
-    const args = [settings, item.isColor ?? true, 'processed', undefined, undefined, undefined, undefined, undefined, undefined, 0, 0, 0.4,
-      'srgb', options.outputProfileId, null, 'negative', null, null, [1, 1, 1], base, balance, null] as const;
-    const raster = processFloatRaster({ width: crop.width, height: crop.height, data: turned }, ...(args as unknown as Parameters<typeof buildKernelRecipe>));
+    const args: ConversionRecipe = {
+      settings, isColor: item.isColor ?? true, comparisonMode: 'processed',
+      highlightDensityEstimate: 0.4, outputProfileId: options.outputProfileId,
+      estimatedFilmBaseSample: base, estimatedDensityBalance: balance,
+    };
+    const raster = processFloatRaster({ width: crop.width, height: crop.height, data: turned }, args);
     const expected = await bytesOf((await finalizeExportBlob(await encodeExportRaster(raster, options), options)).blob);
 
-    const recipe = buildKernelRecipe(...(args as unknown as Parameters<typeof buildKernelRecipe>))!;
+    const recipe = buildKernelRecipe(args)!;
     const plan = encodeHighDepthHead(crop, options);
     const head = await bytesOf((await finalizeExportBlob({ blob: new Blob([plan.head], { type: options.format }), profileEmbedded: plan.profileEmbedded }, options)).blob);
     writeFileSync(jobPath, packNativeExport('x', {

@@ -594,3 +594,33 @@ describe('runBatch auto-crop and file entries', () => {
     expect(workerClient.export).toHaveBeenLastCalledWith(expect.objectContaining({ flareFloor: [0.1, 0.1, 0.1] }));
   });
 });
+
+it('compares file traces from the first export and releases them if the batch stops', async () => {
+  const entries = ['a', 'b', 'c', 'd', 'e'].map((id): BatchJobEntry => ({
+    id, kind: 'file', filename: id + '.tiff', size: 1, status: 'pending',
+    file: { type: 'image/tiff', arrayBuffer: async () => new ArrayBuffer(1) } as File,
+  }));
+  const traces = new Set<string>();
+  const cancel = { cancelled: false };
+  const worker = {
+    decode: vi.fn(async ({ documentId }) => ({ metadata: createSourceMetadata(documentId) })),
+    disposeDocument: vi.fn(async (id, opts) => {
+      if (opts?.keepBatchTrace) traces.add(id);
+      else traces.delete(id);
+    }),
+    detectDust: vi.fn(async () => {
+      expect([...traces]).toEqual(['b', 'c', 'd']);
+      return [];
+    }),
+    export: vi.fn(async () => {
+      cancel.cancelled = true;
+      return { blob: new Blob(['ok']), filename: 'a.jpg' };
+    }),
+    evictPreviews: vi.fn(async () => undefined),
+  };
+  await collectEvents(runBatch(worker as never, entries, createDefaultSettings(), FILM_PROFILES[0],
+    null, DEFAULT_COLOR_MANAGEMENT, null, DEFAULT_EXPORT_OPTIONS, null, cancel, { autoDustRemoval: true }));
+  expect(worker.detectDust).toHaveBeenCalledWith(expect.objectContaining({ batchTraceIds: ['a', 'b', 'c', 'd'] }));
+  expect(worker.export).toHaveBeenCalledTimes(1);
+  expect(traces.size).toBe(0);
+});

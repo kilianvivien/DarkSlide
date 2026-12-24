@@ -34,6 +34,7 @@ import {
   buildRawInitialSettings,
   createRawImportProfile,
   isFilmBaseClipped,
+  unusedScanStops,
   type FlatFieldDecodeStatus,
   rotationFromExifOrientation,
 } from '../utils/rawImport';
@@ -93,6 +94,7 @@ type UseFileImportOptions = {
 
 const RAW_GENERIC_PROFILE_ID = 'generic-color';
 
+let exposureHintShown = false;
 let flatFieldMismatchNoticeShown = false;
 
 // Capture problems DarkSlide cannot correct after the fact, reported once at
@@ -108,6 +110,15 @@ function notifyRawCaptureIssues(
       level: 'warning',
       title: 'Flat-field not applied',
       message: `${fileName} comes from a different camera or crop than the flat-field reference. Choose a new reference in Settings > Calibration.`,
+    });
+  }
+  const stops = unusedScanStops(estimatedFilmBase);
+  if (stops !== null && !exposureHintShown) {
+    exposureHintShown = true;
+    pushToast({
+      level: 'info',
+      title: 'Room for more scan exposure',
+      message: `${fileName} has about ${stops} stops to spare in the clear film. Try more light on the next scan and check for clipping.`,
     });
   }
   if (isFilmBaseClipped(estimatedFilmBase)) {

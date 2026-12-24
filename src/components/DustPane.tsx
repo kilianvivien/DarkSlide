@@ -16,7 +16,7 @@ interface DustPaneProps {
   dustRemoval: DustRemovalSettings;
   onSettingsChange: (settings: DustRemovalSettings) => void;
   onDetectNow: () => void;
-  onReview: () => void;
+  onReview: (inspect?: boolean) => void;
   isDetecting: boolean;
   onInteractionStart?: () => void;
   onInteractionEnd?: () => void;
@@ -182,12 +182,17 @@ export const DustPane = memo(function DustPane({
             </div>
           )}
 
+          {repairedCount > 0 && (
+            <button type="button" onClick={() => onReview(true)} className="w-full rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-200 hover:bg-zinc-800">
+              Show what was removed
+            </button>
+          )}
           {reviewCount > 0 && (
             <div className="space-y-2">
               <p className="text-[11px] leading-relaxed text-zinc-500">
                 Amber marks might be dust. The picture stays as it is until you decide. <span className="text-zinc-600">You can also click one to repair it, or Alt-click to dismiss it.</span>
               </p>
-              <button type="button" onClick={onReview} className={`${PRIMARY_BUTTON} w-full rounded-lg px-4 py-2.5 text-[13px]`}>
+              <button type="button" onClick={() => onReview()} className={`${PRIMARY_BUTTON} w-full rounded-lg px-4 py-2.5 text-[13px]`}>
                 Review {reviewCount} {reviewCount === 1 ? 'mark' : 'marks'}
               </button>
               <div className="grid grid-cols-2 gap-2">

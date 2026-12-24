@@ -1,0 +1,21 @@
+{
+  "version": "1.4.0",
+  "source": "ea69acecf2d69e4a32e5be55001ade313dae2e6c4e1965fd95154b5d386020c9",
+  "scans": 24,
+  "base shift within 0.03 D, 3% trimmed with clear film visible": "100% (14/14)",
+  "base within 0.05 D, as scanned": "100% (24/24)",
+  "base within 0.05 D, 3% trimmed": "96% (23/24)",
+  "confident (>= 0.6) but off by > 0.15 D, as scanned": "0% (0/24)",
+  "confident (>= 0.6) but off by > 0.15 D, picture only": "0% (0/24)",
+  "SMOOTH GROUND at 50, found: specks / hairs / scratches": "84% (852/1009) / 92% (69/75) / 84% (16/19)",
+  "SMOOTH GROUND at 50, repaired without asking: specks / hairs": "81% (820/1009) / 73% (55/75)",
+  "NOTICEABLE at 50, found: specks / hairs / scratches": "65% (1513/2329) / 59% (137/233) / 39% (22/57)",
+  "NOTICEABLE specks repaired without asking at 50": "59% (1370/2329)",
+  "SMOOTH GROUND specks repaired at low / normal / high": "57% (571/1009) / 81% (820/1009) / 81% (820/1009)",
+  "repaired + to check on the untouched scans at low / normal / high": "68 + 0 / 209 + 33 / 209 + 253",
+  "speck recall at 50 / 80": "60% (1581/2633) / 67% (1755/2633)",
+  "specks repaired without asking at 50 / 80": "54% (1429/2633) / 54% (1429/2633)",
+  "hair recall at 50 / 80": "52% (139/265) / 65% (173/265)",
+  "scratch recall at 50 / 80": "32% (32/100) / 52% (52/100)",
+  "automatic repairs / marks to check on the untouched scans": "209 / 33"
+}

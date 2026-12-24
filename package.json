@@ -12,6 +12,8 @@
     "lint": "eslint .",
     "test": "vitest run",
     "bench": "node evaluation/bench/run.mjs",
+    "bench:quick": "vitest run src/utils/imageKernels.test.ts src/utils/conversionConsistency.test.ts src/utils/scannerDust.test.ts && npm run bench:gpu",
+    "bench:release": "node evaluation/bench/release.mjs",
     "bench:speed": "node evaluation/bench/speed.mjs",
     "bench:export": "node evaluation/bench/export.mjs",
     "bench:analysis": "node evaluation/bench/analysis.mjs",

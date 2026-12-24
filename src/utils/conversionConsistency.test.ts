@@ -21,11 +21,35 @@ describe('conversion backend consistency', () => {
       rgb.set([i / 255, i / 255, i / 255], i * 3);
       rgba.set([i, i, i, 255], i * 4);
     }
-    const expected = processFloatRaster({ width: 256, height: 1, data: rgb }, settings, true, 'processed',
-      undefined, undefined, undefined, labCurve, labChannels, undefined, 0, 0, 0, 'srgb', 'srgb', null, 'slide').data;
+    const expected = processFloatRaster({ width: 256, height: 1, data: rgb }, {
+      settings,
+      isColor: true,
+      comparisonMode: 'processed',
+      labStyleToneCurve: labCurve,
+      labStyleChannelCurves: labChannels,
+      labSaturationBias: 0,
+      labTemperatureBias: 0,
+      highlightDensityEstimate: 0,
+      inputProfileId: 'srgb',
+      outputProfileId: 'srgb',
+      profileId: null,
+      filmType: 'slide',
+    }).data;
     const cpu = new ImageData(rgba, 256, 1);
-    processImageData(cpu, settings, true, 'processed', undefined, undefined, undefined,
-      labCurve, labChannels, undefined, 0, 0, 0, 'srgb', 'srgb', null, 'slide');
+    processImageData(cpu, {
+      settings,
+      isColor: true,
+      comparisonMode: 'processed',
+      labStyleToneCurve: labCurve,
+      labStyleChannelCurves: labChannels,
+      labSaturationBias: 0,
+      labTemperatureBias: 0,
+      highlightDensityEstimate: 0,
+      inputProfileId: 'srgb',
+      outputProfileId: 'srgb',
+      profileId: null,
+      filmType: 'slide',
+    });
     const gpu = buildCurveLutBuffer(settings, labCurve, labChannels);
     expect(gpu.length).toBe(FLOAT_CURVE_TABLE_SIZE * 3);
     for (let i = 0; i < 256; i += 1) {

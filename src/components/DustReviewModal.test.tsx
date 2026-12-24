@@ -15,6 +15,21 @@ function open(loadCrops = vi.fn(async () => crops())) {
 const press = (key: string) => fireEvent.keyDown(window, { key });
 
 describe('DustReviewModal', () => {
+  it('lets people inspect automatic repairs without changing review answers', async () => {
+    const onFinish = vi.fn();
+    render(<DustReviewModal isOpen inspect marks={marks} loadCrops={async () => crops()} onFinish={onFinish} />);
+    await screen.findByRole('img', { name: 'Close up, original' });
+    press(' ');
+    expect(screen.getByRole('img', { name: 'Close up, repaired' })).toBeTruthy();
+    press('n');
+    press('y');
+    expect(screen.getByText('1 of 3')).toBeTruthy();
+    press('ArrowRight');
+    fireEvent.click(screen.getByText('Next repair'));
+    fireEvent.click(screen.getByText('Done'));
+    expect(onFinish).toHaveBeenCalledWith({});
+  });
+
   it('collects yes, no and skip from the keyboard and reports them once at the end', async () => {
     const { onFinish, loadCrops } = open();
     await waitFor(() => expect(loadCrops.mock.calls.map(([id]: unknown[]) => id)).toEqual(['a', 'b']));

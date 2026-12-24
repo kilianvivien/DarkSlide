@@ -447,6 +447,16 @@ pub fn benchmark_raw(path: &str, output: Option<&str>, classic: bool) -> Result<
         orientation: decoded.orientation, payload_bytes: bytes.len(), timings })
 }
 
+fn raw_decode_message(message: String) -> String {
+    // rawler currently spells both HE variants "HighEfficency" in its error.
+    if message.contains("NEF compression")
+        && (message.contains("HighEfficency") || message.contains("HighEfficiency"))
+    {
+        return "DarkSlide cannot read Nikon High Efficiency or High Efficiency★ NEFs. For future scans, choose Lossless compressed RAW in the camera.".into();
+    }
+    message
+}
+
 fn decode_raw_pixels_timed(path: &str, classic: bool, timings: &mut RawDecodeTimings) -> Result<DecodedRaw, String> {
     let start = std::time::Instant::now();
     let raw_source = RawSource::new(Path::new(path)).map_err(|error| error.to_string())?;
@@ -454,7 +464,7 @@ fn decode_raw_pixels_timed(path: &str, classic: bool, timings: &mut RawDecodeTim
     timings.source_ms = start.elapsed().as_secs_f64() * 1000.0;
     let params = RawDecodeParams::default();
     let start = std::time::Instant::now();
-    let raw_image = decoder.raw_image(&raw_source, &params, false).map_err(|error| error.to_string())?;
+    let raw_image = decoder.raw_image(&raw_source, &params, false).map_err(|error| raw_decode_message(error.to_string()))?;
     timings.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
     // Reuse the parser and mapped source. analyze_metadata also decodes a
     // dummy image and hashes the whole file, neither needed for orientation.
@@ -1298,6 +1308,15 @@ let zoom_fit_item = MenuItemBuilder::with_id("zoom-fit", "Zoom to Fit")
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_nikon_he_errors_suggest_lossless_compression() {
+        for mode in ["HighEfficency", "HighEfficencyStar", "HighEfficiency"] {
+            let error = format!("NEF compression Some({mode}) is not supported");
+            assert!(super::raw_decode_message(error).contains("Lossless compressed"));
+        }
+        assert_eq!(super::raw_decode_message("Truncated NEF".into()), "Truncated NEF");
+    }
+
     #[test]
     fn camera_matrix_keeps_neutrals_neutral() {
         // Nikon Z 6 D65 matrix from rawler's camera data.
