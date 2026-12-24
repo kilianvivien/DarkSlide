@@ -3,8 +3,13 @@ name: Build
 on:
   push:
     tags: ["v*"]
+  # Pull requests build Linux only. Before a release, run this workflow by hand
+  # on the branch with "all" to check the macOS and Windows installers too.
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - ".github/assets/**"
   workflow_dispatch:
     inputs:
       release_tag:
@@ -24,6 +29,12 @@ on:
 
 permissions:
   contents: write
+
+# A new push to a pull request stops the build it replaces. Release and manual
+# builds each get their own group, so nothing ever cancels them.
+concurrency:
+  group: build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   prepare-release:
@@ -51,7 +62,7 @@ jobs:
         id: matrix
         shell: bash
         env:
-          BUILD_PLATFORM: ${{ inputs.build_platform || 'all' }}
+          BUILD_PLATFORM: ${{ inputs.build_platform || (github.event_name == 'pull_request' && 'linux' || 'all') }}
         run: |
           case "$BUILD_PLATFORM" in
             windows) matrix='{"include":[{"platform":"windows-latest","os":"windows"}]}' ;;
