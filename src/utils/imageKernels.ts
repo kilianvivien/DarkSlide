@@ -37,7 +37,7 @@ type Samples = Float32Array | Float64Array | Uint16Array | Uint8Array;
 /** Codes of a scan. */
 export type Pixels = Uint16Array | Uint8Array | Uint8ClampedArray;
 /** Of the `version` in `crates/darkslide-wasm`. */
-const VERSION = 1;
+const VERSION = 2;
 const BATCH_PIXELS = 65536;
 const FLOAT = 0;
 const DOUBLE = 1;

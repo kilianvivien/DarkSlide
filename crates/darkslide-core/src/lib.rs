@@ -9,6 +9,7 @@ pub mod dust_judge;
 pub mod dust_search;
 pub mod film_base;
 pub mod films;
+pub mod frame;
 mod math;
 pub mod measure;
 mod parallel;

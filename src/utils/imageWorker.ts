@@ -82,6 +82,7 @@ import { convertImageDataColorProfile, getColorProfileIdFromName, parseInputIccP
 import { extractExifMetadata, extractRasterColorProfile } from './imageMetadata';
 import { type DustScanOptions, type DustSource, findDust, getDustRequest } from './dustSearch';
 import { findScannerDust, type ScanTrace, traceScan } from './scannerDust';
+import { findFilmFrame } from './filmFrame';
 import { detectFrame } from './frameDetection';
 import { getPreviewSize, getReducedPreviewSizes } from './previewLevels';
 import { readOverview } from './rawOverview';
@@ -1184,9 +1185,9 @@ function handleEvictPreviews(payload: { documentId: string }) {
   return { evicted: true } as const;
 }
 
-function readAnalysisPreview(documentId: string) {
+function readAnalysisPreview(documentId: string, maxDimension = 1024) {
   const document = getStoredDocument(documentId);
-  const preview = getOrCreatePreviewByMaxDimension(document, 1024);
+  const preview = getOrCreatePreviewByMaxDimension(document, maxDimension);
   const context = preview.canvas.getContext('2d', { willReadFrequently: true });
   if (!context) {
     throw new Error('Could not read analysis preview.');
@@ -1196,12 +1197,15 @@ function readAnalysisPreview(documentId: string) {
 }
 
 function handleDetectFrame(documentId: string) {
-  const start = performance.now();
+  const document = getStoredDocument(documentId);
+  const filmBase = document.estimatedFilmBase?.sample;
+  if (filmBase) {
+    const large = readAnalysisPreview(documentId, 2048);
+    const found = findFilmFrame(large, filmBase, resolveStoredInputProfileId(document, 'auto', 'srgb'));
+    if (found) return found;
+  }
   const preview = readAnalysisPreview(documentId);
-  const detected = detectFrame(preview.data, preview.width, preview.height);
-  const durationMs = performance.now() - start;
-  void durationMs;
-  return detected;
+  return detectFrame(preview.data, preview.width, preview.height);
 }
 
 function handleComputeFlare(documentId: string) {

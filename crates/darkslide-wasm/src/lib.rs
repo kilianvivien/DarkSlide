@@ -10,7 +10,7 @@ use darkslide_core::scanner_dust::{self, Trace, Tracer};
 use darkslide_core::measure::{self, Calibration, Samples, ToneRange};
 use darkslide_core::recipe::{DensityInversion, FilmBase, Recipe, Resolved, Rgb};
 use darkslide_core::spatial::Spatial;
-use darkslide_core::{dust_judge, dust_search, Channels, ColorSpace, Conversion, InputProfile, Pixels, Sample};
+use darkslide_core::{dust_judge, dust_search, frame, Channels, ColorSpace, Conversion, InputProfile, Pixels, Sample};
 
 enum Buffer { Float(Vec<f32>), Double(Vec<f64>), Short(Vec<u16>), Byte(Vec<u8>) }
 thread_local! { static BUFFERS: RefCell<Vec<Option<Buffer>>> = const { RefCell::new(Vec::new()) }; }
@@ -57,7 +57,7 @@ pub extern "C" fn release(handle: usize) { BUFFERS.with(|b| { if let Some(v) = b
 /// Changes with every change to what these functions take or give. The page
 /// refuses a module of another version: a browser can hold on to an old one.
 #[no_mangle]
-pub extern "C" fn version() -> u32 { 1 }
+pub extern "C" fn version() -> u32 { 2 }
 
 /// Works out what a `Recipe` converts with. Fills `parameters` and `curves`, and
 /// answers with the rest.
@@ -165,6 +165,8 @@ enum Question {
     Guard { width: usize, height: usize, found: Calibration, #[serde(flatten)] reading: measure::Reading },
     Flare { width: usize, height: usize, film_base: Option<Rgb>, #[serde(default)] profile: InputProfile },
     ResidualBase { recipe: Box<Recipe> },
+    /// Where the picture lies on the scan.
+    Frame { width: usize, height: usize, film_base: Rgb, #[serde(default)] profile: InputProfile },
 }
 #[no_mangle]
 pub extern "C" fn ask(question: usize, first: usize, second: usize) -> usize {
@@ -181,6 +183,7 @@ pub extern "C" fn ask(question: usize, first: usize, second: usize) -> usize {
             Question::FitTone { range } => serde_json::to_vec(&measure::fit_tone(range)),
             Question::Guard { width, height, found, reading } => serde_json::to_vec(&measure::guard(&picture(width, height)?, found, &reading)),
             Question::Flare { width, height, film_base, profile } => serde_json::to_vec(&measure::flare(&picture(width, height)?, film_base, &profile)),
+            Question::Frame { width, height, film_base, profile } => serde_json::to_vec(&frame::find(&picture(width, height)?, film_base, &profile)),
             Question::ResidualBase { recipe } => match first { Some(Buffer::Byte(data)) => serde_json::to_vec(&recipe.residual_base(data)), _ => return None },
         }.ok()
     }
