@@ -10,8 +10,8 @@
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
+use crate::parallel::*;
+use crate::pixels::{check_table, CoreError, Pixels, Sample};
 
 type Triple = [f64; 3];
 
@@ -44,38 +44,46 @@ fn upper_quantile(values: &mut [f64], amount: f64) -> f64 {
     nth(values, index)
 }
 
-#[derive(Clone, Copy)]
-pub struct Source<'a> { pub data: &'a [u16], pub width: usize, pub height: usize, pub table: &'a [f32], /** Density of clear film. */ pub base: Triple }
+/// A picture with the density of its codes and of clear film.
+pub struct Source<'a, T> { pixels: Pixels<'a, T>, width: usize, height: usize, table: &'a [f32], base: Triple }
 
-impl Source<'_> {
+impl<'a, T: Sample> Source<'a, T> {
+    /// Without a film base, the lightest tone stands in for it.
+    pub fn new(pixels: Pixels<'a, T>, table: &'a [f32], base: Option<Triple>) -> Result<Self, CoreError> {
+        check_table::<T>(table)?;
+        let mut source = Source { pixels, width: pixels.width(), height: pixels.height(), table, base: [0.0; 3] };
+        source.base = base.unwrap_or_else(|| source.lightest());
+        Ok(source)
+    }
+
     /// `baseDensity` in dustEvidence.ts, for when the film base is unknown.
-    pub fn lightest(&self) -> Triple {
+    fn lightest(&self) -> Triple {
         let step = (((self.width * self.height) as f64 / 20000.0).sqrt() as usize).max(1);
         [0, 1, 2].map(|c| {
             let mut values: Vec<f64> = (0..self.height).step_by(step).flat_map(|y| (0..self.width).step_by(step).map(move |x| (y, x)))
-                .map(|(y, x)| self.table[self.data[(y * self.width + x) * 3 + c] as usize] as f64).collect();
+                .map(|(y, x)| self.table[self.pixels.at(x, y)[c]] as f64).collect();
             quantile(&mut values, 0.01)
         })
     }
     #[inline]
-    fn densities(&self, x: usize, y: usize) -> Triple {
-        let pixel = &self.data[(y * self.width + x) * 3..][..3];
-        [0, 1, 2].map(|c| self.table[pixel[c] as usize] as f64)
-    }
+    fn densities(&self, x: usize, y: usize) -> Triple { self.pixels.at(x, y).map(|code| self.table[code] as f64) }
     #[inline]
     fn mean(&self, x: usize, y: usize) -> f64 { let d = self.densities(x, y); (d[0] + d[1] + d[2]) / 3.0 }
     fn diagonal(&self) -> f64 { hypot(self.width as f64, self.height as f64) }
 }
 
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 pub struct Bounds { pub x: usize, pub y: usize, pub width: usize, pub height: usize }
 
-#[derive(Deserialize, Clone, Copy, PartialEq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
 pub enum Mode { Spots, Scratches, Both }
 
-#[derive(Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct Options {
     /// Density of clear film, when known.
     pub base: Option<Triple>,
@@ -87,30 +95,32 @@ pub struct Options {
     pub bounds: Bounds,
 }
 
-#[derive(Serialize, Clone, Copy)]
-pub struct Point { x: f64, y: f64 }
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Point { pub x: f64, pub y: f64 }
 
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind")]
+#[derive(Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind"))]
 pub enum Mark {
     Spot { cx: f64, cy: f64, radius: f64 },
     Path { points: Vec<Point>, radius: f64, width_along_path: Vec<f64> },
 }
 
-#[derive(Serialize)]
-pub struct SpotEvidence { signal: f64, colour: f64, surroundings: f64, uneven: f64, rough: f64, texture: f64, sharpness: f64 }
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct SpotEvidence { pub signal: f64, pub colour: f64, pub surroundings: f64, pub uneven: f64, pub rough: f64, pub texture: f64, pub sharpness: f64 }
 
-#[derive(Serialize)]
-pub struct LineEvidence { signal: f64, coverage: f64, colour: f64, imbalance: f64, rough: f64, sharpness: f64, length: f64, bend: f64 }
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct LineEvidence { pub signal: f64, pub coverage: f64, pub colour: f64, pub imbalance: f64, pub rough: f64, pub sharpness: f64, pub length: f64, pub bend: f64 }
 
-#[derive(Serialize)]
-#[serde(untagged)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(untagged))]
 pub enum Evidence { Spot(SpotEvidence), Line(LineEvidence) }
 
-#[derive(Serialize)]
-pub struct Proposal { mark: Mark, evidence: Evidence }
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Proposal { pub mark: Mark, pub evidence: Evidence }
 
-#[derive(Serialize)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Findings { pub proposals: Vec<Proposal>, pub soft: Vec<Mark> }
 
 // ---------------------------------------------------------------- dustDetection.ts
@@ -169,7 +179,7 @@ fn square_filter<const MAX: bool>(source: &[f32], width: usize, height: usize, r
     });
     let (mut forward, mut backward) = (across.clone(), across);
     let block = window * width;
-    rayon::join(
+    join(
         || forward.par_chunks_mut(block).for_each(|rows| for at in width..rows.len() { rows[at] = extreme::<MAX>(rows[at], rows[at - width]); }),
         || backward.par_chunks_mut(block).for_each(|rows| for at in (0..rows.len() - width).rev() { rows[at] = extreme::<MAX>(rows[at], rows[at + width]); }),
     );
@@ -587,7 +597,7 @@ fn detect(picture: Picture, sensitivity: f64, max_radius: f64, mode: Mode) -> Ve
         let mask = hysteresis_mask(&signal, &noise, width, [high, high * 0.5], [lerp(0.05, 0.025, sensitivity), lerp(0.025, 0.012, sensitivity)]);
         (signal, noise, mask)
     };
-    let (bright, dark) = rayon::join(|| stage(true), || stage(false));
+    let (bright, dark) = join(|| stage(true), || stage(false));
     let activity: Vec<u8> = bright.2.par_iter().zip(&dark.2).with_min_len(1 << 16).map(|(a, b)| a | b).collect();
     let detection = Detection { picture: &picture, activity: &activity, scale, max_radius, sensitivity, mode, slack: 2.0 };
     let classify = |(signal, noise, mask): (Vec<f32>, Noise, Vec<u8>), allow_spots: bool| -> Vec<Scored> {
@@ -596,7 +606,7 @@ fn detect(picture: Picture, sensitivity: f64, max_radius: f64, mode: Mode) -> Ve
             .collect::<Vec<_>>().into_iter().flatten().collect()
     };
     // Dark lines are looked for too, but never dark spots.
-    let (mut marks, lines) = rayon::join(|| classify(bright, true), || if mode == Mode::Spots { Vec::new() } else { classify(dark, false) });
+    let (mut marks, lines) = join(|| classify(bright, true), || if mode == Mode::Spots { Vec::new() } else { classify(dark, false) });
     marks.extend(lines);
     let diagonal = hypot(width as f64, height as f64);
     dedupe(marks, Point { x: width as f64 / diagonal, y: height as f64 / diagonal })
@@ -611,7 +621,7 @@ const SLIDE_DENSITY_RANGE: f64 = 3.0;
 const PROPOSAL_SENSITIVITY: f64 = 75.0;
 const TEXTURE_BLOCK: usize = 6;
 
-fn density_picture(source: &Source, options: &Options, reduction: usize) -> Picture {
+fn density_picture<T: Sample>(source: &Source<T>, options: &Options, reduction: usize) -> Picture {
     let bounds = options.bounds;
     let (base, range) = if options.is_slide { ([0.0; 3], SLIDE_DENSITY_RANGE) } else { (source.base, NEGATIVE_DENSITY_RANGE) };
     let (width, height) = ((bounds.width / reduction).max(1), (bounds.height / reduction).max(1));
@@ -633,7 +643,7 @@ fn density_picture(source: &Source, options: &Options, reduction: usize) -> Pict
     Picture { width, height, data }
 }
 
-fn propose(source: &Source, options: &Options) -> Vec<Mark> {
+fn propose<T: Sample>(source: &Source<T>, options: &Options) -> Vec<Mark> {
     let bounds = options.bounds;
     let source_max = source.width.max(source.height) as f64;
     let reduction = round(source_max / DETECTION_MAX_DIMENSION).max(1.0);
@@ -652,7 +662,7 @@ fn propose(source: &Source, options: &Options) -> Vec<Mark> {
     }).collect()
 }
 
-fn measure_spot(source: &Source, cx: f64, cy: f64, radius: f64) -> SpotEvidence {
+fn measure_spot<T: Sample>(source: &Source<T>, cx: f64, cy: f64, radius: f64) -> SpotEvidence {
     let (width, height) = (source.width as f64, source.height as f64);
     let radius = radius * source.diagonal();
     let (cx, cy) = (cx * width, cy * height);
@@ -709,7 +719,7 @@ fn mean_of(samples: &[Option<Triple>]) -> Triple {
     [0, 1, 2].map(|c| samples.iter().flatten().fold(0.0, |sum, sample| sum + sample[c]) / count)
 }
 
-fn measure_line(source: &Source, points: &[Point], radius: f64) -> LineEvidence {
+fn measure_line<T: Sample>(source: &Source<T>, points: &[Point], radius: f64) -> LineEvidence {
     let (width, height) = (source.width as f64, source.height as f64);
     let diagonal = source.diagonal();
     let points: Vec<Point> = points.iter().map(|point| Point { x: point.x * width, y: point.y * height }).collect();
@@ -776,14 +786,14 @@ const SOFT_REACH: usize = 25;
 const SOFT_CLEARANCE: f64 = 9.0;
 const SOFT_MIN_GROUND: f64 = 0.15;
 
-struct SoftSearch<'a> {
-    source: &'a Source<'a>, options: &'a Options, block: usize, width: usize, height: usize,
+struct SoftSearch<'a, T> {
+    source: &'a Source<'a, T>, options: &'a Options, block: usize, width: usize, height: usize,
     layers: Vec<[f32; 3]>, grey: Vec<f32>, base: f64, max_diameter: f64,
     /// Offsets within reach, row by row, with their distance.
     around: Vec<(f64, f64, f64)>,
 }
 
-impl SoftSearch<'_> {
+impl<T: Sample> SoftSearch<'_, T> {
     fn smooth(layers: &[[f32; 3]], width: usize, x: usize, y: usize, channel: usize) -> f64 {
         let mut sum = 0.0;
         for row in y - 1..=y + 1 { for column in x - 1..=x + 1 { sum += layers[row * width + column][channel] as f64; } }
@@ -862,7 +872,7 @@ impl SoftSearch<'_> {
     }
 }
 
-fn find_soft_spots(source: &Source, options: &Options) -> Vec<Mark> {
+fn find_soft_spots<T: Sample>(source: &Source<T>, options: &Options) -> Vec<Mark> {
     let bounds = options.bounds;
     let source_max = source.width.max(source.height) as f64;
     let block = round(source_max / SOFT_GRID).max(1.0) as usize;
@@ -882,7 +892,7 @@ fn find_soft_spots(source: &Source, options: &Options) -> Vec<Mark> {
     grey.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
         if y == 0 || y == height - 1 { return; }
         for (x, value) in row.iter_mut().enumerate().take(width - 1).skip(1) {
-            let [r, g, b] = [0, 1, 2].map(|c| SoftSearch::smooth(&layers, width, x, y, c));
+            let [r, g, b] = [0, 1, 2].map(|c| SoftSearch::<T>::smooth(&layers, width, x, y, c));
             *value = ((r + g + b) / 3.0) as f32;
         }
     });
@@ -899,15 +909,15 @@ fn find_soft_spots(source: &Source, options: &Options) -> Vec<Mark> {
 }
 
 /// `report` gets the current step and how far it all is.
-pub fn find(source: &Source, options: &Options, report: &(dyn Fn(&str, f64) + Sync)) -> Result<Findings, String> {
+pub fn find<T: Sample>(source: &Source<T>, options: &Options, report: &(dyn Fn(&str, f64) + Sync)) -> Result<Findings, CoreError> {
     let Bounds { x, y, width, height } = options.bounds;
     let fits = |start: usize, size: usize, limit: usize| size >= 16 && start.checked_add(size).is_some_and(|end| end <= limit);
     if !fits(x, width, source.width) || !fits(y, height, source.height) || !options.max_radius.is_finite()
-        || !(0.0..=1000.0).contains(&options.max_radius) || source.table.len() != 65536 {
-        return Err("The dust search request is not valid.".to_string());
+        || !(0.0..=1000.0).contains(&options.max_radius) {
+        return Err(CoreError::BadDustRequest);
     }
     report("Searching the scan", 0.0);
-    let (marks, soft) = rayon::join(|| propose(source, options), || if options.soft { find_soft_spots(source, options) } else { Vec::new() });
+    let (marks, soft) = join(|| propose(source, options), || if options.soft { find_soft_spots(source, options) } else { Vec::new() });
     let (total, step, done) = (marks.len(), marks.len().div_ceil(20).max(1), AtomicUsize::new(0));
     let proposals = marks.into_par_iter().map(|mark| {
         let index = done.fetch_add(1, Ordering::Relaxed);
@@ -924,6 +934,7 @@ pub fn find(source: &Source, options: &Options, report: &(dyn Fn(&str, f64) + Sy
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Channels;
 
     fn noise(count: usize) -> Vec<f32> {
         let mut state = 7u32;
@@ -958,15 +969,27 @@ mod tests {
     #[test]
     fn a_speck_is_proposed_where_it_is() {
         let (data, table) = scan();
-        let source = Source { data: &data, width: 400, height: 400, table: &table, base: [0.1; 3] };
+        let source = Source::new(Pixels::new(&data, 400, 400, Channels::Rgb).unwrap(), &table, Some([0.1; 3])).unwrap();
         let found = find(&source, &options(Bounds { x: 40, y: 20, width: 300, height: 340 }), &|_, _| {}).unwrap();
         assert!(found.proposals.iter().any(|item| matches!(item.mark, Mark::Spot { cx, cy, .. } if hypot(cx * 400.0 - 200.0, cy * 400.0 - 150.0) < 2.0)));
     }
 
     #[test]
+    fn small_and_odd_pictures_are_safe() {
+        let table = vec![0.5; 256];
+        for (width, height) in [(1, 1), (1, 9), (17, 17), (33, 21)] {
+            let data = vec![100u8; width * height * 4];
+            let source = Source::new(Pixels::new(&data, width, height, Channels::Rgba).unwrap(), &table, None).unwrap();
+            let found = find(&source, &options(Bounds { x: 0, y: 0, width, height }), &|_, _| {});
+            if width < 16 || height < 16 { assert_eq!(found.err(), Some(CoreError::BadDustRequest)); }
+            else { assert!(found.unwrap().proposals.is_empty()); }
+        }
+    }
+
+    #[test]
     fn impossible_requests_are_refused() {
         let (data, table) = scan();
-        let source = Source { data: &data, width: 400, height: 400, table: &table, base: [0.1; 3] };
+        let source = Source::new(Pixels::new(&data, 400, 400, Channels::Rgb).unwrap(), &table, Some([0.1; 3])).unwrap();
         let refused = |options: Options| find(&source, &options, &|_, _| {}).is_err();
         assert!(refused(options(Bounds { x: 200, y: 0, width: 300, height: 400 })));
         assert!(refused(options(Bounds { x: usize::MAX, y: 0, width: 300, height: 400 })));

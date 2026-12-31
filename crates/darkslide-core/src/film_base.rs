@@ -3,8 +3,8 @@
 //! explained there. Both must return the same numbers to the last digit, so
 //! sums keep their order and rounding to `f32` happens in the same places.
 
-use rayon::prelude::*;
-use serde::Serialize;
+use crate::parallel::*;
+use crate::pixels::{check_table, CoreError, Pixels, Sample};
 
 const GRID_CELLS: usize = 250;
 const SAMPLES_PER_CELL: usize = 8;
@@ -26,8 +26,9 @@ const LIGHTEST_SHARE: f64 = 0.002;
 type Triple = [f64; 3];
 
 /// `FilmBaseMeasure` in filmBaseFinder.ts, which turns it into an estimate.
-#[derive(Serialize, Debug, PartialEq)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind")]
+#[derive(Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind"))]
 pub enum Measure {
     ClearFilm { tone: Triple, edge: f64, touches_border: bool, passed_over: usize },
     Lightest { tone: Triple, trusted: bool },
@@ -42,7 +43,8 @@ fn median<T: Copy + PartialOrd>(values: &mut [T]) -> T {
     *values.select_nth_unstable_by(middle, |a, b| a.partial_cmp(b).expect("no NaN")).1
 }
 
-fn build_grid(pixels: &[u16], width: usize, height: usize, table: &[f32]) -> Grid {
+fn build_grid<T: Sample>(pixels: &Pixels<T>, table: &[f32]) -> Grid {
+    let (width, height) = (pixels.width(), pixels.height());
     let size = width.max(height).div_ceil(GRID_CELLS).max(1);
     let (columns, rows) = (width / size, height / size);
     let step = (size / SAMPLES_PER_CELL).max(1);
@@ -51,9 +53,9 @@ fn build_grid(pixels: &[u16], width: usize, height: usize, table: &[f32]) -> Gri
         let (mut count, mut sum, mut squares) = (0.0, [0f64; 3], [0f64; 3]);
         for y in (gy * size..(gy + 1) * size).step_by(step) {
             for x in (gx * size..(gx + 1) * size).step_by(step) {
-                let pixel = &pixels[(y * width + x) * 3..][..3];
+                let pixel = pixels.at(x, y);
                 for c in 0..3 {
-                    let value = table[pixel[c] as usize] as f64;
+                    let value = table[pixel[c]] as f64;
                     sum[c] += value;
                     squares[c] += value * value;
                 }
@@ -241,9 +243,11 @@ fn lightest_tone(grid: &Grid) -> Option<Measure> {
     Some(Measure::Lightest { tone, trusted: spread > 2.0 * EDGE_STEP && lighter <= film * MAX_LIGHTER_SHARE })
 }
 
-/// `table` holds the density of each 16-bit code.
-pub fn measure(pixels: &[u16], width: usize, height: usize, table: &[f32]) -> Option<Measure> {
-    if width < 8 || height < 8 || pixels.len() < width * height * 3 { return None; }
-    let grid = build_grid(pixels, width, height, table);
-    find_clear_film(&grid).or_else(|| lightest_tone(&grid))
+/// `table` holds the density of each code. Finds nothing in a picture of less
+/// than 8 pixels a side.
+pub fn measure<T: Sample>(pixels: &Pixels<T>, table: &[f32]) -> Result<Option<Measure>, CoreError> {
+    check_table::<T>(table)?;
+    if pixels.width() < 8 || pixels.height() < 8 { return Ok(None); }
+    let grid = build_grid(pixels, table);
+    Ok(find_clear_film(&grid).or_else(|| lightest_tone(&grid)))
 }

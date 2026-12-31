@@ -1,14 +1,11 @@
 
 mod analysis;
-mod dust_search;
 mod export;
 mod export_activity;
 mod file_access;
-mod film_base;
 mod film_demosaic;
 #[cfg(target_os = "macos")]
 mod large_buffers;
-mod scan_trace;
 mod preview_conversion;
 
 use std::fs;
@@ -707,7 +704,7 @@ async fn render_export(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) 
 /// Measures the film base of the scan that was just decoded. Never decodes it
 /// again: the worker measures it faster than that.
 #[tauri::command]
-async fn measure_film_base(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<Option<film_base::Measure>, String> {
+async fn measure_film_base(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<Option<darkslide_core::film_base::Measure>, String> {
     let job = analysis::Job::parse(&request_bytes(&request)?)?;
     let path = readable_raw(&app, &job.path).await?;
     let scan = app.state::<export::ScanCache>().get(&path).ok_or("Another scan has been opened since.")?;
@@ -736,7 +733,7 @@ async fn read_overview(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) 
 
 /// Looks for dust and measures each mark. The interface judges them.
 #[tauri::command]
-async fn search_dust(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<dust_search::Findings, String> {
+async fn search_dust(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<darkslide_core::dust_search::Findings, String> {
     let job = analysis::Job::parse(&request_bytes(&request)?)?;
     let path = readable_raw(&app, &job.path).await?;
     // Waiting for other frames to be read, and pushing them out of memory, would

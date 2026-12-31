@@ -2,7 +2,8 @@
 //! then run `npm run bench:analysis`. Sums keep the order they have there, so
 //! that both give the same numbers.
 
-use rayon::prelude::*;
+use crate::parallel::*;
+use crate::pixels::{check_table, CoreError, Pixels, Sample};
 
 const GRID: f64 = 1500.0;
 const STRIDE: usize = 2;
@@ -14,7 +15,9 @@ const SPREAD_UNIT: f64 = 0.001;
 fn round(value: f64) -> f64 { (value + 0.5).floor() }
 
 /// `detail`, then `spread`. `table` is the density of each code.
-pub fn trace(data: &[u16], width: usize, height: usize, table: &[f32]) -> (Vec<i8>, Vec<u8>) {
+pub fn trace<T: Sample>(pixels: &Pixels<T>, table: &[f32]) -> Result<(Vec<i8>, Vec<u8>), CoreError> {
+    check_table::<T>(table)?;
+    let (width, height) = (pixels.width(), pixels.height());
     let block = round(width.max(height) as f64 / GRID).max(1.0) as usize;
     let (columns, rows) = (width / block, height / block);
     let share = 1.0 / (block * block * 3) as f64;
@@ -26,9 +29,8 @@ pub fn trace(data: &[u16], width: usize, height: usize, table: &[f32]) -> (Vec<i
         for x in 0..columns {
             let mut value = 0f64;
             for row in 0..block {
-                let start = ((y * block + row) * width + x * block) * 3;
-                for pixel in data[start..start + block * 3].chunks_exact(3) {
-                    let [r, g, b] = [0, 1, 2].map(|c| table[pixel[c] as usize] as f64);
+                for pixel in pixels.run(x * block, y * block + row, block) {
+                    let [r, g, b] = pixel.map(|code| table[code] as f64);
                     value += r + g + b;
                 }
             }
@@ -63,19 +65,20 @@ pub fn trace(data: &[u16], width: usize, height: usize, table: &[f32]) -> (Vec<i
             spreads[x] = round(variance.max(0.0).sqrt() / SPREAD_UNIT).min(255.0) as u8;
         }
     });
-    (detail, spread)
+    Ok((detail, spread))
 }
 
 #[cfg(test)]
 mod tests {
     use super::trace;
+    use crate::{Channels, Pixels};
 
     #[test]
     fn a_dense_speck_stands_out_and_the_rim_says_nothing() {
         let table: Vec<f32> = (0..65536).map(|code| code as f32 / 65535.0).collect();
         let mut data = vec![20000u16; 200 * 120 * 3];
         for y in 59..62 { for x in 99..102 { data[(y * 200 + x) * 3..][..3].fill(30000); } }
-        let (detail, spread) = trace(&data, 200, 120, &table);
+        let (detail, spread) = trace(&Pixels::new(&data, 200, 120, Channels::Rgb).unwrap(), &table).unwrap();
         assert_eq!(detail.len(), 100 * 60);
         assert_eq!((detail[30 * 100 + 50], spread[30 * 100 + 50]), (76, 0));
         assert_eq!((detail[30 * 100 + 25], spread[0]), (0, 255));
@@ -83,7 +86,10 @@ mod tests {
 
     #[test]
     fn tiny_scans_are_safe() {
-        let (detail, spread) = trace(&[0; 6], 2, 1, &vec![0.5; 65536]);
-        assert!(detail.is_empty() && spread.is_empty());
+        for (width, height) in [(1, 1), (2, 1), (1, 7)] {
+            let data = vec![0u16; width * height * 3];
+            let (detail, spread) = trace(&Pixels::new(&data, width, height, Channels::Rgb).unwrap(), &vec![0.5; 65536]).unwrap();
+            assert!(detail.is_empty() && spread.is_empty());
+        }
     }
 }

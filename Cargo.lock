@@ -747,6 +747,10 @@ dependencies = [
 [[package]]
 name = "darkslide-core"
 version = "0.1.0"
+dependencies = [
+ "rayon",
+ "serde",
+]
 
 [[package]]
 name = "darkslide-wasm"

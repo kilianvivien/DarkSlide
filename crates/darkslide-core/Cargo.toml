@@ -5,3 +5,13 @@ edition = "2021"
 rust-version = "1.90"
 license = "MIT"
 publish = false
+
+[features]
+# Every core helps. The browser runs on one; both give the same numbers.
+parallel = ["dep:rayon"]
+# Requests and results as the desktop interface exchanges them.
+serde = ["dep:serde"]
+
+[dependencies]
+rayon = { version = "1.12", optional = true }
+serde = { version = "1.0", features = ["derive"], optional = true }

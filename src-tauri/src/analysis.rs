@@ -3,11 +3,11 @@
 //! same kind of request as for an export; see `src/utils/nativeAnalysis.ts`.
 
 use darkslide_core::preview::downscale;
+use darkslide_core::{dust_search, film_base, scan_trace, Channels, Pixels};
 use rayon::prelude::*;
 use serde::Deserialize;
 
 use crate::export::{describe, floats, take, FlatField, FlatFieldGrid, Scan};
-use crate::{dust_search, film_base, scan_trace};
 
 #[derive(Deserialize)]
 struct Region {
@@ -58,6 +58,10 @@ pub struct Job {
     region: Option<Region>,
     /// The density of each 16-bit code, from the interface.
     density: Vec<f32>,
+}
+
+fn pixels<'a>(data: &'a [u16], scan: &Scan) -> Result<Pixels<'a, u16>, String> {
+    Pixels::new(data, scan.width, scan.height, Channels::Rgb).map_err(|error| error.to_string())
 }
 
 impl Job {
@@ -122,7 +126,7 @@ impl Job {
         scan.expect_size(self.width, self.height)?;
         if self.density.len() != 65536 { return Err("Missing density table.".into()); }
         let data = scan.corrected(self.flat_field.as_ref(), self.mirror)?;
-        Ok(film_base::measure(&data, scan.width, scan.height, &self.density))
+        film_base::measure(&pixels(&data, scan)?, &self.density).map_err(|error| error.to_string())
     }
 
     pub fn dust(&self, scan: &Scan, report: &(dyn Fn(&str, f64) + Sync)) -> Result<dust_search::Findings, String> {
@@ -130,9 +134,8 @@ impl Job {
         if self.density.len() != 65536 { return Err("Missing density table.".into()); }
         let options = self.dust.as_ref().ok_or("The request does not say how to look for dust.")?;
         let data = scan.corrected(self.flat_field.as_ref(), self.mirror)?;
-        let mut source = dust_search::Source { data: &data, width: scan.width, height: scan.height, table: &self.density, base: [0.0; 3] };
-        source.base = options.base.unwrap_or_else(|| source.lightest());
-        dust_search::find(&source, options, report)
+        dust_search::Source::new(pixels(&data, scan)?, &self.density, options.base)
+            .and_then(|source| dust_search::find(&source, options, report)).map_err(|error| error.to_string())
     }
 
     /// One after the other: the pictures as RGBA, every `even_step`th pixel, the
@@ -159,7 +162,7 @@ impl Job {
         let grid = data.chunks_exact(scan.width * 3).step_by(wanted.grid_step)
             .flat_map(|row| row.chunks_exact(3).step_by(wanted.grid_step));
         for code in even.chain(grid).flatten() { bytes.extend_from_slice(&code.to_le_bytes()); }
-        let (detail, spread) = scan_trace::trace(&data, scan.width, scan.height, &self.density);
+        let (detail, spread) = scan_trace::trace(&pixels(&data, scan)?, &self.density).map_err(|error| error.to_string())?;
         bytes.extend(detail.iter().map(|value| *value as u8));
         bytes.extend(spread);
         Ok(bytes)
