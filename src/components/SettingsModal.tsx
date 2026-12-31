@@ -1,5 +1,5 @@
 import { buildFlatFieldFromRawPath } from '../utils/desktopRaw';
-import React, { useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X, Copy, Check, ExternalLink, FolderOpen, Settings2, Bell, Palette, Paintbrush, Keyboard, Activity, Download, RefreshCw, Grid3x3, Trash2, Upload } from 'lucide-react';
 import { ACCENT_COLORS, useAccentColor } from '../utils/accentColor';
@@ -7,6 +7,7 @@ import { ColorManagementSettings, ColorProfileId, ExportOptions, FilmProfile, La
 import { APP_VERSION_LABEL } from '../appVersion';
 import { getColorProfileDescription, getInputProfileLabel } from '../utils/colorProfiles';
 import { isDesktopShell, pickRawFilePath } from '../utils/fileBridge';
+import { countScanEdits, MAX_EDITS } from '../utils/editStore';
 import { clearFlatField, getFlatFieldState, setFlatFieldEnabled, setFlatFieldProfile, subscribeFlatField } from '../utils/flatFieldStore';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useModalA11y } from '../hooks/useModalA11y';
@@ -69,6 +70,7 @@ interface SettingsModalProps {
   contactSheetOutputPath: string | null;
   onChooseContactSheetOutputPath: () => void;
   onUseDownloadsForContactSheet: () => void;
+  onForgetEdits: () => Promise<void>;
   customPresetCount: number;
   presetFolderCount: number;
   onExportPresetBackup: () => Promise<'saved' | 'cancelled'>;
@@ -177,6 +179,62 @@ function FlatFieldCard() {
         </div>
       ) : (
         <p className="text-[12px] text-zinc-500">Available in the desktop app.</p>
+      )}
+    </div>
+  );
+}
+
+function RememberedEditsCard({ onForget }: { onForget: () => Promise<void> }) {
+  const [count, setCount] = useState<number | null>(null);
+  const [asking, setAsking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let open = true;
+    countScanEdits().then((value) => { if (open) setCount(value); }, () => {
+      if (open) setError('DarkSlide cannot store edits on this computer. It asks before it closes an edited frame.');
+    });
+    return () => { open = false; };
+  }, []);
+
+  const forget = async () => {
+    setAsking(false);
+    try {
+      await onForget();
+      setCount(0);
+    } catch {
+      setError('The edits could not be removed. Try again.');
+    }
+  };
+
+  const button = 'flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13px] text-zinc-200 hover:bg-zinc-900 transition-all disabled:opacity-50';
+  return (
+    <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
+      <div>
+        <p className="text-[13px] font-semibold text-zinc-100">Remembered Edits</p>
+        <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">
+          DarkSlide keeps your last edit of each scan on this computer and restores it when you open the scan again. It keeps the most recent {MAX_EDITS.toLocaleString('en-US')} scans; save a settings file with your export to keep an edit for good.
+        </p>
+      </div>
+      {count !== null && (
+        <p className="text-[12px] text-zinc-300">{count === 0 ? 'No edits remembered' : `Edits of ${count} ${count === 1 ? 'scan' : 'scans'} remembered`}</p>
+      )}
+      {error && <p className="text-[12px] text-amber-400">{error}</p>}
+      {asking ? (
+        <div className="space-y-2">
+          <p className="text-[12px] leading-relaxed text-amber-300">
+            Forget all of them? This cannot be undone. Your scans, presets and settings files stay as they are, and so do the frames open now.
+          </p>
+          <div className="flex gap-2">
+            <button type="button" className={button} onClick={() => void forget()}>Forget Edits</button>
+            <button type="button" className={button} onClick={() => setAsking(false)}>Cancel</button>
+          </div>
+        </div>
+      ) : (
+        <button type="button" className={button} disabled={!count} onClick={() => setAsking(true)}>
+          <Trash2 size={13} className="text-zinc-500" />
+          Forget All Edits…
+        </button>
       )}
     </div>
   );
@@ -332,6 +390,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   contactSheetOutputPath,
   onChooseContactSheetOutputPath,
   onUseDownloadsForContactSheet,
+  onForgetEdits,
   customPresetCount,
   presetFolderCount,
   onExportPresetBackup,
@@ -1276,6 +1335,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {/* ── Backup ── */}
                     {tab === 'backup' && (
                       <div className="space-y-3">
+                        {isDesktopShell() && <RememberedEditsCard onForget={onForgetEdits} />}
                         <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
                           <div>
                             <p className="text-[13px] font-semibold text-zinc-100">Preset Library Backup</p>

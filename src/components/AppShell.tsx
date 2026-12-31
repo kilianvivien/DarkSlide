@@ -155,6 +155,7 @@ type AppShellProps = {
   contactSheet: ContactSheetController;
   filmstripCollapsed: boolean;
   onToggleFilmstrip: () => void;
+  onForgetEdits: () => Promise<void>;
   customPresetCount: number;
   presetFolderCount: number;
   quickExportPresets: QuickExportPreset[];
@@ -386,6 +387,7 @@ export function AppShell({
   contactSheet,
   filmstripCollapsed,
   onToggleFilmstrip,
+  onForgetEdits,
   customPresetCount,
   presetFolderCount,
   quickExportPresets,
@@ -1292,6 +1294,7 @@ export function AppShell({
           contactSheetOutputPath={contactSheetOutputPath}
           onChooseContactSheetOutputPath={() => { void onChooseContactSheetOutputPath(); }}
           onUseDownloadsForContactSheet={onUseDownloadsForContactSheet}
+          onForgetEdits={onForgetEdits}
           customPresetCount={customPresetCount}
           presetFolderCount={presetFolderCount}
           onExportPresetBackup={() => onExportPresetBackup()}

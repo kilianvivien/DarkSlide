@@ -136,15 +136,13 @@ export function useKeyboardShortcuts({
         });
         if (cancelled) { unlistenAction(); unlistenRecent(); return; }
 
+        // While starting, a file can arrive both as an event and in the list
+        // below. Later, opening the same file again is meant.
+        let isStarting = true;
         const seenOpenedPaths = new Set<string>();
         const handleOpenedPaths = (paths: string[]) => {
-          const nextPaths = paths.filter((path) => {
-            if (seenOpenedPaths.has(path)) {
-              return false;
-            }
-            seenOpenedPaths.add(path);
-            return true;
-          });
+          const nextPaths = paths.filter((path) => !isStarting || !seenOpenedPaths.has(path));
+          nextPaths.forEach((path) => seenOpenedPaths.add(path));
           if (nextPaths.length > 0) {
             handleOpenFiles(nextPaths);
           }
@@ -160,6 +158,7 @@ export function useKeyboardShortcuts({
         if (!cancelled && Array.isArray(pendingPaths)) {
           handleOpenedPaths(pendingPaths);
         }
+        isStarting = false;
 
         unlisten = () => { unlistenAction(); unlistenRecent(); unlistenOpenFiles(); };
       } catch {

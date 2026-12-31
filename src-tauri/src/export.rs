@@ -51,7 +51,7 @@ impl Scan {
     }
 }
 
-type Stamp = (PathBuf, Option<SystemTime>, u64);
+pub type Stamp = (PathBuf, Option<SystemTime>, u64);
 
 /// Least recently used first. Allow two typical 24 MP frames, or one
 /// larger scan. Readers hold an Arc only for the lifetime of their job.
@@ -59,7 +59,8 @@ const CACHE_BYTES: usize = 300 * 1024 * 1024;
 #[derive(Default)]
 pub struct ScanCache(Mutex<Vec<(Stamp, Arc<Scan>, Vec<u8>)>>);
 
-fn stamp(path: &Path) -> Option<Stamp> {
+/// Tells one version of a file from another without reading it.
+pub fn stamp(path: &Path) -> Option<Stamp> {
     let metadata = path.metadata().ok()?;
     Some((path.to_path_buf(), metadata.modified().ok(), metadata.len()))
 }

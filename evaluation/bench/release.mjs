@@ -11,7 +11,7 @@ const { scans } = read('evaluation/bench/manifest.json');
 
 function sourceDigest() {
   const paths = execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--',
-    'src', 'src-tauri/src', 'src-tauri/examples', 'src-tauri/Cargo.*', 'image-kernels', 'evaluation/bench',
+    'src', 'src-tauri/src', 'src-tauri/examples', 'src-tauri/Cargo.*', 'image-kernels', 'crates', 'Cargo.*', 'evaluation/bench',
     'package*.json', 'scripts/build-image-kernels.mjs', 'vite.config.ts'], { encoding: 'utf8' });
   const hash = createHash('sha256');
   for (const path of paths.split('\0').filter((path) => path && path !== receipt).sort()) {

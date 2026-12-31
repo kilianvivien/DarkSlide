@@ -20,6 +20,7 @@ import { useCustomLightSources } from './hooks/useCustomLightSources';
 import { useViewportZoom, WheelZoomOptions } from './hooks/useViewportZoom';
 import { useRollMatching } from './hooks/useRollMatching';
 import { useRolls } from './hooks/useRolls';
+import { useSavedEdits } from './hooks/useSavedEdits';
 import { useSessionRecovery } from './hooks/useSessionRecovery';
 import { MissingScansModal } from './components/MissingScansModal';
 import { isUpdateOffered, updateDownloadPercent, useAutoUpdate } from './hooks/useAutoUpdate';
@@ -1914,6 +1915,8 @@ export default function App() {
     tabsRef, workerClientRef, profilesById, fallbackProfile, updateTabById, getRollById, updateRoll, pictureFrame, invalidatePreview,
   });
 
+  const { keepEdit, flush: flushEdits, forgetEdits } = useSavedEdits({ tabs, formatError: formatFullError });
+
   const {
     importFile,
     importFiles,
@@ -2060,6 +2063,8 @@ export default function App() {
     getRollById,
     pictureFrame: pictureOpenedFrame,
     onFramesOpened: matchOpenedFrames,
+    invalidatePreview,
+    keepEdit,
   });
 
   const sessionRecovery = useSessionRecovery({ tabs, activeTabId, setActiveTabId, importFile, formatError: formatFullError });
@@ -3004,12 +3009,12 @@ export default function App() {
       return;
     }
     try {
-      await flushSession();
+      await Promise.all([flushSession(), flushEdits()]);
       await restartForUpdate();
     } catch (error) {
       showTransientNotice(`Could not restart: ${error instanceof Error ? error.message : String(error)}`);
     }
-  }, [flushSession, restartForUpdate, showTransientNotice, tabsRef]);
+  }, [flushEdits, flushSession, restartForUpdate, showTransientNotice, tabsRef]);
 
   const handleOpenFilesByPath = useCallback(async (paths: string[]) => {
     const openedIds: string[] = [];
@@ -3156,6 +3161,7 @@ export default function App() {
       contactSheet={contactSheet}
       filmstripCollapsed={filmstripCollapsed}
       onToggleFilmstrip={handleToggleFilmstrip}
+      onForgetEdits={forgetEdits}
       customPresetCount={customPresets.length}
       presetFolderCount={presetFolders.length}
       quickExportPresets={quickExportPresets}

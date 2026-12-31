@@ -883,6 +883,31 @@ async fn file_size_by_path(app: tauri::AppHandle, path: String) -> Result<u64, S
     }).await
 }
 
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FileIdentity {
+    size: u64,
+    /// Milliseconds since 1970. None when the file system does not say.
+    modified_ms: Option<u64>,
+}
+
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    let (_, modified, size) = export::stamp(path)?;
+    let modified_ms = modified
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|time| time.as_millis() as u64);
+    Some(FileIdentity { size, modified_ms })
+}
+
+/// Lets the interface recognise a scan it has edited before.
+#[tauri::command]
+async fn file_identity_by_path(app: tauri::AppHandle, path: String) -> Result<FileIdentity, String> {
+    with_file_access(app, move |access, granted| {
+        let resolved = access.readable(Path::new(&path), &[IMAGE_EXTENSIONS, RAW_EXTENSIONS].concat(), granted)?;
+        file_identity(&resolved).ok_or_else(|| format!("Failed to stat {path}"))
+    }).await
+}
+
 /// Presets and LUTs chosen in an open dialog.
 #[tauri::command]
 async fn read_text_file_by_path(app: tauri::AppHandle, path: String) -> Result<String, String> {
@@ -1087,6 +1112,7 @@ pub fn run() {
             read_file_by_path,
             read_text_file_by_path,
             file_size_by_path,
+            file_identity_by_path,
             write_text_file_by_path,
             read_sidecars,
             write_sidecar,
@@ -1316,6 +1342,21 @@ let zoom_fit_item = MenuItemBuilder::with_id("zoom-fit", "Zoom to Fit")
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_replaced_file_has_another_identity() {
+        let path = std::env::temp_dir().join(format!("darkslide-identity-{}", std::process::id()));
+        std::fs::write(&path, b"first").unwrap();
+        let first = super::file_identity(&path).unwrap();
+        assert_eq!((first.size, first.modified_ms.is_some()), (5, true));
+        assert_eq!(super::file_identity(&path).unwrap(), first);
+        std::fs::write(&path, b"other").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+        assert_ne!(super::file_identity(&path).unwrap(), first);
+        std::fs::remove_file(&path).unwrap();
+        assert!(super::file_identity(&path).is_none());
+    }
+
     #[test]
     fn only_nikon_he_errors_suggest_lossless_compression() {
         for mode in ["HighEfficency", "HighEfficencyStar", "HighEfficiency"] {

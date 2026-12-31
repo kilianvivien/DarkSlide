@@ -115,6 +115,8 @@ const fileBridgeState = vi.hoisted(() => ({
   confirmFilmBaseReanalysis: vi.fn(),
   confirmReplacePresetLibrary: vi.fn(),
   confirmRestoreSidecar: vi.fn(),
+  confirmRestoreEdit: vi.fn(),
+  readFileIdentity: vi.fn(async (_path: string): Promise<{ size: number; modifiedMs: number | null }> => ({ size: 12, modifiedMs: 1_000 })),
   readSidecars: vi.fn(async (): Promise<string[]> => []),
   saveToDirectory: vi.fn(),
   saveExportBlob: vi.fn<(...args: unknown[]) => Promise<'saved' | 'cancelled'>>(),
@@ -589,6 +591,8 @@ vi.mock('./utils/fileBridge', () => ({
   confirmFilmBaseReanalysis: fileBridgeState.confirmFilmBaseReanalysis,
   confirmReplacePresetLibrary: fileBridgeState.confirmReplacePresetLibrary,
   confirmRestoreSidecar: fileBridgeState.confirmRestoreSidecar,
+  confirmRestoreEdit: fileBridgeState.confirmRestoreEdit,
+  readFileIdentity: fileBridgeState.readFileIdentity,
   readSidecars: fileBridgeState.readSidecars,
   saveToDirectory: fileBridgeState.saveToDirectory,
   saveExportBlob: fileBridgeState.saveExportBlob,
@@ -609,6 +613,8 @@ vi.mock('./utils/exportNotifications', () => ({
 }));
 
 import App from './App';
+import { _clearToastsForTesting } from './utils/toastStore';
+import { createMemoryIndexedDb, type MemoryIndexedDb } from './test/memoryIndexedDb';
 import { rawIpcPayload } from './test/rawIpcPayload';
 
 function deferred<T>(): Deferred<T> {
@@ -1095,6 +1101,189 @@ describe('App import and preview pipeline', () => {
     await act(async () => { vi.runAllTimers(); });
     await flushMicrotasks();
     expect(workerState.render.mock.calls.at(-1)?.[0].settings.filmBaseSample).toBeNull();
+  });
+
+  describe('edits remembered per scan', () => {
+    let database: MemoryIndexedDb;
+    const settle = async () => {
+      for (let round = 0; round < 3; round += 1) {
+        await flushMicrotasks();
+        await act(async () => { vi.advanceTimersByTime(700); });
+      }
+      await flushMicrotasks();
+    };
+    const click = async (name: string) => {
+      await act(async () => { fireEvent.click(screen.getByText(name)); });
+      await settle();
+    };
+    const open = async (name = 'a.tiff') => {
+      fileBridgeState.openImageFileByPath.mockImplementation(async (path: string) => ({ file: createFile(path.split('/').pop()!, 'image/tiff'), path, size: 12 }));
+      await act(async () => { webviewState.dragDropHandler?.({ payload: { type: 'drop', paths: [`/scans/${name}`] } }); });
+      await settle();
+    };
+    const close = async () => {
+      await act(async () => { fireEvent.keyDown(window, { key: 'w', metaKey: true }); });
+      await settle();
+    };
+    const lastRender = () => workerState.render.mock.calls.at(-1)?.[0];
+
+    beforeEach(() => {
+      _clearToastsForTesting();
+      database = createMemoryIndexedDb();
+      vi.stubGlobal('indexedDB', database);
+      fileBridgeState.isDesktopShell.mockReturnValue(true);
+      fileBridgeState.confirmDiscard.mockReset().mockResolvedValue(true);
+      fileBridgeState.confirmRestoreEdit.mockReset();
+      fileBridgeState.readSidecars.mockResolvedValue([]);
+      fileBridgeState.readFileIdentity.mockResolvedValue({ size: 12, modifiedMs: 1_000 });
+      workerState.decode.mockImplementation(async () => createDecodedImage(300, 200));
+      workerState.render.mockImplementation(async (payload: { documentId: string; revision: number }) => createRenderResult(payload.documentId, payload.revision, 300, 200));
+    });
+    afterEach(() => { vi.unstubAllGlobals(); });
+
+    it('brings an edit back when the scan is closed and opened again', async () => {
+      render(<App />);
+      await settle();
+      await open();
+      const untouched = lastRender().settings;
+      await click('Set Manual WB');
+      await click('Apply Square Crop');
+      const edited = lastRender();
+      await close();
+      expect(screen.queryByTestId('sidebar')).toBeNull();
+
+      await open();
+      expect(lastRender().settings).toEqual(edited.settings);
+      expect(lastRender().settings).not.toEqual(untouched);
+      expect(lastRender().documentId).not.toBe(edited.documentId);
+      expect(fileBridgeState.confirmDiscard).not.toHaveBeenCalled();
+      expect(screen.getByText('Edits restored')).toBeInTheDocument();
+    });
+
+    it('still has the edit after four other sessions', async () => {
+      const first = render(<App />);
+      await settle();
+      await open();
+      await click('Set Manual WB');
+      await close();
+      first.unmount();
+      for (const name of ['b.tiff', 'c.tiff', 'd.tiff', 'e.tiff']) {
+        const session = render(<App />);
+        await settle();
+        await open(name);
+        await click('Nudge Exposure');
+        session.unmount();
+      }
+      render(<App />);
+      await settle();
+      await open();
+      expect(lastRender().settings).toMatchObject({ temperature: 41, tint: -27 });
+    });
+
+    it('opens an untouched scan fresh, and a replaced file of the same size too', async () => {
+      render(<App />);
+      await settle();
+      await open();
+      await close();
+      await open();
+      expect(screen.queryByText('Edits restored')).toBeNull();
+      await click('Set Manual WB');
+      await close();
+      fileBridgeState.readFileIdentity.mockResolvedValue({ size: 12, modifiedMs: 2_000 });
+      await open();
+      expect(lastRender().settings.temperature).toBe(0);
+      expect(screen.queryByText('Edits restored')).toBeNull();
+    });
+
+    it('keeps the second of two quick edits when the frame closes at once', async () => {
+      render(<App />);
+      await settle();
+      await open();
+      await act(async () => {
+        fireEvent.click(screen.getByText('Set Manual WB'));
+        fireEvent.click(screen.getByText('Apply Wide Crop'));
+        fireEvent.click(screen.getByText('Apply Square Crop'));
+      });
+      await act(async () => { fireEvent.keyDown(window, { key: 'w', metaKey: true }); });
+      await settle();
+      await open();
+      expect(lastRender().settings).toMatchObject({ temperature: 41, crop: { width: 0.5 } });
+    });
+
+    it('starts fresh and puts the edit back', async () => {
+      render(<App />);
+      await settle();
+      await open();
+      await click('Set Manual WB');
+      await close();
+      await open();
+      await click('Start Fresh');
+      expect(lastRender().settings.temperature).toBe(0);
+      await click('Put Back');
+      expect(lastRender().settings).toMatchObject({ temperature: 41, tint: -27 });
+      await close();
+      await open();
+      expect(lastRender().settings.temperature).toBe(41);
+      await click('Start Fresh');
+      await close();
+      await open();
+      expect(lastRender().settings.temperature).toBe(0);
+    });
+
+    it('asks before closing when the edit cannot be stored, and stays usable', async () => {
+      render(<App />);
+      await settle();
+      await open();
+      database.failWrites = true;
+      await click('Set Manual WB');
+      fileBridgeState.confirmDiscard.mockResolvedValueOnce(false);
+      await close();
+      expect(fileBridgeState.confirmDiscard).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('sidebar')).toBeInTheDocument();
+      expect(localStorage.getItem('darkslide_diagnostics_v1') ?? JSON.stringify({ ...localStorage })).toContain('EDIT_SAVE_FAILED');
+      await close();
+      expect(screen.queryByTestId('sidebar')).toBeNull();
+    });
+
+    it.each([
+      ['older', '2020-01-01T00:00:00Z', 41, 'Use Settings File', 12],
+      ['newer', '2999-01-01T00:00:00Z', 12, 'Use Last Edit', 41],
+    ] as const)('weighs the last edit against an %s settings file', async (_age, createdAt, temperature, other, otherTemperature) => {
+      render(<App />);
+      await settle();
+      await open();
+      await click('Set Manual WB');
+      await close();
+      fileBridgeState.readSidecars.mockResolvedValue([JSON.stringify({
+        version: 1, generator: 'DarkSlide', createdAt, sourceFile: { name: 'a.tiff', size: 12, dimensions: { width: 300, height: 200 } },
+        settings: createDefaultSettings({ temperature: 12 }), profileId: 'generic-color', profileName: 'Generic Color', isColor: true,
+        colorManagement: DEFAULT_COLOR_MANAGEMENT, exportOptions: DEFAULT_EXPORT_OPTIONS, analysis: {
+          filmBase: { sample: { r: 210, g: 150, b: 110 }, source: 'frame-rebate', confidence: 0.7, rejectedCandidates: 0, clamped: false }, densityBalance: null, flare: [0, 0, 0],
+        },
+      })]);
+      workerState.applyFilmBaseEstimate.mockImplementation(async (payload: unknown) => payload);
+      await open();
+      expect(fileBridgeState.confirmRestoreSidecar).not.toHaveBeenCalled();
+      expect(lastRender().settings.temperature).toBe(temperature);
+      await click(other);
+      expect(lastRender().settings.temperature).toBe(otherTemperature);
+    });
+
+    it('asks when the date of the file is unknown', async () => {
+      fileBridgeState.readFileIdentity.mockResolvedValue({ size: 12, modifiedMs: null });
+      render(<App />);
+      await settle();
+      await open();
+      await click('Set Manual WB');
+      await close();
+      fileBridgeState.confirmRestoreEdit.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+      await open();
+      expect(fileBridgeState.confirmRestoreEdit).toHaveBeenCalledWith('a.tiff', 'scan-date');
+      expect(lastRender().settings.temperature).toBe(0);
+      await close();
+      await open();
+      expect(lastRender().settings.temperature).toBe(41);
+    });
   });
 
   it('restores sidecar monochrome and explicit neutral look settings instead of current import defaults', async () => {
@@ -4411,6 +4600,33 @@ describe('App import and preview pipeline', () => {
     expect(screen.getByLabelText('Filename')).toHaveValue('dock-two');
     // Both come from one folder, so they are one roll.
     expect(JSON.parse(window.localStorage.getItem('darkslide_rolls_v2')!).rolls).toHaveLength(1);
+  });
+
+  it('opens the same file from Finder again after it was closed', async () => {
+    fileBridgeState.isDesktopShell.mockReturnValue(true);
+    coreState.invoke.mockImplementation(async (command: string) => (
+      command === 'drain_opened_files' ? [] : null
+    ));
+    let openFilesHandler: ((event: { payload: string[] }) => void) | null = null;
+    tauriEventState.listen.mockImplementation(async (eventName: string, handler: (event: { payload: string[] }) => void) => {
+      if (eventName === 'app-open-files') openFilesHandler = handler;
+      return vi.fn();
+    });
+    fileBridgeState.openImageFileByPath.mockResolvedValue({ file: createFile('again.tiff', 'image/tiff'), path: '/Users/tester/again.tiff', size: 2048 });
+    workerState.decode.mockResolvedValue(createDecodedImage(640, 480));
+    workerState.render.mockImplementation(async (payload: { documentId: string; revision: number }) => (
+      createRenderResult(payload.documentId, payload.revision, 64, 48)
+    ));
+
+    render(<App />);
+    await flushMicrotasks();
+    for (let time = 1; time <= 2; time += 1) {
+      await act(async () => { openFilesHandler?.({ payload: ['/Users/tester/again.tiff'] }); });
+      await flushMicrotasks();
+      expect(fileBridgeState.openImageFileByPath).toHaveBeenCalledTimes(time);
+      fireEvent.keyDown(window, { key: 'w', metaKey: true });
+      await flushMicrotasks();
+    }
   });
 
   it('returns to ready when a native export is cancelled', async () => {

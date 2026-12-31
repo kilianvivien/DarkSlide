@@ -175,6 +175,10 @@ jobs:
           fi
           npm run tauri:build -- "${args[@]}"
 
+      # After the build, which makes the interface files the crate includes.
+      - name: Test the desktop engine
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
       # ── macOS: upload .dmg to release ─────────────────────────────────────
       - name: Upload macOS artifacts to release
         if: matrix.os == 'macos' && needs.prepare-release.outputs.tag != ''

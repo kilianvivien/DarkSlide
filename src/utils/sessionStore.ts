@@ -1,6 +1,7 @@
 import { createDefaultSettings } from '../constants';
 import type { DocumentTab, WorkspaceDocument } from '../types';
 import { normalizeExportOptions } from './exportOptions';
+import { type LocalDatabase, withDatabase } from './localDatabase';
 
 /** Everything the user or the analysis decided for a frame; pixels are read again from the scan. */
 const EDIT_KEYS = [
@@ -26,9 +27,18 @@ export interface SavedSession {
   frames: SavedFrame[];
 }
 
-const DB_NAME = 'darkslide-session';
 const STORE = 'sessions';
+const DATABASE: LocalDatabase = { name: 'darkslide-session', stores: { [STORE]: 'id' } };
 const KEPT_SESSIONS = 3;
+
+export function captureEdit(document: WorkspaceDocument): SavedEdit {
+  return Object.fromEntries(EDIT_KEYS.map((key) => [key, document[key]])) as unknown as SavedEdit;
+}
+
+/** Whether nothing was decided between two states of one frame. */
+export function isSameEdit(one: WorkspaceDocument, other: WorkspaceDocument) {
+  return EDIT_KEYS.every((key) => one[key] === other[key]);
+}
 
 export function captureSession(id: string, tabs: DocumentTab[], activeTabId: string | null): SavedSession {
   const saved = tabs.filter(({ document }) => document.source.nativePath && document.status !== 'loading');
@@ -41,7 +51,7 @@ export function captureSession(id: string, tabs: DocumentTab[], activeTabId: str
       path: document.source.nativePath!,
       name: document.source.name,
       size: document.source.size,
-      edit: Object.fromEntries(EDIT_KEYS.map((key) => [key, document[key]])) as unknown as SavedEdit,
+      edit: captureEdit(document),
     })),
   };
 }
@@ -81,24 +91,8 @@ function isSavedSession(value: unknown): value is SavedSession {
     && session.frames.every((frame) => typeof frame?.path === 'string' && typeof frame.name === 'string' && Boolean(frame.edit?.settings));
 }
 
-async function withStore<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
-  const db = await new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 1);
-    request.onupgradeneeded = () => request.result.createObjectStore(STORE, { keyPath: 'id' });
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-  try {
-    return await new Promise<T>((resolve, reject) => {
-      const transaction = db.transaction(STORE, mode);
-      const request = run(transaction.objectStore(STORE));
-      transaction.oncomplete = () => resolve(request.result);
-      transaction.onabort = () => reject(transaction.error);
-      transaction.onerror = () => reject(transaction.error);
-    });
-  } finally {
-    db.close();
-  }
+function withStore<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  return withDatabase(DATABASE, mode, (transaction) => run(transaction.objectStore(STORE)));
 }
 
 export async function loadSessions(): Promise<SavedSession[]> {

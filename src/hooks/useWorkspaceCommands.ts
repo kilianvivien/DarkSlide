@@ -209,6 +209,10 @@ type UseWorkspaceCommandsOptions = {
   pictureFrame: (document: WorkspaceDocument, isSavedEdit?: boolean) => Promise<void>;
   /** Called with the frames that opened after several scans were picked. */
   onFramesOpened: (documentIds: string[]) => Promise<void>;
+  /** Draws the frame again when only its analysis changed. */
+  invalidatePreview: () => void;
+  /** Remembers the edit of a frame that is about to close. */
+  keepEdit: (document: WorkspaceDocument) => Promise<boolean>;
 };
 
 export function useWorkspaceCommands({
@@ -305,6 +309,8 @@ export function useWorkspaceCommands({
   getRollById,
   pictureFrame,
   onFramesOpened,
+  invalidatePreview,
+  keepEdit,
   isPickingFilmBase,
   activePointPicker,
 }: UseWorkspaceCommandsOptions) {
@@ -394,6 +400,7 @@ export function useWorkspaceCommands({
       findDocumentBySourcePath: (nativePath) => (
         tabsRef.current.find((tab) => tab.document.source.nativePath === nativePath) ?? null
       ),
+      getDocument: (documentId) => tabsRef.current.find((tab) => tab.id === documentId)?.document ?? null,
       removeDocument,
       evictOldestCleanTab,
     },
@@ -411,6 +418,7 @@ export function useWorkspaceCommands({
     resolveRollId,
     getRollById,
     pictureFrame,
+    invalidatePreview,
   });
 
   const handleSettingsChange = useCallback((newSettings: Partial<ConversionSettings>) => {
@@ -677,7 +685,8 @@ export function useWorkspaceCommands({
       return;
     }
 
-    if (tabToClose.document.dirty && !(await confirmDiscard())) {
+    // Only an edit that could not be remembered would be lost.
+    if (!(await keepEdit(tabToClose.document)) && !(await confirmDiscard())) {
       return;
     }
 
@@ -718,6 +727,7 @@ export function useWorkspaceCommands({
     activeDocumentIdRef,
     activeRenderRequestRef,
     activeTabId,
+    keepEdit,
     cancelPendingPreviewRetry,
     cancelScheduledInteractivePreview,
     clearCanvas,

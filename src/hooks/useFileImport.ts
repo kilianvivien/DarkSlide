@@ -25,13 +25,13 @@ import {
   getCurrentLabStyleId,
 } from '../constants';
 import { appendDiagnostic } from '../utils/diagnostics';
-import { pushToast } from '../utils/toastStore';
+import { dismissToast, pushToast } from '../utils/toastStore';
 import { addRecentFile } from '../utils/recentFilesStore';
 import { getFileExtension, sanitizeFilenameBase } from '../utils/imagePipeline';
 import { refitTone, withNeutralChannelGains, withStartupTone } from '../utils/presetRecipe';
 import { AUTO_APPLY_NONE_PRESET_ID, loadPreferences } from '../utils/preferenceStore';
 import { loadAutoDust } from '../utils/autoDustStore';
-import { confirmRestoreSidecar, isDesktopShell, openImageFileByPath, readSidecars } from '../utils/fileBridge';
+import { confirmRestoreEdit, confirmRestoreSidecar, isDesktopShell, openImageFileByPath, readFileIdentity, readSidecars } from '../utils/fileBridge';
 import {
   buildRawInitialSettings,
   createRawImportProfile,
@@ -41,7 +41,9 @@ import {
   rotationFromExifOrientation,
 } from '../utils/rawImport';
 import { ImageWorkerClient } from '../utils/imageWorkerClient';
-import { applySavedEdit, type SavedFrame } from '../utils/sessionStore';
+import { loadScanEdit } from '../utils/editStore';
+import { resolveSavedEdit } from '../utils/resolveSavedEdit';
+import { applySavedEdit, captureEdit, type SavedEdit, type SavedFrame } from '../utils/sessionStore';
 import { parseSidecar } from '../utils/sidecarSettings';
 
 type BlockingOverlayState = {
@@ -59,6 +61,7 @@ type TabsApi = {
   replaceDocument: (documentId: string, document: WorkspaceDocument) => void;
   activateDocument: (documentId: string) => void;
   findDocumentBySourcePath: (nativePath: string) => DocumentTab | null;
+  getDocument: (documentId: string) => WorkspaceDocument | null;
   removeDocument: (documentId: string) => {
     removedTab: DocumentTab | null;
     remainingTabs: DocumentTab[];
@@ -92,7 +95,53 @@ type UseFileImportOptions = {
   getRollById?: (rollId: string | null) => Roll | null;
   /** Makes the filmstrip picture of a frame that another one is about to replace on screen. */
   pictureFrame?: (document: WorkspaceDocument, isSavedEdit?: boolean) => Promise<void>;
+  /** Draws the frame again when only its analysis changed. */
+  invalidatePreview?: () => void;
 };
+
+/** A scan that opened with an earlier edit, and what else it could show. */
+interface RestoredEdit {
+  name: string;
+  from: 'remembered' | 'settings-file';
+  startFresh: () => Promise<void>;
+  putBack: () => Promise<void>;
+  /** The other of the two: the remembered edit or the settings file. */
+  switchToOther: (() => Promise<void>) | null;
+}
+
+const PUT_BACK_MS = 60_000;
+let restoredNoticeId: string | null = null;
+
+function offerPutBack(title: string, putBack: () => Promise<unknown>) {
+  pushToast({ level: 'info', title, action: { label: 'Put Back', run: () => void putBack() }, dismissAfterMs: PUT_BACK_MS });
+}
+
+function announceRestoredEdits(restored: RestoredEdit[]) {
+  if (restored.length === 0) return;
+  const startFresh = () => Promise.all(restored.map((item) => item.startFresh()))
+    .then(() => offerPutBack('Started fresh', () => Promise.all(restored.map((item) => item.putBack()))));
+  const [first] = restored;
+  const { switchToOther } = first;
+  const isFile = first.from === 'settings-file';
+  // Two of these at once would not say which scan their buttons belong to.
+  if (restoredNoticeId) dismissToast(restoredNoticeId);
+  restoredNoticeId = pushToast({
+    level: 'info',
+    title: 'Edits restored',
+    message: restored.length > 1
+      ? `${restored.length} scans opened with your earlier edits.`
+      : isFile
+        ? `${first.name} opened with its settings file, which is newer than your last edit in DarkSlide.`
+        : `${first.name} opened with your last edit.${switchToOther ? ' Its settings file is older.' : ''}`,
+    action: { label: 'Start Fresh', run: () => void startFresh() },
+    ...(restored.length === 1 && switchToOther ? {
+      secondAction: {
+        label: isFile ? 'Use Last Edit' : 'Use Settings File',
+        run: () => void switchToOther().then(() => offerPutBack(isFile ? 'Using your last edit' : 'Using the settings file', first.putBack)),
+      },
+    } : {}),
+  }).id;
+}
 
 const RAW_GENERIC_PROFILE_ID = 'generic-color';
 
@@ -196,13 +245,15 @@ export function useFileImport({
   resolveRollId,
   getRollById,
   pictureFrame,
+  invalidatePreview,
 }: UseFileImportOptions) {
   const importSessionRef = useRef(0);
   const ignoredSidecarsRef = useRef(new Set<string>());
+  const restoredEditsRef = useRef<RestoredEdit[]>([]);
   const [isImporting, setIsImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
 
-  const importFile = useCallback(async (file: File, nativePath?: string | null, nativeFileSize?: number, position?: { index: number; total: number }, saved?: SavedFrame) => {
+  const importOne = useCallback(async (file: File, nativePath?: string | null, nativeFileSize?: number, position?: { index: number; total: number }, saved?: SavedFrame) => {
     const worker = workerClientRef.current;
     if (!worker) return null;
     const sourceFileSize = nativeFileSize ?? file.size;
@@ -379,6 +430,9 @@ export function useFileImport({
     if (position) report(rawImport ? 'Decoding the RAW file' : 'Reading the scan', 0);
 
     try {
+      // Before the file is read: a scan replaced during the import must not
+      // pass for the one that was opened.
+      const identity = nativePath && isDesktopShell() ? await readFileIdentity(nativePath).catch(() => null) : null;
       let decoded: DecodedImage;
       let initialSettings: ConversionSettings = {
         ...createDefaultSettings(structuredClone(activeImportProfile.defaultSettings)),
@@ -563,123 +617,153 @@ export function useFileImport({
         restoredSidecar = contents.map(parseSidecar).find((parsed) => parsed !== null) ?? null;
       }
 
-      const shouldRestoreSidecar = restoredSidecar
-        ? await confirmRestoreSidecar(file.name)
-        : false;
-      const activeSidecar = shouldRestoreSidecar ? restoredSidecar : null;
-      const restoredProfile = activeSidecar
-        ? [rawImportProfile, ...persistedProfilesRef.current, ...FILM_PROFILES]
-          .find((profile) => profile?.id === activeSidecar.profileId) ?? resolvedProfile
-        : resolvedProfile;
-      const restoredSettings = activeSidecar
-        ? createDefaultSettings(structuredClone(activeSidecar.settings))
-        : initialSettings;
-
-      if (restoredSidecar && !shouldRestoreSidecar && nativePath) {
-        ignoredSidecarsRef.current.add(nativePath);
-      }
-
-      // Show a saved edit with the analysis it was made with. Files from 1.3
-      // do not contain it, so measure the scan again the way 1.3 did.
-      const currentAnalysis: ConversionAnalysis | null = decoded.estimatedFilmBase
-        ? { filmBase: decoded.estimatedFilmBase, densityBalance: decoded.estimatedDensityBalance ?? null, flare: decoded.estimatedFlare ?? [0, 0, 0] }
-        : null;
-      const savedAnalysis = activeSidecar
-        ? activeSidecar.analysis ?? await worker.legacyAnalysis(documentId).catch((analysisError: unknown) => {
-          appendDiagnostic({
-            level: 'error',
-            code: 'LEGACY_ANALYSIS_FAILED',
-            message: formatError(analysisError),
-            context: { documentId, fileName: file.name },
-          });
+      const scanSize = identity?.size ?? sourceFileSize;
+      const remembered = !saved && identity && nativePath
+        ? await loadScanEdit(nativePath).catch((loadError: unknown) => {
+          appendDiagnostic({ level: 'error', code: 'EDIT_LOAD_FAILED', message: formatError(loadError), context: { documentId, fileName: file.name } });
           return null;
         })
         : null;
-      if (savedAnalysis) {
-        await worker.applyFilmBaseEstimate({
-          documentId,
-          estimatedFilmBase: savedAnalysis.filmBase,
-          estimatedDensityBalance: savedAnalysis.densityBalance,
-        });
+      const choice = resolveSavedEdit(remembered, { size: scanSize, modifiedMs: identity?.modifiedMs ?? null }, restoredSidecar);
+      let opensWith: 'fresh' | 'remembered' | 'settings-file' = choice.use === 'remembered' || choice.use === 'settings-file' ? choice.use : 'fresh';
+      if (choice.use === 'ask') {
+        const wantsRemembered = await confirmRestoreEdit(file.name, choice.unknown);
+        if (wantsRemembered) opensWith = 'remembered';
+        else if (choice.unknown === 'settings-file-date') opensWith = 'settings-file';
       }
-      const analysis = savedAnalysis ?? currentAnalysis;
+      // Without a remembered edit to weigh it against, a settings file is offered.
+      if (opensWith === 'fresh' && restoredSidecar && nativePath) {
+        if (await confirmRestoreSidecar(file.name)) opensWith = 'settings-file';
+        else ignoredSidecarsRef.current.add(nativePath);
+      }
 
-      const nextDocument: WorkspaceDocument = {
-        id: documentId,
-        source: {
-          ...decoded.metadata,
-          size: sourceFileSize,
-          nativePath: nativePath ?? null,
-        },
-        previewLevels: decoded.previewLevels,
-        settings: restoredSettings,
-        colorManagement: createDocumentColorManagement(decoded.metadata, {
-          ...DEFAULT_EXPORT_OPTIONS,
-          ...(activeSidecar?.exportOptions ?? savedExportOptions),
-        }),
-        estimatedFlare: analysis?.flare ?? decoded.estimatedFlare,
-        estimatedFilmBaseSample: analysis?.filmBase.sample ?? decoded.estimatedFilmBaseSample ?? null,
-        estimatedFilmBase: analysis?.filmBase ?? null,
-        estimatedDensityBalance: analysis ? analysis.densityBalance : decoded.estimatedDensityBalance ?? null,
-        conversionUpdate: savedAnalysis?.legacy && currentAnalysis
-          ? { saved: savedAnalysis, current: currentAnalysis, active: 'saved' }
-          : null,
-        startupTone: decoded.startupTone ?? null,
-        toneRange: activeSidecar ? null : decoded.toneRange ?? null,
-        lightSourceId: resolveLightSourceIdForProfile(
-          restoredProfile,
-          activeSidecar && activeSidecar.lightSourceProfileId !== undefined
-            ? activeSidecar.lightSourceProfileId
-            : restoredProfile.lightSourceId ?? (restoredProfile.filmType === 'slide' ? savedLightSourceId : null),
-          { blackAndWhiteEnabled: restoredSettings.blackAndWhite.enabled },
-        ),
-        cropSource: null,
-        rawImportProfile,
-        profileId: activeSidecar?.profileId ?? resolvedProfile.id,
-        labStyleId: activeSidecar && activeSidecar.labStyleId !== undefined
-          ? activeSidecar.labStyleId
-          : restoredProfile.labStyleId ?? (savedLabStyleId ? getCurrentLabStyleId(savedLabStyleId) : null),
-        rollId,
-        exportOptions: {
-          ...DEFAULT_EXPORT_OPTIONS,
-          ...(activeSidecar?.exportOptions ?? savedExportOptions),
-          filenameBase: sanitizeFilenameBase(file.name),
-        },
-        histogram: null,
-        renderRevision: 0,
-        status: 'ready',
-        dirty: false,
+      const currentAnalysis: ConversionAnalysis | null = decoded.estimatedFilmBase
+        ? { filmBase: decoded.estimatedFilmBase, densityBalance: decoded.estimatedDensityBalance ?? null, flare: decoded.estimatedFlare ?? [0, 0, 0] }
+        : null;
+      const describe = async (activeSidecar: SidecarFile | null): Promise<WorkspaceDocument> => {
+        const restoredProfile = activeSidecar
+          ? [rawImportProfile, ...persistedProfilesRef.current, ...FILM_PROFILES]
+            .find((profile) => profile?.id === activeSidecar.profileId) ?? resolvedProfile
+          : resolvedProfile;
+        const restoredSettings = activeSidecar
+          ? createDefaultSettings(structuredClone(activeSidecar.settings))
+          : initialSettings;
+
+        // Show a saved edit with the analysis it was made with. Files from 1.3
+        // do not contain it, so measure the scan again the way 1.3 did.
+        const savedAnalysis = activeSidecar
+          ? activeSidecar.analysis ?? await worker.legacyAnalysis(documentId).catch((analysisError: unknown) => {
+            appendDiagnostic({
+              level: 'error',
+              code: 'LEGACY_ANALYSIS_FAILED',
+              message: formatError(analysisError),
+              context: { documentId, fileName: file.name },
+            });
+            return null;
+          })
+          : null;
+        const analysis = savedAnalysis ?? currentAnalysis;
+
+        const nextDocument: WorkspaceDocument = {
+          id: documentId,
+          source: {
+            ...decoded.metadata,
+            size: scanSize,
+            nativePath: nativePath ?? null,
+            modifiedMs: identity?.modifiedMs ?? null,
+          },
+          previewLevels: decoded.previewLevels,
+          settings: restoredSettings,
+          colorManagement: createDocumentColorManagement(decoded.metadata, {
+            ...DEFAULT_EXPORT_OPTIONS,
+            ...(activeSidecar?.exportOptions ?? savedExportOptions),
+          }),
+          estimatedFlare: analysis?.flare ?? decoded.estimatedFlare,
+          estimatedFilmBaseSample: analysis?.filmBase.sample ?? decoded.estimatedFilmBaseSample ?? null,
+          estimatedFilmBase: analysis?.filmBase ?? null,
+          estimatedDensityBalance: analysis ? analysis.densityBalance : decoded.estimatedDensityBalance ?? null,
+          conversionUpdate: savedAnalysis?.legacy && currentAnalysis
+            ? { saved: savedAnalysis, current: currentAnalysis, active: 'saved' }
+            : null,
+          startupTone: decoded.startupTone ?? null,
+          toneRange: activeSidecar ? null : decoded.toneRange ?? null,
+          lightSourceId: resolveLightSourceIdForProfile(
+            restoredProfile,
+            activeSidecar && activeSidecar.lightSourceProfileId !== undefined
+              ? activeSidecar.lightSourceProfileId
+              : restoredProfile.lightSourceId ?? (restoredProfile.filmType === 'slide' ? savedLightSourceId : null),
+            { blackAndWhiteEnabled: restoredSettings.blackAndWhite.enabled },
+          ),
+          cropSource: null,
+          rawImportProfile,
+          profileId: activeSidecar?.profileId ?? resolvedProfile.id,
+          labStyleId: activeSidecar && activeSidecar.labStyleId !== undefined
+            ? activeSidecar.labStyleId
+            : restoredProfile.labStyleId ?? (savedLabStyleId ? getCurrentLabStyleId(savedLabStyleId) : null),
+          rollId,
+          exportOptions: {
+            ...DEFAULT_EXPORT_OPTIONS,
+            ...(activeSidecar?.exportOptions ?? savedExportOptions),
+            filenameBase: sanitizeFilenameBase(file.name),
+          },
+          histogram: null,
+          renderRevision: 0,
+          status: 'ready',
+          dirty: false,
+        };
+
+        if (activeSidecar) {
+          nextDocument.colorManagement = {
+            ...nextDocument.colorManagement,
+            ...activeSidecar.colorManagement,
+          };
+          if ((restoredProfile.filmType ?? 'negative') === 'negative' && roll?.filmBaseSample
+            && !Object.prototype.hasOwnProperty.call(activeSidecar.settings, 'filmBaseSample')) {
+            nextDocument.settings.filmBaseSample = structuredClone(roll.filmBaseSample);
+            nextDocument.settings.filmBaseSampleSource = 'roll';
+            nextDocument.settings.filmBaseSampleProfileId = roll.filmBaseSampleProfileId;
+          }
+        }
+        if (loadAutoDust() && !activeSidecar) {
+          nextDocument.settings = {
+            ...nextDocument.settings,
+            dustRemoval: { ...resolveDustRemovalSettings(nextDocument.settings.dustRemoval), autoEnabled: true },
+          };
+        }
+        return nextDocument;
       };
 
-      if (activeSidecar) {
-        nextDocument.colorManagement = {
-          ...nextDocument.colorManagement,
-          ...activeSidecar.colorManagement,
-        };
-        if ((restoredProfile.filmType ?? 'negative') === 'negative' && roll?.filmBaseSample
-          && !Object.prototype.hasOwnProperty.call(activeSidecar.settings, 'filmBaseSample')) {
-          nextDocument.settings.filmBaseSample = structuredClone(roll.filmBaseSample);
-          nextDocument.settings.filmBaseSampleSource = 'roll';
-          nextDocument.settings.filmBaseSampleProfileId = roll.filmBaseSampleProfileId;
-        }
-      }
+      const fresh = await describe(null);
+      let openedDocument = fresh;
+      if (saved) openedDocument = applySavedEdit(fresh, saved.edit);
+      else if (opensWith === 'settings-file') openedDocument = await describe(restoredSidecar);
+      else if (opensWith === 'remembered') openedDocument = { ...applySavedEdit(fresh, remembered!.edit), restoredEdit: true };
 
-      if (saved?.edit.estimatedFilmBase) {
-        await worker.applyFilmBaseEstimate({
-          documentId,
-          estimatedFilmBase: saved.edit.estimatedFilmBase,
-          estimatedDensityBalance: saved.edit.estimatedDensityBalance ?? null,
+      const applyAnalysisOf = async ({ estimatedFilmBase, estimatedDensityBalance }: Pick<WorkspaceDocument, 'estimatedFilmBase' | 'estimatedDensityBalance'>) => {
+        if (estimatedFilmBase) await worker.applyFilmBaseEstimate({ documentId, estimatedFilmBase, estimatedDensityBalance: estimatedDensityBalance ?? null });
+      };
+      if (openedDocument.estimatedFilmBase !== fresh.estimatedFilmBase) await applyAnalysisOf(openedDocument);
+      tabsApi.replaceDocument(documentId, openedDocument);
+
+      if (remembered && opensWith !== 'fresh') {
+        // Switches the open frame, unless it was closed in the meantime.
+        const switchTo = async (edit: SavedEdit) => {
+          if (!tabsApi.getDocument(documentId)) return;
+          await applyAnalysisOf(edit);
+          const current = tabsApi.getDocument(documentId);
+          if (!current) return;
+          tabsApi.replaceDocument(documentId, applySavedEdit(current, edit));
+          invalidatePreview?.();
+        };
+        const opened = captureEdit(openedDocument);
+        let other: (() => Promise<void>) | null = null;
+        if (opensWith === 'settings-file') other = () => switchTo(remembered.edit);
+        else if (restoredSidecar) other = async () => switchTo(captureEdit(await describe(restoredSidecar)));
+        restoredEditsRef.current.push({
+          name: file.name, from: opensWith, startFresh: () => switchTo(captureEdit(fresh)), putBack: () => switchTo(opened), switchToOther: other,
         });
       }
-      if (!activeSidecar && loadAutoDust()) {
-        nextDocument.settings = {
-          ...nextDocument.settings,
-          dustRemoval: { ...resolveDustRemovalSettings(nextDocument.settings.dustRemoval), autoEnabled: true },
-        };
-      }
-      const openedDocument = saved ? applySavedEdit(nextDocument, saved.edit) : nextDocument;
-      tabsApi.replaceDocument(documentId, openedDocument);
-      if (position) await pictureFrame?.(openedDocument, Boolean(saved || activeSidecar));
+      if (position) await pictureFrame?.(openedDocument, Boolean(saved) || opensWith !== 'fresh');
 
       if (decoded.metadata.unsupportedColorProfileName) {
         setTransientNotice({
@@ -763,7 +847,19 @@ export function useFileImport({
     getRollById,
     resolveRollId,
     pictureFrame,
+    invalidatePreview,
   ]);
+
+  /** With several scans, one notice at the end covers all of them. */
+  const importFile = useCallback(async (...args: Parameters<typeof importOne>) => {
+    const position = args[3];
+    if (!position || position.index === 0) restoredEditsRef.current = [];
+    try {
+      return await importOne(...args);
+    } finally {
+      if (!position || position.index === position.total - 1) announceRestoredEdits(restoredEditsRef.current.splice(0));
+    }
+  }, [importOne]);
 
   return {
     importFile,

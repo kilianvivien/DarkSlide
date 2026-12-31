@@ -296,6 +296,11 @@ export async function openImageFileByPath(path: string): Promise<NativeOpenFileR
   };
 }
 
+/** What tells one version of a scan from another. */
+export async function readFileIdentity(path: string): Promise<{ size: number; modifiedMs: number | null }> {
+  return invoke('file_identity_by_path', { path });
+}
+
 /** Frees an export the desktop engine still holds and nobody will save. */
 async function discardNativeExport(file: ExportFile) {
   if (file instanceof NativeExportFile) await invoke('discard_finished_export', { id: file.id }).catch(() => undefined);
@@ -778,6 +783,20 @@ export async function confirmRestoreSidecar(filename: string): Promise<boolean> 
       okLabel: 'Restore',
       cancelLabel: 'Skip',
     });
+  }
+
+  return window.confirm(message);
+}
+
+/** Asks which edit to use when a date that would decide it is missing. */
+export async function confirmRestoreEdit(filename: string, unknown: 'scan-date' | 'settings-file-date'): Promise<boolean> {
+  const [message, okLabel, cancelLabel] = unknown === 'scan-date'
+    ? [`DarkSlide remembers your last edit of "${filename}", but cannot tell whether the file has changed since. Restore the edit?`, 'Restore', 'Start Fresh']
+    : [`"${filename}" has a settings file, and DarkSlide also remembers your last edit. The settings file has no readable date. Which one do you want?`, 'My Last Edit', 'Settings File'];
+
+  if (isDesktopShell()) {
+    const { ask } = await import('@tauri-apps/plugin-dialog');
+    return ask(message, { title: 'Restore Edits', kind: 'info', okLabel, cancelLabel });
   }
 
   return window.confirm(message);

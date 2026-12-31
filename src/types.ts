@@ -479,6 +479,8 @@ export interface SourceMetadata {
   decoderColorProfileId?: ColorProfileId | null;
   unsupportedColorProfileName?: string | null;
   nativePath?: string | null;
+  // When the file last changed, as it was opened. Null or missing when unknown.
+  modifiedMs?: number | null;
 }
 
 // What the app measured on a negative. Saved with an edit, so a later version
@@ -565,6 +567,8 @@ export interface WorkspaceDocument {
   renderRevision: number;
   status: 'idle' | 'loading' | 'ready' | 'processing' | 'exporting' | 'error';
   dirty: boolean;
+  // Opened with the edit DarkSlide remembered for this scan.
+  restoredEdit?: true;
   errorCode?: string;
 }
 

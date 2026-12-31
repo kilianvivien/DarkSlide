@@ -159,6 +159,7 @@ describe('SettingsModal', () => {
     contactSheetOutputPath: null,
     onChooseContactSheetOutputPath: vi.fn(),
     onUseDownloadsForContactSheet: vi.fn(),
+    onForgetEdits: vi.fn(async () => undefined),
     customPresetCount: 12,
     presetFolderCount: 3,
     onExportPresetBackup: vi.fn(async () => 'saved' as const),

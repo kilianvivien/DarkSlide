@@ -167,6 +167,14 @@ The evaluator, schema, and much of this procedure were contributed by [tdurieux]
 mirrored, flat-field-corrected region on all cached scans. `npm run bench:export`
 checks four 16-bit export recipes per scan.
 
+`npm run bench:golden` compares the current sources with results recorded from
+version 1.4.0, step by step, and names the first step that differs. It covers
+film base, balance, flare, tone, dust, and about 25 conversion recipes. Add
+`-- --public` for the small synthetic set, which is in Git and runs in CI, or
+scan names to check only those. `-- --refresh` records the reference again from
+a temporary worktree of the `v1.4.0` tag; do that only to add a recipe, never to
+make a difference go away. Results of private scans stay in `Resources/`.
+
 `npm run bench:gpu` runs the production WGSL shader and the Rust WASM kernel
 in an isolated headless Chrome process using SwiftShader. It fails if WebGPU
 or WASM cannot run or any channel differs by more than one 8-bit code. It
