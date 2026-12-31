@@ -39,7 +39,7 @@ import {
   type FlatFieldDecodeStatus,
   rotationFromExifOrientation,
 } from '../utils/rawImport';
-import { decodeRaw } from '../utils/rawSource';
+import { openRaw } from '../utils/rawSource';
 import { ImageWorkerClient } from '../utils/imageWorkerClient';
 import { loadScanEdit } from '../utils/editStore';
 import { resolveSavedEdit } from '../utils/resolveSavedEdit';
@@ -344,6 +344,11 @@ export function useFileImport({
       ? (preferredImportProfile ?? rawStartupProfile)
       : (preferredImportProfile ?? fallbackProfile);
     activeDocumentIdRef.current = documentId;
+    // A single scan gives way to whatever the user opens or shows next. One of
+    // several is only given up when its own frame is closed.
+    const isAbandoned = () => (position
+      ? !tabsApi.getDocument(documentId)
+      : importSession !== importSessionRef.current || activeDocumentIdRef.current !== documentId);
 
     appendDiagnostic({
       level: 'info',
@@ -410,7 +415,7 @@ export function useFileImport({
 
     const activity = startActivity(
       'open',
-      position ? `Opening ${file.name} (${position.index + 1} of ${position.total})` : `Opening ${file.name}`,
+      position && position.total > 1 ? `Opening ${file.name} (${position.index + 1} of ${position.total})` : `Opening ${file.name}`,
       rawImport ? 'Decoding the RAW file' : 'Reading the scan',
     );
     // With several scans the bar covers all of them.
@@ -435,14 +440,14 @@ export function useFileImport({
 
       if (rawImport) {
         try {
-          const { rawResult, decodeRequest, readAgain } = await decodeRaw({
+          const { rawResult, decoded: opened } = await openRaw(worker, {
             documentId,
             fileName: file.name,
             path: nativePath,
             file,
             size: sourceFileSize,
-          });
-          decoded = await worker.decode({ ...decodeRequest, displayScaleFactor }, report, readAgain);
+          }, { displayScaleFactor, onProgress: report });
+          decoded = opened;
           report('Preparing the first preview', 0.95);
           const estimatedFilmBaseEstimate = decoded.rawImport?.filmBase ?? decoded.estimatedFilmBase ?? null;
           notifyRawCaptureIssues(file.name, decoded.rawImport?.flatField ?? 'off', estimatedFilmBaseEstimate);
@@ -539,7 +544,7 @@ export function useFileImport({
             : file.arrayBuffer()
         );
         const buffer = await file.arrayBuffer();
-        if (importSession !== importSessionRef.current || activeDocumentIdRef.current !== documentId) {
+        if (isAbandoned()) {
           appendDiagnostic({
             level: 'info',
             code: 'IMPORT_STALE_IGNORED',
@@ -576,7 +581,7 @@ export function useFileImport({
         initialSettings = withStartupTone(initialSettings, activeImportProfile, decoded.startupTone);
       }
 
-      if (importSession !== importSessionRef.current || activeDocumentIdRef.current !== documentId) {
+      if (isAbandoned()) {
         await disposeDocument(documentId);
         appendDiagnostic({
           level: 'info',
@@ -784,13 +789,13 @@ export function useFileImport({
       setBlockingOverlay(null);
       return documentId;
     } catch (importErr) {
-      if (importSession !== importSessionRef.current || activeDocumentIdRef.current !== documentId) {
+      if (isAbandoned()) {
         return null;
       }
 
       const message = formatError(importErr);
       const errorCode = getErrorCode(importErr);
-      activeDocumentIdRef.current = null;
+      if (activeDocumentIdRef.current === documentId) activeDocumentIdRef.current = null;
       const diagnostic = appendDiagnostic({
         level: 'error',
         code: 'IMPORT_FAILED',

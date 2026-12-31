@@ -67,6 +67,8 @@ import { ContactSheetController } from '../hooks/useContactSheet';
 import { ActivityCard } from './ActivityCard';
 import { FailedFrame, FrameExportProgress } from './ExportFramesControl';
 import { ImportOverlay } from './ImportOverlay';
+import { ImportQueueBar } from './ImportQueueBar';
+import type { ImportQueue } from '../hooks/useImportQueue';
 import { FilmstripThumbnail } from '../utils/filmstripThumbnails';
 import { PRIMARY_BUTTON } from './ui';
 
@@ -87,6 +89,7 @@ const NOTICE_MOTION = {
 const TOOLS_NEEDING_A_FRAME: EditorTool[] = ['adjust', 'curves', 'crop', 'dust', 'export', 'contact'];
 
 type AppShellProps = {
+  importQueue: ImportQueue;
   usesNativeFileDialogs: boolean;
   fileInputRef: React.RefObject<HTMLInputElement | null>;
   displayCanvasRef: React.RefObject<HTMLCanvasElement | null>;
@@ -329,6 +332,7 @@ export function AppShell({
   documentState,
   activeTab,
   tabs,
+  importQueue,
   activeTabId,
   canUndo,
   canRedo,
@@ -1203,6 +1207,8 @@ export function AppShell({
               </div>
             </div>
           </ErrorBoundary>
+
+          <ImportQueueBar queue={importQueue} />
 
           {tabs.length > 0 && (
             <ErrorBoundary>

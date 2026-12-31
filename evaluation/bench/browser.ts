@@ -1,11 +1,12 @@
 // Runs in a real browser: reads a RAW, compares it with the desktop engine's
 // pixels, and exports both as 16-bit TIFFs. Started by browser.mjs.
 import UTIF from 'utif';
-import { createDefaultSettings, DEFAULT_EXPORT_OPTIONS, FILM_PROFILES } from '../../src/constants';
+import { createDefaultSettings, DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS, FILM_PROFILES } from '../../src/constants';
 import { readBlobBytes } from '../../src/utils/binaryEncoding';
 import { ImageWorkerClient } from '../../src/utils/imageWorkerClient';
 import { decodeRawHeader, decodeRawIpcPayload } from '../../src/utils/rawImport';
 import { readRawFile } from '../../src/utils/rawReader';
+import { decodeRaw, openRaw } from '../../src/utils/rawSource';
 
 const TILE = 256;
 const profile = FILM_PROFILES.find((item) => item.id === 'generic-color')!;
@@ -82,6 +83,54 @@ const bench = {
     };
   },
   async cycle(index: number) { return (await readRawFile(input.files![index])).memoryBytes / 1e6; },
+  /** Opens the files one after the other, keeping the pixels of `awake` of them. */
+  async open(count: number, awake: number | null) {
+    const client = new ImageWorkerClient();
+    Object.assign(globalThis, { rollClient: client });
+    client.trimResidentDocuments(awake, null);
+    for (const [index, file] of Array.from(input.files!).slice(0, count).entries()) {
+      const { decodeRequest, readAgain } = await decodeRaw({ documentId: `frame-${index}`, fileName: file.name, size: file.size, file });
+      await client.decode(decodeRequest, undefined, readAgain);
+    }
+  },
+  async exportFrame(index: number) {
+    const settings = createDefaultSettings(structuredClone(profile.defaultSettings));
+    const { blob } = await (globalThis as unknown as { rollClient: ImageWorkerClient }).rollClient.export({
+      documentId: `frame-${index}`, settings, isColor: true, profileId: profile.id, filmType: 'negative',
+      options: { ...DEFAULT_EXPORT_OPTIONS, format: 'image/tiff', bitDepth: 16, filenameBase: 'x' },
+    });
+    return (blob as Blob).size;
+  },
+  /** Exports and lays out two frames awake and after sleeping. True when nothing changed. */
+  async sleep() {
+    const client = new ImageWorkerClient();
+    client.trimResidentDocuments(null, null);
+    for (const [index, file] of Array.from(input.files!).slice(0, 2).entries()) {
+      await openRaw(client, { documentId: `frame-${index}`, fileName: file.name, size: file.size, file });
+    }
+    const settings = createDefaultSettings(structuredClone(profile.defaultSettings));
+    settings.crop = { ...settings.crop, x: 0.1, y: 0.15, width: 0.6, height: 0.5 };
+    settings.rotation = 90;
+    settings.dustRemoval = { ...settings.dustRemoval!, marks: [{ id: 'spot', kind: 'spot', cx: 0.4, cy: 0.4, radius: 0.01, source: 'manual' }] };
+    const digest = async (blob: Blob) => new Uint8Array(await crypto.subtle.digest('SHA-256', await readBlobBytes(blob))).join();
+    const options = { ...DEFAULT_EXPORT_OPTIONS, format: 'image/tiff' as const, bitDepth: 16 as const, filenameBase: 'x' };
+    const exported = async () => digest((await client.export({ documentId: 'frame-0', settings, isColor: true, profileId: profile.id, filmType: 'negative', options })).blob as Blob);
+    const sheet = async () => digest((await client.contactSheet({
+      cells: [0, 1].map((index) => ({ documentId: `frame-${index}`, label: `${index}` })),
+      columns: 2, cellMaxDimension: 512, margin: 8, backgroundColor: [0, 0, 0], showCaptions: false, captionFontSize: 12,
+      exportOptions: { ...options, format: 'image/png', bitDepth: 8 },
+      settingsPerCell: [settings, settings], profilePerCell: [profile, profile],
+      colorManagementPerCell: [0, 1].map(() => ({ ...DEFAULT_COLOR_MANAGEMENT })),
+    })).blob as Blob);
+    const awake = [await exported(), await sheet()];
+    client.trimResidentDocuments(1, 'frame-1');
+    const asleepBefore = client.isAsleep('frame-0');
+    const sheetAsleep = await sheet();
+    const stayedAsleep = client.isAsleep('frame-0');
+    const result = { asleepBefore, stayedAsleep, sameSheet: sheetAsleep === awake[1], sameExport: await exported() === awake[0] };
+    client.terminate();
+    return result;
+  },
   async refusal(name: string, bytes: number[]) {
     return readRawFile(new File([new Uint8Array(bytes)], name)).then(() => 'read', (error: { code: string }) => error.code);
   },

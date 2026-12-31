@@ -476,6 +476,11 @@ export async function savePresetFile(json: string, filename: string): Promise<'s
   return 'saved';
 }
 
+/** Browser only: hands over a scan's edits, named so that the desktop app finds them beside the scan. */
+export function downloadSettingsFile(json: string, scanName: string) {
+  triggerBrowserDownload(new Blob([json], { type: 'application/octet-stream' }), `${scanName}.darkslide-settings`);
+}
+
 export async function openPresetFile(): Promise<{ content: string; fileName: string } | null> {
   if (!isDesktopShell()) {
     return null;

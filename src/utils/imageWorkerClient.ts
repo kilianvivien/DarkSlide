@@ -1,3 +1,4 @@
+import { admitRaw, type AwakeFrame } from './rawAdmission';
 import { beginExportActivity } from './exportActivity';
 import { normalizeRawIpcBuffer } from './rawImport';
 import {
@@ -354,6 +355,9 @@ export class ImageWorkerClient {
   private isTerminated = false;
 
   private workerEpoch = 0;
+  // Browser only: frames being read or held for a job, and who waits for room.
+  private rawSlots = new Map<string, number>();
+  private slotWaiters: Array<() => void> = [];
 
   private gpuPipeline: WebGPUPipeline | null = null;
 
@@ -517,6 +521,7 @@ export class ImageWorkerClient {
     this.worker = null;
     failedWorker.terminate();
     this.rejectPending(error);
+    this.wakeSlotWaiters();
 
     // The worker is restarted below, but the in-flight render/export this
     // failure aborted is gone — surface it to the user so they don't sit
@@ -770,18 +775,23 @@ export class ImageWorkerClient {
     const cached = this.decodeCache.get(documentId);
     if (!cached) return Promise.reject(new Error(MISSING_DOCUMENT_MESSAGE));
 
-    const recovery = this.wakeQueue.then(() => {
-      // Everyone who wanted it has moved on to another frame.
-      const users = Array.from(this.documentUsers.get(documentId) ?? []);
-      if (users.length > 0 && users.every((user) => user.cancelled)) {
-        throw new Error('JOB_CANCELLED: The frame is no longer shown.');
+    const recovery = this.wakeQueue.then(async () => {
+      const release = cached.readAgain ? await this.reserveRaw(documentId) : undefined;
+      try {
+        // Everyone who wanted it has moved on to another frame.
+        const users = Array.from(this.documentUsers.get(documentId) ?? []);
+        if (users.length > 0 && users.every((user) => user.cancelled)) {
+          throw new Error('JOB_CANCELLED: The frame is no longer shown.');
+        }
+        if (this.decodeCache.get(documentId) !== cached) throw new Error(MISSING_DOCUMENT_MESSAGE);
+        return await (onProgress
+          ? this.loadDocumentAgain(documentId, cached, onProgress)
+          : withActivity('load', `Loading ${cached.payload.fileName}`, 'Reading the scan again', (report) => (
+            this.loadDocumentAgain(documentId, cached, report)
+          )));
+      } finally {
+        release?.();
       }
-      if (this.decodeCache.get(documentId) !== cached) throw new Error(MISSING_DOCUMENT_MESSAGE);
-      return onProgress
-        ? this.loadDocumentAgain(documentId, cached, onProgress)
-        : withActivity('load', `Loading ${cached.payload.fileName}`, 'Reading the scan again', (report) => (
-          this.loadDocumentAgain(documentId, cached, report)
-        ));
     }).finally(() => {
       if (this.documentRecovery.get(documentId) === recovery) this.documentRecovery.delete(documentId);
     });
@@ -792,6 +802,54 @@ export class ImageWorkerClient {
 
   private isAwake(cached: CachedDecodeRequest) {
     return !cached.asleep && cached.workerEpoch === this.workerEpoch;
+  }
+
+  /**
+   * Makes room for a frame's full pixels before they are read, and keeps the
+   * frame awake until the returned function is called. Call it in a `finally`.
+   * The desktop engine has a cache of its own, so nothing waits there.
+   */
+  async reserveRaw(documentId: string): Promise<() => void> {
+    if (isDesktopShell()) return () => undefined;
+    for (;;) {
+      if (this.isTerminated) throw new Error('Image worker terminated.');
+      const admission = admitRaw(documentId, this.maxAwakeDocuments, this.awakeFrames(), this.rawSlots.keys());
+      if (admission.answer !== 'wait') {
+        this.rawSlots.set(documentId, (this.rawSlots.get(documentId) ?? 0) + 1);
+        if (admission.answer === 'sleep') await Promise.all(admission.frames.map((id) => this.putToSleep(id)));
+        break;
+      }
+      await new Promise<void>((resolve) => { this.slotWaiters.push(resolve); });
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const left = (this.rawSlots.get(documentId) ?? 1) - 1;
+      if (left > 0) this.rawSlots.set(documentId, left);
+      else this.rawSlots.delete(documentId);
+      this.sleepExtraDocuments();
+    };
+  }
+
+  private wakeSlotWaiters() {
+    this.slotWaiters.splice(0).forEach((wake) => wake());
+  }
+
+  private awakeFrames(): AwakeFrame[] {
+    return Array.from(this.decodeCache.entries())
+      .filter(([, cached]) => this.canReadAgain(cached) && this.isAwake(cached))
+      .map(([id]) => ({
+        id,
+        busy: this.documentUsers.has(id) || this.documentRecovery.has(id),
+        lastUsed: id === this.keepAwakeDocumentId ? Infinity : this.lastUsed.get(id) ?? 0,
+      }));
+  }
+
+  private putToSleep(documentId: string) {
+    this.decodeCache.get(documentId)!.asleep = true;
+    this.activePreviewJobIds.delete(documentId);
+    return this.request('dispose', { documentId, asleep: true }).catch(() => undefined);
   }
 
   /** Only request speculative work while the foreground is idle. */
@@ -845,21 +903,14 @@ export class ImageWorkerClient {
   }
 
   private sleepExtraDocuments() {
-    if (this.maxAwakeDocuments === null) return;
-    const rank = (documentId: string) => (
-      documentId === this.keepAwakeDocumentId ? Infinity : this.lastUsed.get(documentId) ?? 0
-    );
-    Array.from(this.decodeCache.entries())
-      .filter(([, cached]) => this.canReadAgain(cached) && this.isAwake(cached))
-      .map(([documentId]) => documentId)
-      .sort((left, right) => rank(right) - rank(left))
-      .slice(this.maxAwakeDocuments)
-      .filter((documentId) => !this.documentUsers.has(documentId) && !this.documentRecovery.has(documentId))
-      .forEach((documentId) => {
-        this.decodeCache.get(documentId)!.asleep = true;
-        this.activePreviewJobIds.delete(documentId);
-        void this.request('dispose', { documentId, asleep: true }).catch(() => undefined);
-      });
+    if (this.maxAwakeDocuments !== null) {
+      this.awakeFrames()
+        .sort((left, right) => right.lastUsed - left.lastUsed)
+        .slice(this.maxAwakeDocuments)
+        .filter(({ id, busy }) => !busy && !this.rawSlots.has(id))
+        .forEach(({ id }) => { void this.putToSleep(id); });
+    }
+    this.wakeSlotWaiters();
   }
 
   private async requestWithDocumentRecovery<T>(
@@ -2057,6 +2108,24 @@ export class ImageWorkerClient {
     }
   }
 
+  /** A cell from the small pictures a sleeping frame keeps, or null when they are not enough. */
+  private async readSleepingCell(payload: ContactSheetRequest, index: number) {
+    const { documentId } = payload.cells[index];
+    if (!this.isAsleep(documentId) || this.documentRecovery.has(documentId)) return null;
+    try {
+      // Its film base may have changed since it fell asleep.
+      const known = this.documentCalibration.get(documentId);
+      if (known?.estimatedFilmBase) {
+        await this.request('apply-film-base-estimate', {
+          documentId, estimatedFilmBase: known.estimatedFilmBase, estimatedDensityBalance: known.estimatedDensityBalance,
+        });
+      }
+      return (await this.request<ContactSheetCellResult>('contact-sheet-cell', getContactSheetCell(payload, index))).imageData;
+    } catch {
+      return null;
+    }
+  }
+
   async contactSheet(payload: ContactSheetRequest, onProgress?: ProgressReport) {
     const releaseActivity = await beginExportActivity();
     this.noteExportStateChange(1);
@@ -2066,6 +2135,11 @@ export class ImageWorkerClient {
       for (const [index, cell] of payload.cells.entries()) {
         const report = partOf(onProgress, (index / payload.cells.length) * 0.9, ((index + 1) / payload.cells.length) * 0.9);
         report(`Placing frame ${index + 1} of ${payload.cells.length}`);
+        const small = await this.readSleepingCell(payload, index);
+        if (small) {
+          images.push(small);
+          continue;
+        }
         const { imageData } = await this.withDocument(
           cell.documentId,
           () => this.requestWithDocumentRecovery(
@@ -2361,6 +2435,7 @@ export class ImageWorkerClient {
     this.documentUsers.delete(documentId);
     this.lastUsed.delete(documentId);
     this.activePreviewJobIds.delete(documentId);
+    this.wakeSlotWaiters();
     return this.request<{ disposed: true }>('dispose', { documentId, ...options });
   }
 
@@ -2381,6 +2456,7 @@ export class ImageWorkerClient {
     this.cachedPreviewSource = null;
     this.isTerminated = true;
     this.rejectPending(new Error('Image worker terminated.'));
+    this.wakeSlotWaiters();
     this.gpuPipeline?.destroy();
     this.gpuPipeline = null;
     this.worker?.terminate();

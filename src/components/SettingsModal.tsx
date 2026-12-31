@@ -676,11 +676,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <div>
                             <p className="text-[13px] font-semibold text-zinc-100">Memory Usage</p>
                             <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">
-                              How many open images stay loaded. The others keep their edits and a small picture, and load again when you go back to them. {isDesktopShell() ? 'A 24 MP TIFF or JPEG takes about 300 MB. Most RAW files take much less, because their full pixels share one fixed cache.' : 'A 24 MP scan takes about 300 MB.'}
+                              How many open images stay loaded. The others keep their edits and a small picture, and load again when you go back to them. {isDesktopShell() ? 'A 24 MP TIFF or JPEG takes about 300 MB. Most RAW files take much less, because their full pixels share one fixed cache.' : 'A 24 MP scan takes about 300 MB. Keep this at 1 if the page runs out of memory.'}
                             </p>
                           </div>
                           <div className="flex flex-wrap gap-2">
-                            {[...MAX_RESIDENT_DOC_OPTIONS, null].map((value) => {
+                            {[...MAX_RESIDENT_DOC_OPTIONS.filter((value) => value > 1 || !isDesktopShell()), null].map((value) => {
                               const isActive = value === maxResidentDocs;
                               const label = value === null ? 'Unlimited' : String(value);
                               return (
@@ -701,7 +701,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             })}
                           </div>
                           <p className="text-[11px] text-zinc-600">
-                            Current: {maxResidentDocs === null ? 'Unlimited' : `${maxResidentDocs} images`}
+                            Current: {maxResidentDocs === null ? 'Unlimited' : `${maxResidentDocs} ${maxResidentDocs === 1 ? 'image' : 'images'}`}
                           </p>
                         </div>
                       </div>

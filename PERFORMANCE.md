@@ -378,3 +378,42 @@ The browser runs the same reader as WebAssembly, on one core:
 - The browser needs a table for the sRGB curve: WebAssembly has no power
   function, and the replacement took almost half the time.
 - Each file is read in a worker that is then ended, so its memory comes back.
+
+## A roll in the browser
+
+Measured on 31 December 2026 on an M4 Pro with 24 GB, with 24 MP lossless NEFs.
+Memory is the resident memory of all the browser's processes, in MB.
+
+At rest, with every frame at full size and with one:
+
+| Open RAWs | Chromium 161 | Firefox 157 | WebKit 27.2 |
+| --- | --- | --- | --- |
+| 1 | 1021 | 1659 | 1310 |
+| 2 | 1376 | 2052 | 2705 |
+| 4 | 2139 | 2710 | 3490 |
+| 8 | 3185 | 3835 | 4905 |
+| 8, one at full size | 1492 | 1869 | 3864 |
+
+Each engine ran its rows one after the other in one browser, and WebKit gives
+little memory back in between. Its last row grew by 74 MB from its own start.
+
+So a browser keeps one frame at full size and opens at most 8 RAWs; further files
+wait in a queue. The others sleep: they keep their edits, their analysis and the
+pictures up to 1024 px, which also make the contact sheet. A sleeping frame's
+sheet and 16-bit export are the same, byte for byte, as when it was awake.
+
+A 36-frame roll with a broken file in the middle, all three engines at once:
+
+| | Chromium 161 | Firefox 157 | WebKit 27.2 |
+| --- | --- | --- | --- |
+| Opened two at a time | 128 s, up to 1420 MB | 149 s, up to 2470 MB | 103 s, up to 2743 MB |
+| Convert Files, JPEG | 140 s, up to 1673 MB | 158 s, up to 2654 MB | 116 s, up to 3943 MB |
+
+All 36 came out in order, none missing or double. The broken file was reported and
+did not stop the rest, and a retry made no finished file again.
+
+Not tested: Safari itself (WebKit here is Playwright's build), Windows, Linux,
+phones, and computers with less memory. The limits are a guess for those.
+
+Reproduce with `npm run build`, then `npm run bench:roll` and
+`npm run bench:browser -- memory`.

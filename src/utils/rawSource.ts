@@ -1,4 +1,6 @@
 import type { DecodeRequest } from '../types';
+import type { ImageWorkerClient } from './imageWorkerClient';
+import type { ProgressReport } from './activityStore';
 import { decodeDesktopRawForWorker } from './desktopRaw';
 import { isDesktopShell } from './fileBridge';
 import { getActiveFlatFieldProfile } from './flatFieldStore';
@@ -39,4 +41,20 @@ export async function decodeRaw({ path, file, ...source }: RawSource) {
     } satisfies DecodeRequest as DecodeRequest,
     readAgain: async () => (await readRawFile(file, digest)).buffer,
   };
+}
+
+/** Reads a RAW into the worker, once there is room for its full pixels. */
+export async function openRaw(
+  worker: ImageWorkerClient,
+  source: RawSource,
+  { displayScaleFactor, onProgress }: { displayScaleFactor?: number; onProgress?: ProgressReport } = {},
+) {
+  const release = await worker.reserveRaw(source.documentId);
+  try {
+    const { rawResult, decodeRequest, readAgain } = await decodeRaw(source);
+    const request = displayScaleFactor === undefined ? decodeRequest : { ...decodeRequest, displayScaleFactor };
+    return { rawResult, decoded: await worker.decode(request, onProgress, readAgain) };
+  } finally {
+    release();
+  }
 }

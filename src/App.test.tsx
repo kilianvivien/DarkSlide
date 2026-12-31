@@ -112,6 +112,7 @@ const fileBridgeState = vi.hoisted(() => ({
   openInExternalEditor: vi.fn(),
   chooseApplicationPath: vi.fn(),
   confirmDiscard: vi.fn(),
+  downloadSettingsFile: vi.fn(),
   confirmFilmBaseReanalysis: vi.fn(),
   confirmReplacePresetLibrary: vi.fn(),
   confirmRestoreSidecar: vi.fn(),
@@ -541,6 +542,10 @@ vi.mock('./utils/imageWorkerClient', () => ({
       return false;
     }
 
+    async reserveRaw() {
+      return () => undefined;
+    }
+
     trimResidentDocuments(...args: Parameters<typeof workerState.trimResidentDocuments>) {
       return workerState.trimResidentDocuments(...args);
     }
@@ -591,6 +596,7 @@ vi.mock('./utils/fileBridge', () => ({
   openInExternalEditor: fileBridgeState.openInExternalEditor,
   chooseApplicationPath: fileBridgeState.chooseApplicationPath,
   confirmDiscard: fileBridgeState.confirmDiscard,
+  downloadSettingsFile: fileBridgeState.downloadSettingsFile,
   confirmFilmBaseReanalysis: fileBridgeState.confirmFilmBaseReanalysis,
   confirmReplacePresetLibrary: fileBridgeState.confirmReplacePresetLibrary,
   confirmRestoreSidecar: fileBridgeState.confirmRestoreSidecar,
@@ -1420,6 +1426,28 @@ describe('App import and preview pipeline', () => {
     expect(request.nativeRawPath).toBeUndefined();
     await readAgain();
     expect(rawReaderState.readRawFile).toHaveBeenLastCalledWith(file, 'abc');
+  });
+
+  it('offers a settings file before an edited frame closes in the browser', async () => {
+    const press = async (name: string | RegExp) => { await act(async () => { fireEvent.click(screen.getAllByRole('button', { name })[0]); await flushMicrotasks(); }); };
+    workerState.decode.mockImplementation(async () => createDecodedImage(300, 200));
+    render(<App />);
+    await uploadFile(createFile('scan.tiff', 'image/tiff'));
+    await press('Set Manual WB');
+    await press('Close scan-300x200.tiff');
+    expect(screen.getByRole('dialog', { name: 'Close scan-300x200.tiff and lose its edits?' })).toBeInTheDocument();
+    await press('Cancel');
+    expect(screen.getByTestId('sidebar')).toBeInTheDocument();
+    expect(fileBridgeState.downloadSettingsFile).not.toHaveBeenCalled();
+
+    await press('Close scan-300x200.tiff');
+    await press('Save Settings and Close');
+    expect(screen.queryByTestId('sidebar')).toBeNull();
+    const [json, name] = fileBridgeState.downloadSettingsFile.mock.calls[0] as unknown as [string, string];
+    expect(name).toBe('scan-300x200.tiff');
+    const { parseSidecar } = await import('./utils/sidecarSettings');
+    expect(parseSidecar(json)?.settings).toMatchObject({ temperature: 41, tint: -27 });
+    expect(fileBridgeState.confirmDiscard).not.toHaveBeenCalled();
   });
 
   it('says why the browser cannot read a RAW', async () => {

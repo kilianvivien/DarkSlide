@@ -18,6 +18,7 @@
     "bench:export": "node evaluation/bench/export.mjs",
     "bench:golden": "node evaluation/bench/golden.mjs",
     "bench:browser": "node evaluation/bench/browser.mjs",
+    "bench:roll": "node evaluation/bench/roll.mjs",
     "bench:analysis": "node evaluation/bench/analysis.mjs",
     "evaluate:color": "node scripts/color-accuracy.mjs",
     "tauri": "tauri",

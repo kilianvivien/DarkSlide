@@ -150,12 +150,14 @@ export async function* runBatch(
   try {
     for (const entry of references.slice(1)) {
       if (cancelToken.cancelled) break;
+      const release = await workerClient.reserveRaw(entry.id);
       try {
         await decodeBatchFile(workerClient, entry);
       } catch {
         // A missing file still gets its own normal error and retry below.
       } finally {
         await workerClient.disposeDocument(entry.id, { keepBatchTrace: true }).catch(() => undefined);
+        release();
       }
     }
 
@@ -168,7 +170,10 @@ export async function* runBatch(
       yield { type: 'start', entryId: entry.id };
       yield { type: 'progress', entryId: entry.id, progress: 0.1 };
 
+      // Awake from the first read to the finished file, so it is read once.
+      let release = () => {};
       try {
+        if (entry.kind === 'file') release = await workerClient.reserveRaw(entry.id);
         const documentId = entry.kind === 'open-tab' ? (entry.documentId ?? entry.id) : entry.id;
         let sourceMetadata = entry.sourceMetadata;
 
@@ -339,6 +344,7 @@ export async function* runBatch(
             // Ignore cleanup races.
           }
         }
+        release();
       }
     }
   } finally {

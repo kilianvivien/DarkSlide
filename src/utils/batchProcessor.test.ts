@@ -302,6 +302,7 @@ describe('runBatch auto-analysis', () => {
     const sharedSettings = createDefaultSettings();
     const profile = FILM_PROFILES.find((candidate) => candidate.id === 'generic-color') ?? FILM_PROFILES[0];
     const workerClient = {
+      reserveRaw: vi.fn(async () => () => undefined),
       decode: vi.fn(async () => ({
         metadata: createSourceMetadata('decoded-1'),
         estimatedFlare: [0, 0, 0] as [number, number, number],
@@ -490,6 +491,7 @@ describe('runBatch auto-crop and file entries', () => {
       return file;
     };
     const workerClient = {
+      reserveRaw: vi.fn(async () => () => undefined),
       decode: vi.fn(async (payload: { fileName: string; size: number }) => {
         order.push(`decode:${payload.fileName}`);
         return { metadata: createSourceMetadata(payload.fileName), estimatedFlare: null };
@@ -600,6 +602,7 @@ it('compares file traces from the first export and releases them if the batch st
   const traces = new Set<string>();
   const cancel = { cancelled: false };
   const worker = {
+    reserveRaw: vi.fn(async () => () => undefined),
     decode: vi.fn(async ({ documentId }) => ({ metadata: createSourceMetadata(documentId) })),
     disposeDocument: vi.fn(async (id, opts) => {
       if (opts?.keepBatchTrace) traces.add(id);

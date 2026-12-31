@@ -22,6 +22,7 @@ import { useRollMatching } from './hooks/useRollMatching';
 import { useRolls } from './hooks/useRolls';
 import { useSavedEdits } from './hooks/useSavedEdits';
 import { useSessionRecovery } from './hooks/useSessionRecovery';
+import { CloseEditedModal, type CloseEditedChoice } from './components/CloseEditedModal';
 import { MissingScansModal } from './components/MissingScansModal';
 import { isUpdateOffered, updateDownloadPercent, useAutoUpdate } from './hooks/useAutoUpdate';
 import { appendDiagnostic } from './utils/diagnostics';
@@ -40,7 +41,7 @@ import { createPresetBackupFile, validatePresetBackupFile } from './utils/preset
 import { computeViewportFitScale, CROP_OVERLAY_HANDLE_SAFE_PADDING, isFullFrameFreeCrop, resolveRenderTargetSelection } from './utils/previewLayout';
 import { syncRecentFilesToMenu } from './utils/recentFilesStore';
 import { BlockingOverlayState, createDocumentColorManagement, formatError, getCanvas2dContext, getErrorCode, getPresetTags, getResolvedInputProfileId, isIgnorableRenderError, isRawFile, isSupportedFile, normalizePreviewImageData, QueuedPreviewRender, SuggestionNoticeState, TransientNoticeState } from './utils/appHelpers';
-import { loadMaxResidentDocs, MaxResidentDocs } from './utils/residentDocsStore';
+import { loadMaxOpenRaws, loadMaxResidentDocs, MaxResidentDocs } from './utils/residentDocsStore';
 import { createFromCurrentSettings, loadQuickExportPresets, saveQuickExportPresets } from './utils/quickExportStore';
 import { usesColorChannelPipeline } from './utils/pipelineIntent';
 import { refitTone, resolveDocumentProfile, resolveProfileApplication, switchConversion } from './utils/presetRecipe';
@@ -152,6 +153,14 @@ export default function App() {
   const [quickExportPresets, setQuickExportPresets] = useState(() => loadQuickExportPresets());
   const [isAdjustingCrop, setIsAdjustingCrop] = useState(false);
   const [isRenderIndicatorVisible, setIsRenderIndicatorVisible] = useState(false);
+  const [maxOpenRaws] = useState(loadMaxOpenRaws);
+  const [closeQuestion, setCloseQuestion] = useState<{ name: string; answer: (choice: CloseEditedChoice) => void } | null>(null);
+  const askBeforeClosing = useCallback((name: string) => new Promise<CloseEditedChoice>((resolve) => {
+    setCloseQuestion((previous) => {
+      previous?.answer('cancel');
+      return { name, answer: resolve };
+    });
+  }), []);
   const [blockingOverlay, setBlockingOverlay] = useState<BlockingOverlayState | null>(null);
   const [suggestionNotice, setSuggestionNotice] = useState<SuggestionNoticeState | null>(null);
   const [transientNotice, setTransientNotice] = useState<TransientNoticeState | null>(null);
@@ -1921,6 +1930,7 @@ export default function App() {
   const {
     importFile,
     importFiles,
+    importQueue,
     handleSettingsChange,
     handleLabStyleChange,
     handleSidebarTabChange,
@@ -2066,6 +2076,8 @@ export default function App() {
     onFramesOpened: matchOpenedFrames,
     invalidatePreview,
     keepEdit,
+    askBeforeClosing,
+    maxOpenRaws,
   });
 
   const sessionRecovery = useSessionRecovery({ tabs, activeTabId, setActiveTabId, importFile, formatError: formatFullError });
@@ -3199,6 +3211,7 @@ export default function App() {
       filmstripSelectedIds={filmstripSelection.ids}
       filmstripThumbnails={filmstripThumbnails}
       isFilmstripBusy={isRunningSelectionAction}
+      importQueue={importQueue}
       onFilmstripFrameClick={handleFilmstripFrameClick}
       onClearFilmstripSelection={handleClearFilmstripSelection}
       onSyncSettingsToFrames={handleSyncSettingsToFrames}
@@ -3330,6 +3343,13 @@ export default function App() {
       )}
 
 
+      <CloseEditedModal
+        name={closeQuestion?.name ?? null}
+        onChoose={(choice) => {
+          closeQuestion?.answer(choice);
+          setCloseQuestion(null);
+        }}
+      />
       <MissingScansModal
         frames={sessionRecovery.missing?.frames ?? []}
         onLocate={() => void sessionRecovery.locateMissing().catch((error: unknown) => setError(formatError(error)))}

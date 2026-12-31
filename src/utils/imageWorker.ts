@@ -164,6 +164,33 @@ interface StoredDocument {
 const scanTraces = new Map<string, ScanTrace>();
 const batchTraces = new Map<string, ScanTrace>();
 
+// The small pictures and the analysis of frames whose pixels were freed: enough
+// for a contact sheet, at a few MB each.
+const SLEEPING_PREVIEW_MAX = 1024;
+const sleepingDocuments = new Map<string, StoredDocument>();
+
+function forgetSleeping(documentId: string) {
+  sleepingDocuments.get(documentId)?.previews.forEach((preview) => releaseCanvas(preview.canvas));
+  sleepingDocuments.delete(documentId);
+}
+
+/** Moves the small pictures out of a document that is about to be freed. */
+function keepSmallPreviews(documentId: string, document: StoredDocument) {
+  const isSmall = (preview: StoredPreview) => (
+    preview.canvas !== document.sourceCanvas && !preview.fitted && preview.level.maxDimension <= SLEEPING_PREVIEW_MAX
+  );
+  const small = document.previews.filter(isSmall);
+  if (small.length === 0) return;
+  sleepingDocuments.set(documentId, {
+    ...document, sourceCanvas: undefined, highDepthSource: undefined, previews: small, rotationCache: new Map(), cropCache: new Map(),
+  });
+  document.previews = document.previews.filter((preview) => !isSmall(preview));
+}
+
+function getDocumentOrSleeping(documentId: string) {
+  return documents.has(documentId) ? getStoredDocument(documentId) : sleepingDocuments.get(documentId) ?? getStoredDocument(documentId);
+}
+
 function requireCanvas(document: StoredDocument) {
   if (!document.sourceCanvas) throw new Error('The original scan is held by the desktop engine.');
   return document.sourceCanvas;
@@ -1066,6 +1093,10 @@ function estimateMemoryBytes() {
     total += job.width * job.height * 4;
   }
 
+  for (const document of sleepingDocuments.values()) {
+    for (const { canvas } of document.previews) total += canvas.width * canvas.height * 4;
+  }
+
   if (rotateCanvas) total += rotateCanvas.width * rotateCanvas.height * 4;
   if (outputCanvas) total += outputCanvas.width * outputCanvas.height * 4;
 
@@ -1101,6 +1132,7 @@ function handleDispose(documentId: string, asleep = false, keepBatchTrace = fals
   if (keepBatchTrace && trace) batchTraces.set(documentId, trace);
   if (!keepBatchTrace && !asleep) batchTraces.delete(documentId);
   if (!asleep) scanTraces.delete(documentId);
+  forgetSleeping(documentId);
   const document = documents.get(documentId);
   if (!document) {
     return { disposed: true } as const;
@@ -1122,6 +1154,7 @@ function handleDispose(documentId: string, asleep = false, keepBatchTrace = fals
   }
 
   documents.delete(documentId);
+  if (asleep) keepSmallPreviews(documentId, document);
 
   for (const preview of document.previews) {
     if (preview.canvas !== document.sourceCanvas) {
@@ -1651,6 +1684,7 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
       ...(highDepthSource || nativeOnly ? { sourceBitDepth: 16 as const } : {}),
     };
 
+    forgetSleeping(payload.documentId);
     documents.set(payload.documentId, {
       metadata,
       sourceCanvas: canvas,
@@ -1769,6 +1803,7 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
     ...((unsupportedColorProfileName ?? declaredUnsupportedColorProfileName) ? { unsupportedColorProfileName: unsupportedColorProfileName ?? declaredUnsupportedColorProfileName } : {}),
   };
 
+  forgetSleeping(payload.documentId);
   documents.set(payload.documentId, {
     metadata,
     sourceCanvas: decodedCanvas,
@@ -2268,7 +2303,7 @@ function handleReestimateFilmBase(payload: ReestimateFilmBaseRequest): Reestimat
 }
 
 function handleApplyFilmBaseEstimate(payload: ApplyFilmBaseEstimateRequest): ReestimateFilmBaseResult {
-  const document = getStoredDocument(payload.documentId);
+  const document = getDocumentOrSleeping(payload.documentId);
   document.estimatedFilmBase = payload.estimatedFilmBase;
   document.estimatedFilmBaseSample = payload.estimatedFilmBase.sample;
   document.estimatedDensityBalance = payload.estimatedDensityBalance;
@@ -2499,7 +2534,10 @@ async function handleExport(payload: ExportRequest, report: ProgressReport) {
 /** One frame of the sheet. Separate requests let a roll load frame by frame. */
 function handleContactSheetCell(payload: ContactSheetCellRequest): ContactSheetCellResult {
   const { documentId, cellMaxDimension, outputProfileId, settings, profile, colorManagement } = payload;
-  const document = getStoredDocument(documentId);
+  const document = getDocumentOrSleeping(documentId);
+  if (!documents.has(documentId) && document.previews.every((preview) => preview.level.maxDimension < cellMaxDimension)) {
+    throw new Error('The image document is no longer available.');
+  }
   const level = selectPreviewLevel(
     document.previews.map((preview) => preview.level),
     cellMaxDimension,
