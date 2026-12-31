@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use darkslide_image_kernels::repair::{Mark, Repair, Shape};
-use darkslide_image_kernels::spatial::Spatial;
-use darkslide_image_kernels::{flat_field as flat_field_rows, quarter_turn, transform, Conversion};
+use darkslide_core::repair::{Mark, Repair, Shape};
+use darkslide_core::spatial::Spatial;
+use darkslide_core::{flat_field as flat_field_rows, quarter_turn, transform, Conversion};
 use flate2::{Compress, Compression, FlushCompress, Status};
 use rayon::prelude::*;
 use serde::Deserialize;

@@ -140,7 +140,7 @@ export function setImageKernels(value: ImageKernels | null) { kernels = value; }
 export function loadImageKernels() {
   loading ??= (async () => {
     try {
-      const response = await fetch(new URL('./wasm/image_kernels.wasm', import.meta.url));
+      const response = await fetch(new URL('./wasm/darkslide_core.wasm', import.meta.url));
       if (!response.ok) return null;
       const { instance } = await WebAssembly.instantiate(await response.arrayBuffer());
       kernels = new ImageKernels(instance);

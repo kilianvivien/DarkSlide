@@ -106,7 +106,7 @@ try {
       resolveId(id, importer) { return id.startsWith('../../src/') ? this.resolve(`${checkout}/${id.slice(6)}`, importer, { skipSelf: true }) : null; },
     }] : [],
   });
-  const measure = (...args) => run(process.execPath, [`${temporary}/golden.js`, args[0], `${source}src/utils/wasm/image_kernels.wasm`, ...args.slice(1)]);
+  const measure = (...args) => run(process.execPath, [`${temporary}/golden.js`, args[0], `${source}src/utils/wasm/${refresh ? 'image_kernels' : 'darkslide_core'}.wasm`, ...args.slice(1)]);
 
   const sets = `${temporary}/public.json`;
   const publicRun = measure('public', sets, fileURLToPath(new URL('gpu-samples.rgba', import.meta.url))).then(() => {
@@ -125,7 +125,7 @@ try {
     mkdirSync(golden, { recursive: true });
     mkdirSync(`${bench}/cache/roll`, { recursive: true });
 
-    const target = refresh ? `${bench}/cache/golden-target` : `${root}src-tauri/target`;
+    const target = refresh ? `${bench}/cache/golden-target` : `${root}target`;
     if (decode || items.some((item) => !existsSync(item.cache))) {
       execFileSync('cargo', ['build', '--quiet', '--locked', '--release', '--manifest-path', `${source}src-tauri/Cargo.toml`, '--example', 'raw_performance'],
         { stdio: 'inherit', env: { ...process.env, CARGO_TARGET_DIR: target } });

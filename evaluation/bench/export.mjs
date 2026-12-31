@@ -25,7 +25,7 @@ try {
   await Promise.all(Array.from({ length: PARALLEL }, async () => {
     for (let id = queue.shift(); id; id = queue.shift()) {
       try {
-        const { stdout } = await run(process.execPath, [join(outDir, 'export.js'), `${root}src/utils/wasm/image_kernels.wasm`, `${cache}/${id}.rawipc`, join(outDir, id), `${root}src-tauri/target/release/examples/export_job`], { maxBuffer: 1 << 26 });
+        const { stdout } = await run(process.execPath, [join(outDir, 'export.js'), `${root}src/utils/wasm/darkslide_core.wasm`, `${cache}/${id}.rawipc`, join(outDir, id), `${root}target/release/examples/export_job`], { maxBuffer: 1 << 26 });
         process.stdout.write(stdout);
       } catch (error) { failed += 1; console.error(`${id}: ${error.stdout ?? ''}${error.stderr || error.message}`); }
     }

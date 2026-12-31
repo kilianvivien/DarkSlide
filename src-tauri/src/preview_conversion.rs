@@ -1,6 +1,6 @@
 //! The same RGBA8 boundary as ImageKernels.processBytes. Keeping alpha and
 //! rounding before the spatial filters matters at the edges of a levelled scan.
-use darkslide_image_kernels::Conversion;
+use darkslide_core::Conversion;
 use rayon::prelude::*;
 use serde::Deserialize;
 

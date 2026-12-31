@@ -126,8 +126,6 @@ jobs:
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
 
       - name: Install Linux system dependencies
         if: matrix.os == 'linux'
@@ -177,14 +175,14 @@ jobs:
 
       # After the build, which makes the interface files the crate includes.
       - name: Test the desktop engine
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+        run: cargo test --locked -p darkslide
 
       # ── macOS: upload .dmg to release ─────────────────────────────────────
       - name: Upload macOS artifacts to release
         if: matrix.os == 'macos' && needs.prepare-release.outputs.tag != ''
         shell: bash
         run: |
-          bundle=src-tauri/target/universal-apple-darwin/release/bundle
+          bundle=target/universal-apple-darwin/release/bundle
           files=("$bundle"/dmg/*.dmg)
           # The updater bundle is named DarkSlide.app.tar.gz in every build;
           # version it so a release page never holds two files of one name.
@@ -205,7 +203,7 @@ jobs:
         shell: bash
         run: |
           shopt -s nullglob
-          bundle=src-tauri/target/release/bundle
+          bundle=target/release/bundle
           gh release upload "${{ needs.prepare-release.outputs.tag }}" \
             "$bundle"/deb/*.deb "$bundle"/deb/*.deb.sig \
             "$bundle"/appimage/*.AppImage "$bundle"/appimage/*.AppImage.sig \
@@ -219,7 +217,7 @@ jobs:
         shell: bash
         run: |
           shopt -s nullglob
-          bundle=src-tauri/target/release/bundle
+          bundle=target/release/bundle
           gh release upload "${{ needs.prepare-release.outputs.tag }}" \
             "$bundle"/msi/*.msi "$bundle"/msi/*.msi.sig \
             "$bundle"/nsis/*.exe "$bundle"/nsis/*.exe.sig \
@@ -233,7 +231,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: darkslide-macos
-          path: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          path: target/universal-apple-darwin/release/bundle/dmg/*.dmg
           if-no-files-found: error
 
       - name: Save Linux build artifacts
@@ -242,8 +240,8 @@ jobs:
         with:
           name: darkslide-linux
           path: |
-            src-tauri/target/release/bundle/deb/*.deb
-            src-tauri/target/release/bundle/appimage/*.AppImage
+            target/release/bundle/deb/*.deb
+            target/release/bundle/appimage/*.AppImage
           if-no-files-found: error
 
       - name: Save Windows build artifacts
@@ -252,8 +250,8 @@ jobs:
         with:
           name: darkslide-windows
           path: |
-            src-tauri/target/release/bundle/msi/*.msi
-            src-tauri/target/release/bundle/nsis/*.exe
+            target/release/bundle/msi/*.msi
+            target/release/bundle/nsis/*.exe
           if-no-files-found: error
 
   # Installed copies read releases/latest/download/latest.json. It is written

@@ -34,7 +34,7 @@ try {
   await page.goto('https://bench.invalid/');
   await page.addScriptTag({ content: result[0].output.find(item => item.type === 'chunk').code });
   const report = await page.evaluate(([samples, wasm]) => globalThis.bench.compare(samples, wasm), [
-    readFileSync(fixture).toString('base64'), readFileSync('src/utils/wasm/image_kernels.wasm').toString('base64'),
+    readFileSync(fixture).toString('base64'), readFileSync('src/utils/wasm/darkslide_core.wasm').toString('base64'),
   ]);
   process.stdout.write(JSON.stringify(report) + '\n');
 } finally { await browser.close(); }

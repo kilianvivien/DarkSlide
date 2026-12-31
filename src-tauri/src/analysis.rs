@@ -2,7 +2,7 @@
 //! and every core helps. Only the slow steps are here. The interface sends the
 //! same kind of request as for an export; see `src/utils/nativeAnalysis.ts`.
 
-use darkslide_image_kernels::preview::downscale;
+use darkslide_core::preview::downscale;
 use rayon::prelude::*;
 use serde::Deserialize;
 

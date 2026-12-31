@@ -726,7 +726,7 @@ name = "darkslide"
 version = "1.4.0"
 dependencies = [
  "bytemuck",
- "darkslide-image-kernels",
+ "darkslide-core",
  "flate2",
  "libc",
  "objc2-foundation",
@@ -745,8 +745,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "darkslide-image-kernels"
+name = "darkslide-core"
 version = "0.1.0"
+
+[[package]]
+name = "darkslide-wasm"
+version = "0.1.0"
+dependencies = [
+ "darkslide-core",
+]
 
 [[package]]
 name = "darling"

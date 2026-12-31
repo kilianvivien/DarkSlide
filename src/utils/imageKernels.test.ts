@@ -9,7 +9,7 @@ import { applyFlatField, type FlatFieldProfile } from './flatField';
 
 let kernels: ImageKernels;
 beforeAll(async () => {
-  const { instance } = await WebAssembly.instantiate(await readFile(new URL('./wasm/image_kernels.wasm', import.meta.url)));
+  const { instance } = await WebAssembly.instantiate(await readFile(new URL('./wasm/darkslide_core.wasm', import.meta.url)));
   kernels = new ImageKernels(instance);
 });
 afterEach(() => setImageKernels(null));

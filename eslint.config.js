@@ -12,7 +12,7 @@ export default tseslint.config(
       'dist/**',
       'eslint.config.js',
       'node_modules/**',
-      'src-tauri/target/**',
+      'target/**',
     ],
   },
   js.configs.recommended,
