@@ -1,3 +1,4 @@
+import type { LevelProposal } from '../utils/autoLevel';
 import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -185,6 +186,11 @@ interface SidebarProps {
   cropTab: CropTab;
   onCropTabChange: (tab: CropTab) => void;
   onRedetectFrame?: () => void;
+  levelProposal?: LevelProposal | null;
+  isFindingLevel?: boolean;
+  onFindLevel?: () => void;
+  onApplyLevel?: () => void;
+  onDismissLevel?: () => void;
   onCropDone: () => void;
   onResetCrop: () => void;
   activePointPicker: PointPickerMode | null;
@@ -245,6 +251,11 @@ export const Sidebar = memo(function Sidebar({
   cropTab,
   onCropTabChange,
   onRedetectFrame,
+  levelProposal,
+  isFindingLevel,
+  onFindLevel,
+  onApplyLevel,
+  onDismissLevel,
   onCropDone,
   onResetCrop,
   activePointPicker,
@@ -826,10 +837,10 @@ export const Sidebar = memo(function Sidebar({
                 exit={VERTICAL_PANE_EXIT}
               >
                 <CropPane
-                  crop={settings.crop}
+                  crop={(levelProposal ?? settings).crop}
                   cropSource={cropSource}
                   rotation={settings.rotation}
-                  levelAngle={settings.levelAngle}
+                  levelAngle={(levelProposal ?? settings).levelAngle}
                   imageWidth={cropImageWidth}
                   imageHeight={cropImageHeight}
                   cropTab={cropTab}
@@ -841,6 +852,11 @@ export const Sidebar = memo(function Sidebar({
                   straightenActive={straightenActive}
                   onStraightenActiveChange={onStraightenActiveChange}
                   onRedetectFrame={onRedetectFrame}
+                  levelProposal={levelProposal}
+                  isFindingLevel={isFindingLevel}
+                  onFindLevel={onFindLevel}
+                  onApplyLevel={onApplyLevel}
+                  onDismissLevel={onDismissLevel}
                   onDone={onCropDone}
                   onResetCrop={onResetCrop}
                 />

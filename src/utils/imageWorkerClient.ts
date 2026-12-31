@@ -1,3 +1,4 @@
+import type { Framing, HorizonResult } from './autoLevel';
 import { admitRaw, type AwakeFrame } from './rawAdmission';
 import { beginExportActivity } from './exportActivity';
 import { decodeRawHeader, normalizeRawIpcBuffer } from './rawImport';
@@ -143,6 +144,7 @@ const WORKER_REQUEST_TIMEOUT_MS: Record<WorkerRequest['type'], number> = {
   'apply-film-base-estimate': 10_000,
   'conversion-analysis': 10_000,
   'detect-frame': 10_000,
+  'detect-horizon': 10_000,
   'compute-flare': 10_000,
   'legacy-analysis': 10_000,
   'dust-detect': 10_000,
@@ -2048,6 +2050,14 @@ export class ImageWorkerClient {
     return this.withDocument(documentId, () => this.requestWithDocumentRecovery<DetectedFrame | null>(
       documentId,
       () => this.request<DetectedFrame | null>('detect-frame', { documentId }),
+      true,
+    ));
+  }
+
+  async detectHorizon(documentId: string, framing: Framing) {
+    return this.withDocument(documentId, () => this.requestWithDocumentRecovery<HorizonResult | null>(
+      documentId,
+      () => this.request<HorizonResult | null>('detect-horizon', { documentId, framing }),
       true,
     ));
   }

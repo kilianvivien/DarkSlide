@@ -1,3 +1,4 @@
+import type { LevelProposal } from '../utils/autoLevel';
 import React, { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -246,6 +247,11 @@ type AppShellProps = {
   onSidebarScrollTopChange: (scrollTop: number) => void;
   onCropTabChange: (tab: CropTab) => void;
   onRedetectFrame: () => void;
+  levelProposal: LevelProposal | null;
+  isFindingLevel: boolean;
+  onFindLevel: () => void;
+  onApplyLevel: () => void;
+  onDismissLevel: () => void;
   onCropDone: () => void;
   onResetCrop: () => void;
   onDetectDust: () => void;
@@ -480,6 +486,11 @@ export function AppShell({
   onSidebarScrollTopChange,
   onCropTabChange,
   onRedetectFrame,
+  levelProposal,
+  isFindingLevel,
+  onFindLevel,
+  onApplyLevel,
+  onDismissLevel,
   onCropDone,
   onResetCrop,
   onDetectDust,
@@ -592,9 +603,9 @@ export function AppShell({
     };
   }, [fitScale, logicalPreviewSize.height, logicalPreviewSize.width, panGeometryRef, viewportRef]);
 
-  const overlayCrop = useMemo(() => documentState && withShownFormat(
+  const overlayCrop = useMemo(() => levelProposal?.crop ?? (documentState && withShownFormat(
     documentState.settings.crop, documentState.cropSource, cropImageSize.width, cropImageSize.height, cropTab,
-  ), [cropImageSize.height, cropImageSize.width, cropTab, documentState]);
+  )), [cropImageSize.height, cropImageSize.width, cropTab, documentState, levelProposal]);
   const panTransformStyle = useMemo(() => {
     const viewportWidth = viewportRef.current?.clientWidth ?? 1;
     const viewportHeight = viewportRef.current?.clientHeight ?? 1;
@@ -736,6 +747,11 @@ export function AppShell({
                     cropTab={cropTab}
                     onCropTabChange={onCropTabChange}
                     onRedetectFrame={onRedetectFrame}
+                    levelProposal={levelProposal}
+                    isFindingLevel={isFindingLevel}
+                    onFindLevel={onFindLevel}
+                    onApplyLevel={onApplyLevel}
+                    onDismissLevel={onDismissLevel}
                     onCropDone={onCropDone}
                     onResetCrop={onResetCrop}
                     onDustRemovalChange={onDustRemovalChange}
@@ -1061,7 +1077,7 @@ export function AppShell({
                               crop={overlayCrop ?? documentState.settings.crop}
                               imageWidth={cropImageSize.width}
                               imageHeight={cropImageSize.height}
-                              levelAngle={documentState.settings.levelAngle}
+                              levelAngle={(levelProposal ?? documentState.settings).levelAngle}
                               straightenActive={straightenActive}
                               displayScale={effectiveZoom}
                               onLevelAngleChange={onLevelAngleChange}
@@ -1102,7 +1118,7 @@ export function AppShell({
                       onSetComparisonMode={(mode) => onSetComparisonMode(mode)}
                       onRotateClockwise={() => onSettingsChange({
                         rotation: (documentState.settings.rotation + 90) % 360,
-                        crop: rotateCropClockwise(documentState.settings.crop),
+                        crop: rotateCropClockwise((levelProposal ?? documentState.settings).crop),
                       })}
                       onToggleCrop={onToggleCropOverlay}
                       onZoomToFit={zoomToFit}

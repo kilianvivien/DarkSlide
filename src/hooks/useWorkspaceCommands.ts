@@ -550,10 +550,6 @@ export function useWorkspaceCommands({
     });
   }, [handleSettingsChange]);
 
-  const handleCropOverlayChange = useCallback((crop: ConversionSettings['crop']) => {
-    handleSettingsChange({ crop });
-  }, [handleSettingsChange]);
-
   const handleExportOptionsChange = useCallback((options: Partial<WorkspaceDocument['exportOptions']>) => {
     const normalizedOptions = normalizeExportOptions({
       format: options.format ?? documentState?.exportOptions.format ?? prefsSnapshotRef.current.exportOptions.format,
@@ -1636,7 +1632,6 @@ export function useWorkspaceCommands({
     handleOpenSettingsModal,
     handleCropTabChange,
     handleResetCrop,
-    handleCropOverlayChange,
     handleExportOptionsChange,
     handleColorManagementChange,
     handleNotificationSettingsChange,

@@ -1,3 +1,4 @@
+import { useAutoLevel } from './hooks/useAutoLevel';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Analytics } from '@vercel/analytics/react';
 import { DEFAULT_DUST_REMOVAL, DEFAULT_EXPORT_OPTIONS, DEFAULT_NOTIFICATION_SETTINGS, FILM_PROFILES, getCurrentLabStyleId, LAB_STYLE_PROFILES, LIGHT_SOURCE_PROFILES, resolveLabStyle, resolveDustRemovalSettings, resolveLightSourceIdForProfile } from './constants';
@@ -602,23 +603,20 @@ export default function App() {
       ? getPresetTags(documentState.settings, activeProfile.type, documentState.source.extension)
       : [activeProfile.type]
   ), [activeProfile.type, documentState]);
-  const cropImageSize = useMemo(() => {
-    if (!documentState) {
-      return { width: 1, height: 1 };
-    }
-
-    return getTransformedDimensions(
-      documentState.source.width,
-      documentState.source.height,
-      documentState.settings.rotation + documentState.settings.levelAngle,
-    );
-  }, [documentState]);
+  const { proposal: levelProposal, isFinding: isFindingLevel, find: findLevel, dismiss: dismissLevel, remember: rememberLevel } = useAutoLevel({
+    documentState, cropTab, isVisible: isCropOverlayVisible, workerClientRef,
+  });
+  const shownRotation = documentState ? documentState.settings.rotation + (levelProposal ?? documentState.settings).levelAngle : 0;
+  const cropImageSize = useMemo(() => (documentState
+    ? getTransformedDimensions(documentState.source.width, documentState.source.height, shownRotation)
+    : { width: 1, height: 1 }), [documentState, shownRotation]);
   const displaySettings = useMemo(() => {
     if (!documentState) return null;
     if (!isCropOverlayVisible) return documentState.settings;
 
     return {
       ...documentState.settings,
+      levelAngle: (levelProposal ?? documentState.settings).levelAngle,
       crop: {
         ...documentState.settings.crop,
         x: 0,
@@ -627,7 +625,7 @@ export default function App() {
         height: 1,
       },
     };
-  }, [documentState, isCropOverlayVisible]);
+  }, [documentState, isCropOverlayVisible, levelProposal]);
   const displayAngle = displaySettings ? displaySettings.rotation + displaySettings.levelAngle : 0;
   const {
     zoom, pan,
@@ -1944,7 +1942,6 @@ export default function App() {
     handleOpenSettingsModal,
     handleCropTabChange,
     handleResetCrop,
-    handleCropOverlayChange,
     handleExportOptionsChange,
     handleColorManagementChange,
     handleNotificationSettingsChange,
@@ -2089,9 +2086,41 @@ export default function App() {
   const sessionRecovery = useSessionRecovery({ tabs, activeTabId, setActiveTabId, importFile, formatError: formatFullError });
   const flushSession = sessionRecovery.flush;
 
+  // Any change to the crop or the level goes on from what is on screen, so it
+  // also accepts a proposed level.
+  const handleFramingChange = useCallback((changes: Partial<ConversionSettings>) => {
+    const isFraming = changes.crop !== undefined || changes.rotation !== undefined || changes.levelAngle !== undefined;
+    handleSettingsChange(levelProposal && isFraming
+      ? { levelAngle: levelProposal.levelAngle, crop: levelProposal.crop, ...changes }
+      : changes);
+  }, [handleSettingsChange, levelProposal]);
+
+  const handleShownCropChange = useCallback((crop: ConversionSettings['crop']) => handleFramingChange({ crop }), [handleFramingChange]);
+
   const handleOverlayLevelAngleChange = useCallback((levelAngle: number) => {
-    handleSettingsChange({ levelAngle });
-  }, [handleSettingsChange]);
+    handleFramingChange({ levelAngle });
+  }, [handleFramingChange]);
+
+  const handleApplyLevel = useCallback(() => {
+    if (!levelProposal) return;
+    rememberLevel();
+    handleSettingsChange({ levelAngle: levelProposal.levelAngle, crop: levelProposal.crop });
+  }, [handleSettingsChange, levelProposal, rememberLevel]);
+
+  const handleFindLevel = useCallback(async () => {
+    try {
+      const outcome = await findLevel();
+      if (outcome === 'level') showTransientNotice('This picture is level already.');
+      if (outcome === 'unclear') showTransientNotice('No clear horizon or straight edge found. Draw a line to level the picture.');
+    } catch (error) {
+      setError(formatError(error));
+    }
+  }, [findLevel, showTransientNotice]);
+
+  const handleCropToolsDone = useCallback(() => {
+    handleApplyLevel();
+    handleCropDone();
+  }, [handleApplyLevel, handleCropDone]);
 
   // Browser DataTransfer does not reliably expose native paths in Tauri v2,
   // while RAW decoding requires one. Listen to the desktop webview's native
@@ -2687,13 +2716,13 @@ export default function App() {
   const handleToggleCropOverlay = useCallback(() => {
     setDustBrushActive(false);
     if (isCropOverlayVisible) {
-      if (sidebarTab === 'crop') handleCropDone();
+      if (sidebarTab === 'crop') handleCropToolsDone();
       else setIsCropOverlayVisible(false);
       return;
     }
     if (!isLeftPaneOpen) handleToggleLeftPane();
     handleSidebarTabChange('crop');
-  }, [handleCropDone, handleSidebarTabChange, handleToggleLeftPane, isCropOverlayVisible, isLeftPaneOpen, sidebarTab]);
+  }, [handleCropToolsDone, handleSidebarTabChange, handleToggleLeftPane, isCropOverlayVisible, isLeftPaneOpen, sidebarTab]);
 
   const handleToggleProfilesTool = useCallback(() => {
     handleSelectTool('profiles');
@@ -3280,7 +3309,7 @@ export default function App() {
       onUndoRollMatch={undoRollMatch}
       onRemoveFromRoll={handleRemoveFromRoll}
       onOpenRollInfo={handleOpenRollInfo}
-      onSettingsChange={handleSettingsChange}
+      onSettingsChange={handleFramingChange}
       onDustRemovalChange={handleDustRemovalChange}
       defaultExportOptions={defaultExportOptions}
       onExportOptionsChange={wrappedHandleExportOptionsChange}
@@ -3302,7 +3331,12 @@ export default function App() {
       onSidebarScrollTopChange={handleSidebarScrollTopChange}
       onCropTabChange={handleCropTabChange}
       onRedetectFrame={handleRedetectFrame}
-      onCropDone={handleCropDone}
+      onCropDone={handleCropToolsDone}
+      levelProposal={levelProposal}
+      isFindingLevel={isFindingLevel}
+      onFindLevel={handleFindLevel}
+      onApplyLevel={handleApplyLevel}
+      onDismissLevel={dismissLevel}
       onResetCrop={handleResetCrop}
       onDetectDust={handleDetectDust}
       onReviewDust={(inspect = false) => documentState && setDustReview({ documentId: documentState.id, inspect })}
@@ -3357,7 +3391,7 @@ export default function App() {
       onEndPan={handlePanEnd}
       onCropInteractionStart={handleCropInteractionStart}
       onCropInteractionEnd={handleCropInteractionEnd}
-      onCropOverlayChange={handleCropOverlayChange}
+      onCropOverlayChange={handleShownCropChange}
       onDustOverlayChange={handleDustOverlayChange}
       onDropFile={handleDrop}
       onTitleBarMouseDown={handleTitleBarMouseDown}

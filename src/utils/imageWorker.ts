@@ -82,6 +82,7 @@ import { convertImageDataColorProfile, getColorProfileIdFromName, parseInputIccP
 import { extractExifMetadata, extractRasterColorProfile } from './imageMetadata';
 import { type DustScanOptions, type DustSource, findDust, getDustRequest } from './dustSearch';
 import { findScannerDust, type ScanTrace, traceScan } from './scannerDust';
+import { getPictureArea, type HorizonResult } from './autoLevel';
 import { findFilmFrame } from './filmFrame';
 import { detectFrame } from './frameDetection';
 import { getPreviewSize, getReducedPreviewSizes } from './previewLevels';
@@ -110,6 +111,7 @@ import {
   ContactSheetCellRequest,
   ContactSheetCellResult,
   ContactSheetLayoutRequest,
+  DetectHorizonPayload,
   LegacyAnalysisPayload,
   WorkerMessage,
   WorkerProgress,
@@ -1206,6 +1208,11 @@ function handleDetectFrame(documentId: string) {
   }
   const preview = readAnalysisPreview(documentId);
   return detectFrame(preview.data, preview.width, preview.height);
+}
+
+function handleDetectHorizon({ documentId, framing }: DetectHorizonPayload) {
+  const { data, width, height } = readAnalysisPreview(documentId, 2048);
+  return requireImageKernels().ask({ ask: 'horizon', width, height, area: getPictureArea(framing, width, height) }, data) as HorizonResult | null;
 }
 
 function handleComputeFlare(documentId: string) {
@@ -2438,6 +2445,9 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
         return;
       case 'detect-frame':
         reply(request, handleDetectFrame(request.payload.documentId));
+        return;
+      case 'detect-horizon':
+        reply(request, handleDetectHorizon(request.payload));
         return;
       case 'compute-flare':
         reply(request, handleComputeFlare(request.payload.documentId));

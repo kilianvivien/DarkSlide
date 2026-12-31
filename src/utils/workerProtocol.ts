@@ -1,3 +1,4 @@
+import type { Framing, HorizonResult } from './autoLevel';
 import type { EncodedExport } from './exportEncoder';
 import type { NativeDustPlan } from './nativeAnalysis';
 import type { NativeExportPlan } from './nativeExport';
@@ -81,6 +82,12 @@ export interface DetectFramePayload {
   documentId: string;
 }
 
+export interface DetectHorizonPayload {
+  documentId: string;
+  /** Only what is inside the crop is looked at. */
+  framing: Framing;
+}
+
 export interface LegacyAnalysisPayload {
   documentId: string;
   // For a RAW, the file as 1.3 decoded it.
@@ -110,6 +117,7 @@ export type WorkerRequest =
   | { type: 'apply-film-base-estimate'; payload: ApplyFilmBaseEstimateRequest }
   | { type: 'conversion-analysis'; payload: ConversionAnalysisRequest }
   | { type: 'detect-frame'; payload: DetectFramePayload }
+  | { type: 'detect-horizon'; payload: DetectHorizonPayload }
   | { type: 'compute-flare'; payload: ComputeFlarePayload }
   | { type: 'legacy-analysis'; payload: LegacyAnalysisPayload }
   | { type: 'dust-detect'; payload: DustDetectRequest }
@@ -125,6 +133,7 @@ export type WorkerRequest =
   | { type: 'evict-previews'; payload: EvictPreviewsPayload };
 
 export type WorkerSuccessPayload =
+  | HorizonResult
   | DecodedImage
   | RenderResult
   | AutoAnalyzeResult

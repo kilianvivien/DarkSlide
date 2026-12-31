@@ -10,6 +10,7 @@ pub mod dust_search;
 pub mod film_base;
 pub mod films;
 pub mod frame;
+pub mod horizon;
 mod math;
 pub mod measure;
 mod parallel;

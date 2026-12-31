@@ -28,6 +28,7 @@ const workerState = vi.hoisted(() => ({
   decode: vi.fn(),
   detectDust: vi.fn(),
   detectFrame: vi.fn(),
+  detectHorizon: vi.fn(),
   render: vi.fn(),
   autoAnalyze: vi.fn(),
   export: vi.fn(),
@@ -197,8 +198,16 @@ vi.mock('./components/Sidebar', () => ({
     onSetPointPicker,
     onRedetectFrame,
     activeTab,
+    levelProposal,
+    onFindLevel,
+    onApplyLevel,
+    onDismissLevel,
   }: {
     activeTab?: string;
+    levelProposal?: { levelAngle: number } | null;
+    onFindLevel?: () => void;
+    onApplyLevel?: () => void;
+    onDismissLevel?: () => void;
     exportOptions: { filenameBase: string };
     lightSourceId?: string | null;
     onInteractionStart?: () => void;
@@ -223,6 +232,10 @@ vi.mock('./components/Sidebar', () => ({
 
     return (
       <div data-testid="sidebar" data-tool={activeTab}>
+        <button type="button" onClick={onFindLevel}>Find Level</button>
+        <button type="button" onClick={onApplyLevel}>Apply Level</button>
+        <button type="button" onClick={onDismissLevel}>Dismiss Level</button>
+        <div>Proposed Level: {levelProposal?.levelAngle ?? 'none'}</div>
         <input
           aria-label="Filename"
           value={exportOptions.filenameBase}
@@ -497,6 +510,10 @@ vi.mock('./utils/imageWorkerClient', () => ({
 
     detectFrame(...args: Parameters<typeof workerState.detectFrame>) {
       return workerState.detectFrame(...args);
+    }
+
+    detectHorizon(...args: unknown[]) {
+      return workerState.detectHorizon(...args);
     }
 
     render(...args: Parameters<typeof workerState.render>) {
@@ -776,6 +793,7 @@ describe('App import and preview pipeline', () => {
     workerState.decode.mockReset();
     workerState.detectDust.mockReset();
     workerState.detectFrame.mockReset();
+    workerState.detectHorizon.mockReset();
     workerState.render.mockReset();
     workerState.autoAnalyze.mockReset();
     workerState.export.mockReset();
@@ -1701,6 +1719,42 @@ describe('App import and preview pipeline', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Hide crop overlay' }));
     expect(screen.getByTestId('sidebar')).toHaveAttribute('data-tool', 'adjust');
     expect(screen.getByRole('button', { name: 'Show crop overlay' })).toBeInTheDocument();
+  });
+
+  it('shows a proposed level before it changes anything, and applies it as one step', async () => {
+    workerState.decode.mockResolvedValue(createDecodedImage(300, 200));
+    workerState.detectHorizon.mockResolvedValue({ tilt: 2, strength: 0.6 });
+    render(<App />);
+    await uploadFile(createFile('scan.tiff', 'image/tiff'));
+    const settle = async () => { await flushMicrotasks(); await act(async () => { vi.runAllTimers(); }); await flushMicrotasks(); };
+    await settle();
+    const rendered = () => (workerState.render.mock.calls.at(-1)?.[0] as { settings: { levelAngle: number; crop: { width: number } } }).settings;
+    const press = async (name: string) => { await act(async () => { fireEvent.click(screen.getByRole('button', { name })); }); await settle(); };
+    await press('Show crop overlay');
+
+    await press('Find Level');
+    expect(screen.getByText('Proposed Level: -2')).toBeInTheDocument();
+    expect(rendered().levelAngle).toBe(-2);
+    await press('Dismiss Level');
+    expect(screen.getByText('Proposed Level: none')).toBeInTheDocument();
+    expect(rendered().levelAngle).toBe(0);
+
+    await press('Find Level');
+    await press('Apply Level');
+    await press('Hide crop overlay');
+    const applied = rendered();
+    expect(applied.levelAngle).toBe(-2);
+    expect(applied.crop.width).toBeLessThan(1);
+
+    // Again: level already, and the search used the crop from before.
+    await press('Show crop overlay');
+    await press('Find Level');
+    expect(screen.getByText('Proposed Level: none')).toBeInTheDocument();
+    expect(workerState.detectHorizon.mock.calls.at(-1)?.[1]).toMatchObject({ levelAngle: 0, crop: { width: 1 } });
+
+    await act(async () => { fireEvent.keyDown(window, { key: 'z', ctrlKey: true, metaKey: true }); });
+    await press('Hide crop overlay');
+    expect(rendered()).toMatchObject({ levelAngle: 0, crop: { width: 1 } });
   });
 
   it('keeps the RAW import result available as a profile after switching away', async () => {

@@ -237,4 +237,17 @@ describe('CropPane', () => {
 
     expect(screen.getByRole('button', { name: /^free/i })).toHaveClass('bg-zinc-100');
   });
+
+  it('shows the proposed level and leaves the choice', () => {
+    const onApplyLevel = vi.fn();
+    const onDismissLevel = vi.fn();
+    const onFindLevel = vi.fn();
+    const { crop } = createDefaultSettings();
+    renderCropPane({ onFindLevel, onApplyLevel, onDismissLevel, levelProposal: { levelAngle: -1.9, crop } });
+    expect(screen.getByRole('status')).toHaveTextContent('Level to -1.9°?');
+    fireEvent.click(screen.getByRole('button', { name: 'Level automatically' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Apply level' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect([onFindLevel, onApplyLevel, onDismissLevel].map((call) => call.mock.calls.length)).toEqual([1, 1, 1]);
+  });
 });
