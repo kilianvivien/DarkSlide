@@ -2893,6 +2893,52 @@ describe('App import and preview pipeline', () => {
     expect(screen.queryByRole('button', { name: 'Convert to B&W' })).not.toBeInTheDocument();
   });
 
+  it('offers to convert the whole roll to black and white, one undo step per frame', async () => {
+    localStorage.setItem('darkslide_rolls_v2', JSON.stringify({ version: 2, rolls: [{
+      id: 'roll', name: 'Scans', directory: '/scans', profileId: 'generic-color', filmStock: null, date: null, notes: '', createdAt: 1, filmBaseSample: null,
+    }] }));
+    fileBridgeState.isDesktopShell.mockReturnValue(true);
+    workerState.decode.mockResolvedValue(createDecodedImage(300, 200));
+    workerState.render.mockImplementation(async (payload: { documentId: string; revision: number; targetMaxDimension: number }) => {
+      const result = createRenderResult(payload.documentId, payload.revision, payload.targetMaxDimension, payload.targetMaxDimension);
+      result.imageData = createRenderImageData(payload.targetMaxDimension, payload.targetMaxDimension, (x, y) => {
+        const base = 52 + ((x + y) % 96);
+        return [base, base + 2, base + 4];
+      });
+      return result;
+    });
+    const settle = async () => {
+      await flushMicrotasks();
+      await act(async () => { vi.runOnlyPendingTimers(); });
+      await flushMicrotasks();
+    };
+    const open = async (name: string, button: () => HTMLElement) => {
+      fileBridgeState.openImageFile.mockResolvedValue({ file: createFile(name, 'image/tiff'), path: `/scans/${name}`, size: 12 });
+      await act(async () => { fireEvent.click(button()); });
+      await settle();
+    };
+    render(<App />);
+    await open('one.tiff', () => screen.getByText('Select Files'));
+    expect(screen.queryByRole('button', { name: /Whole roll/ })).not.toBeInTheDocument();
+    fileBridgeState.openImageFile.mockResolvedValue({ file: createFile('two.tiff', 'image/tiff'), path: '/scans/two.tiff', size: 12 });
+    await act(async () => { fireEvent.keyDown(window, { key: 'o', metaKey: true }); });
+    await settle();
+
+    const latest = () => workerState.render.mock.calls.at(-1)?.[0] as { documentId: string; settings: { blackAndWhite: { enabled: boolean } } };
+    const second = latest().documentId;
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Whole roll/ })); });
+    await settle();
+    expect(latest()).toMatchObject({ documentId: second, settings: { blackAndWhite: { enabled: true } } });
+
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Frame 1:/ })); });
+    await settle();
+    expect(latest().documentId).not.toBe(second);
+    expect(latest().settings.blackAndWhite.enabled).toBe(true);
+    await act(async () => { fireEvent.keyDown(window, { key: 'z', metaKey: true }); });
+    await settle();
+    expect(latest().settings.blackAndWhite.enabled).toBe(false);
+  });
+
   it('dismisses the monochrome suggestion when the user chooses a preset', async () => {
     workerState.decode.mockResolvedValue(createDecodedImage(300, 200));
     workerState.render.mockImplementation(async (payload: {

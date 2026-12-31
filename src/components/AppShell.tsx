@@ -1182,16 +1182,30 @@ export function AppShell({
                     >
                       <ImageIcon size={16} className="shrink-0 text-accent-400" />
                       <span className="min-w-0 flex-1 leading-snug">{suggestionNotice.message}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          suggestionNotice.onAction();
-                          onSetSuggestionNotice(null);
-                        }}
-                        className={`${PRIMARY_BUTTON} shrink-0 rounded-md px-2.5 py-1 text-xs`}
-                      >
-                        {suggestionNotice.actionLabel}
-                      </button>
+                      <div className="flex shrink-0 flex-col gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            suggestionNotice.onAction();
+                            onSetSuggestionNotice(null);
+                          }}
+                          className={`${PRIMARY_BUTTON} rounded-md px-2.5 py-1 text-xs`}
+                        >
+                          {suggestionNotice.actionLabel}
+                        </button>
+                        {suggestionNotice.rollAction && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              suggestionNotice.rollAction?.onAction();
+                              onSetSuggestionNotice(null);
+                            }}
+                            className="rounded-md border border-zinc-600 px-2.5 py-1 text-xs text-zinc-200 transition-colors hover:border-zinc-400 hover:text-white"
+                          >
+                            {suggestionNotice.rollAction.label}
+                          </button>
+                        )}
+                      </div>
                       <button
                         type="button"
                         onClick={() => onSetSuggestionNotice(null)}

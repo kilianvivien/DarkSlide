@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Analytics } from '@vercel/analytics/react';
-import { DEFAULT_DUST_REMOVAL, DEFAULT_EXPORT_OPTIONS, DEFAULT_NOTIFICATION_SETTINGS, FILM_PROFILES, getCurrentLabStyleId, LAB_STYLE_PROFILES, LIGHT_SOURCE_PROFILES, resolveLabStyle, resolveDustRemovalSettings } from './constants';
+import { DEFAULT_DUST_REMOVAL, DEFAULT_EXPORT_OPTIONS, DEFAULT_NOTIFICATION_SETTINGS, FILM_PROFILES, getCurrentLabStyleId, LAB_STYLE_PROFILES, LIGHT_SOURCE_PROFILES, resolveLabStyle, resolveDustRemovalSettings, resolveLightSourceIdForProfile } from './constants';
 import { DustAnswers, withAnswers, withMarks } from './utils/dustReview';
 import { useEvent } from './hooks/useEvent';
 import { AppShell } from './components/AppShell';
@@ -43,7 +43,7 @@ import { syncRecentFilesToMenu } from './utils/recentFilesStore';
 import { BlockingOverlayState, createDocumentColorManagement, formatError, getCanvas2dContext, getErrorCode, getPresetTags, getResolvedInputProfileId, isIgnorableRenderError, isRawFile, isSupportedFile, normalizePreviewImageData, QueuedPreviewRender, SuggestionNoticeState, TransientNoticeState } from './utils/appHelpers';
 import { loadMaxOpenRaws, loadMaxResidentDocs, MaxResidentDocs } from './utils/residentDocsStore';
 import { createFromCurrentSettings, loadQuickExportPresets, saveQuickExportPresets } from './utils/quickExportStore';
-import { usesColorChannelPipeline } from './utils/pipelineIntent';
+import { rendersMonochrome, usesColorChannelPipeline } from './utils/pipelineIntent';
 import { refitTone, resolveDocumentProfile, resolveProfileApplication, switchConversion } from './utils/presetRecipe';
 import { useFilmstrip } from './hooks/useFilmstrip';
 import { useDustDetection } from './hooks/useDustDetection';
@@ -2167,6 +2167,33 @@ export default function App() {
     };
   }, [documentState, handleSettingsChange, showTransientNotice]);
 
+  // The other frames of the suggested one's roll that are still in colour.
+  const suggestedRollId = suggestionNotice?.documentId === documentState?.id ? documentState?.rollId : null;
+  const rollFramesInColor = suggestedRollId
+    ? tabs.filter(({ id, rollId, document }) => rollId === suggestedRollId && id !== documentState?.id
+      && !rendersMonochrome(resolveDocumentProfile(document, profilesById, fallbackProfile), document.settings))
+    : [];
+  const convertRollToBlackAndWhite = () => {
+    if (!documentState) return;
+    convertToBlackAndWhiteActionRef.current(documentState.id);
+    // Each frame keeps its other settings, and can take this back on its own.
+    for (const { id } of rollFramesInColor) {
+      monochromeSuggestionOfferedRef.current.add(id);
+      updateTabById(id, (tab) => appendDocumentHistory({
+        ...tab,
+        document: {
+          ...tab.document,
+          lightSourceId: resolveLightSourceIdForProfile(
+            resolveDocumentProfile(tab.document, profilesById, fallbackProfile), tab.document.lightSourceId, { blackAndWhiteEnabled: true },
+          ),
+          settings: { ...tab.document.settings, blackAndWhite: { ...tab.document.settings.blackAndWhite, enabled: true } },
+          dirty: true,
+        },
+      }));
+    }
+    showTransientNotice(`Converted ${rollFramesInColor.length + 1} frames to black and white.`, 'success');
+  };
+
   const handleSaveCustomLightSource = useCallback(async (draft: Parameters<typeof saveCustomLightSource>[0]) => {
     return saveCustomLightSource(draft);
   }, [saveCustomLightSource]);
@@ -3152,7 +3179,9 @@ export default function App() {
       isRenderIndicatorVisible={isRenderIndicatorVisible}
       overlayContent={overlayContent}
       error={error}
-      suggestionNotice={suggestionNotice}
+      suggestionNotice={suggestionNotice && rollFramesInColor.length > 0
+        ? { ...suggestionNotice, rollAction: { label: `Whole roll (${rollFramesInColor.length + 1})`, onAction: convertRollToBlackAndWhite } }
+        : suggestionNotice}
       transientNotice={transientNotice}
       isExporting={Boolean(isExporting)}
       gpuRenderingEnabled={gpuRenderingEnabled}

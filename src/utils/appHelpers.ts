@@ -216,6 +216,8 @@ export type SuggestionNoticeState = {
   message: string;
   actionLabel: string;
   onAction: () => void;
+  /** The same for every frame of the roll. */
+  rollAction?: { label: string; onAction: () => void };
 };
 
 export function formatMemoryBadge(bytes: number | null) {
