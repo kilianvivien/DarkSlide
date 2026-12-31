@@ -1,14 +1,13 @@
-import { createDefaultSettings, DENSITY_TO_POSITIVE_GAMMA, FILM_BASE_CONFIDENCE, MAX_HIGH_DEPTH_RAW_PIXELS, RAW_EXTENSIONS } from '../constants';
+import { FILM_BASE_CONFIDENCE, MAX_HIGH_DEPTH_RAW_PIXELS, RAW_EXTENSIONS } from '../constants';
 import { ColorMatrix, ConversionSettings, DecodeRequest, FilmBaseEstimate, FilmBaseSample, FilmProfile, InputProfileSpec, RawDecodeResult, RawOptics, StartupTone, ToneRange } from '../types';
 import { IS_LITTLE_ENDIAN } from './binaryEncoding';
-import { decodeProfileChannel, encodeProfileChannel, getColorProfileIdFromName } from './colorProfiles';
+import { decodeProfileChannel, getColorProfileIdFromName } from './colorProfiles';
 import { applyFlatField, type FlatFieldProfile } from './flatField';
 import { clamp } from './math';
-import { HOLDER_STEP, measurePictureArea } from './pictureArea';
-import { type SampleGrid, sampleGrid } from './scanSamples';
+import { requireImageKernels } from './imageKernels';
+import type { SampleGrid } from './scanSamples';
 import { type FilmBaseMeasure, findFilmBase, type PixelBox, toFilmBaseEstimate } from './filmBaseFinder';
 import { preserveProfileCalibration } from './presetRecipe';
-import { EXPOSURE_UNITS_PER_STOP } from './whiteBalance';
 
 export const RAW_IMPORT_PROFILE_ID = 'raw-import-result';
 
@@ -297,8 +296,6 @@ export function unusedScanStops(estimate: FilmBaseEstimate | null): number | nul
   return peak > 0 && peak <= 0.25 ? Math.floor(-Math.log2(peak)) : null;
 }
 
-const ANALYSIS_MAX_SAMPLES = 260_000;  // bound per-import pixel reads
-
 export function estimateFilmBase(
   pixels: ArrayLike<number>,
   width: number,
@@ -308,38 +305,6 @@ export function estimateFilmBase(
 ): FilmBaseEstimate | null {
   const codes = pixels instanceof Uint8Array || pixels instanceof Uint8ClampedArray ? pixels : Uint8Array.from(pixels);
   return findFilmBase(codes, width, height, stride, picture);
-}
-
-// Conservative bright-percentile base over the whole frame (not just the
-// border): guarantees a high transmittance reference so the density inversion
-// cannot collapse the image to black. Used when the crush guard demotes an
-// estimate. Bounded to ANALYSIS_MAX_SAMPLES reads regardless of resolution.
-export function computeBrightPercentileSample(
-  pixels: ArrayLike<number>,
-  width: number,
-  height: number,
-  stride: 3 | 4,
-  percentile = 0.995,
-): FilmBaseSample {
-  const valuesR: number[] = [];
-  const valuesG: number[] = [];
-  const valuesB: number[] = [];
-  const pixelStep = Math.max(1, Math.round(Math.sqrt((width * height) / ANALYSIS_MAX_SAMPLES)));
-  for (let y = 0; y < height; y += pixelStep) {
-    for (let x = 0; x < width; x += pixelStep) {
-      const index = (y * width + x) * stride;
-      valuesR.push(pixels[index] ?? 0);
-      valuesG.push(pixels[index + 1] ?? 0);
-      valuesB.push(pixels[index + 2] ?? 0);
-    }
-  }
-  const pick = (values: number[]) => {
-    if (values.length === 0) return 1;
-    values.sort((left, right) => left - right);
-    const idx = clamp(Math.floor(values.length * percentile), 0, values.length - 1);
-    return clamp(Math.round(values[idx]), 1, 255);
-  };
-  return { r: pick(valuesR), g: pick(valuesG), b: pick(valuesB) };
 }
 
 // 16-bit RGB analysis path (stride 3).
@@ -419,104 +384,16 @@ export function buildRawInitialSettings(
   } satisfies ConversionSettings;
 }
 
-const NEUTRAL_STARTUP_TONE: StartupTone = { exposure: 0, blackPoint: 0 };
-// Where the picture's 1st and 99th percentile should land after exposure and
-// levels, before the preset's own contrast and shoulder.
-const STARTUP_SHADOW = 0.08;
-const STARTUP_HIGHLIGHT = 0.82;
-// Limits keep a foggy morning foggy and a night scene dark. Well-exposed
-// negatives need up to about 30; only thin ones reach further.
-const STARTUP_EXPOSURE_RANGE = [-10, 72] as const;
-const STARTUP_BLACK_POINT_MAX = 40;
-// A thin negative holds the picture in a small density range. Stretching that
-// to a full tone range stretches grain and colour differences just as much, so
-// part of it is taken back. Starts above what a well-exposed negative needs,
-// also when no clear film is visible and the base is only estimated (37).
-const THIN_EXPOSURE = [40, 55] as const;
-// Softer contrast darkens the highlights, so exposure goes up with it, and
-// further on the very thinnest film.
-const THIN_EXTRA_EXPOSURE = 12;
-const THIN_EXTRA_EXPOSURE_MAX = 22;
+/** Contrast of the thinnest film, as in `measure.rs`. */
 export const THIN_CONTRAST = -24;
-const THIN_SATURATION = -20;
-const CLEAR_FILM_STEP = 0.03;
-
-// Fits the starting exposure and black point to the density range of the
-// picture, measured on green: it carries most of the brightness and is the
-// channel the others are balanced to. Clear film, bare light and the holder
-// are left out. Only starting values are chosen, so every one can be changed.
-export function estimateStartupTone(
-  pixels: ArrayLike<number>,
-  width: number,
-  height: number,
-  stride: 3 | 4,
-  channelMax: number,
-  estimatedFilmBase: FilmBaseEstimate | null,
-  profileId: InputProfileSpec = 'srgb',
-): StartupTone {
-  return measureTone(sampleGrid(pixels, width, height, stride, channelMax), estimatedFilmBase, profileId).startupTone;
-}
 
 /** The density range of the picture, and the starting tone fitted to it. */
-export function measureTone(samples: SampleGrid, filmBase: FilmBaseEstimate | null, profileId: InputProfileSpec = 'srgb'): { toneRange: ToneRange | null; startupTone: StartupTone } {
-  const toneRange = filmBase && measureToneRange(samples, filmBase.sample.g, profileId);
-  return { toneRange, startupTone: isTrustedForTone(filmBase) ? fitStartupTone(toneRange) : NEUTRAL_STARTUP_TONE };
+export function measureTone({ grid, columns, rows, channelMax }: SampleGrid, filmBase: FilmBaseEstimate | null, profile: InputProfileSpec = 'srgb') {
+  const question = { ask: 'tone', columns, rows, white: channelMax, filmBase, profile };
+  return requireImageKernels().ask(question, new Uint16Array(), grid) as { toneRange: ToneRange | null; startupTone: StartupTone };
 }
 
-function isTrustedForTone(estimate: FilmBaseEstimate | null): estimate is FilmBaseEstimate {
-  return estimate !== null && estimate.source !== 'low-confidence' && estimate.confidence >= FILM_BASE_CONFIDENCE.reject;
-}
-
-/** Green densities above the film base between which the picture lies. */
-function measureToneRange(
-  samples: SampleGrid,
-  filmBaseGreen: number,
-  profileId: InputProfileSpec = 'srgb',
-): ToneRange | null {
-  const { columns } = samples;
-  const { densities, left, right, top, bottom } = measurePictureArea(samples, filmBaseGreen, profileId);
-  const picture: number[] = [];
-  for (let row = top; row <= bottom; row += 1) {
-    for (let column = left; column <= right; column += 1) {
-      const density = densities[row * columns + column];
-      if (density > CLEAR_FILM_STEP && density < HOLDER_STEP) picture.push(density);
-    }
-  }
-  if (picture.length < 100) return null;
-  picture.sort((first, second) => first - second);
-  const at = (share: number) => picture[Math.floor((picture.length - 1) * share)];
-  return { low: at(0.01), high: at(0.99) };
-}
-
-export function fitStartupTone(range: ToneRange | null): StartupTone {
-  if (!range) return NEUTRAL_STARTUP_TONE;
-  const positiveAt = (density: number) => 1 - 10 ** (-density / DENSITY_TO_POSITIVE_GAMMA);
-  const shadow = decodeProfileChannel('srgb', positiveAt(range.low));
-  const highlight = decodeProfileChannel('srgb', positiveAt(range.high));
-  if (highlight <= 0) return NEUTRAL_STARTUP_TONE;
-
-  const { blackPoint: defaultBlack, whitePoint: defaultWhite } = createDefaultSettings();
-  let exposure = 0;
-  let blackPoint = 0;
-  // Raising the black point lowers the highlights a little and the other way
-  // round, so settle the two together.
-  for (let pass = 0; pass < 4; pass += 1) {
-    const black = (defaultBlack + blackPoint) / 255;
-    const target = black + STARTUP_HIGHLIGHT * (defaultWhite / 255 - black);
-    exposure = clamp(
-      EXPOSURE_UNITS_PER_STOP * Math.log2(decodeProfileChannel('srgb', target) / highlight),
-      ...STARTUP_EXPOSURE_RANGE,
-    );
-    const shadowLevel = encodeProfileChannel('srgb', shadow * 2 ** (exposure / EXPOSURE_UNITS_PER_STOP));
-    const wanted = (shadowLevel - STARTUP_SHADOW * (defaultWhite / 255)) / (1 - STARTUP_SHADOW);
-    blackPoint = clamp(wanted * 255 - defaultBlack, 0, STARTUP_BLACK_POINT_MAX);
-  }
-  const beyond = Math.max(0, (exposure - THIN_EXPOSURE[0]) / (THIN_EXPOSURE[1] - THIN_EXPOSURE[0]));
-  const thinness = Math.min(1, beyond);
-  const tone: StartupTone = { exposure: Math.min(100, Math.round(exposure + Math.min(THIN_EXTRA_EXPOSURE * beyond, THIN_EXTRA_EXPOSURE_MAX))), blackPoint: Math.round(blackPoint) };
-  if (thinness === 0) return tone;
-  return { ...tone, contrast: Math.round(THIN_CONTRAST * thinness), saturation: Math.round(THIN_SATURATION * thinness) };
-}
+export function fitStartupTone(range: ToneRange) { return requireImageKernels().ask({ ask: 'fitTone', range }) as StartupTone; }
 
 export function createRawImportProfile(baseProfile: FilmProfile, settings: ConversionSettings): FilmProfile {
   return {

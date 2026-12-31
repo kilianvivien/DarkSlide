@@ -10,17 +10,15 @@ import { applyDustRemoval16 } from '../../src/utils/dustRepair';
 import { encodeExportRaster, encodeHighDepthHead } from '../../src/utils/exportEncoder';
 import { applyFlatField, type FlatFieldProfile, getFlatFieldTables } from '../../src/utils/flatField';
 import { copyQuarterTurn, getHighDepthGeometry } from '../../src/utils/highDepthGeometry';
-import { ImageKernels, setImageKernels, setImageModule } from '../../src/utils/imageKernels';
+import { requireImageKernels, setImageModule } from '../../src/utils/imageKernels';
 import { finalizeExportBlob } from '../../src/utils/imageMetadata';
-import { type ConversionRecipe, buildKernelRecipe, computeRawDensityBalance, processFloatRaster } from '../../src/utils/imagePipeline';
+import { type ConversionRecipe, computeRawDensityBalance, processFloatRaster, toRecipeContent } from '../../src/utils/imagePipeline';
 import { packNativeExport } from '../../src/utils/nativeExport';
 import { decodeRawIpcPayload, estimateFilmBase16 } from '../../src/utils/rawImport';
 
 const [wasmPath, scanPath, temporary, engine] = process.argv.slice(2);
-const module = new WebAssembly.Module(readFileSync(wasmPath));
-setImageModule(module);
-const kernels = new ImageKernels(module);
-setImageKernels(kernels);
+setImageModule(new WebAssembly.Module(readFileSync(wasmPath)));
+const kernels = requireImageKernels();
 const file = readFileSync(scanPath);
 const { width, height, data } = decodeRawIpcPayload(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer);
 const scan = data as Uint16Array;
@@ -90,16 +88,15 @@ try {
     const raster = processFloatRaster({ width: crop.width, height: crop.height, data: turned }, args);
     const expected = await bytesOf((await finalizeExportBlob(await encodeExportRaster(raster, options), options)).blob);
 
-    const recipe = buildKernelRecipe(args)!;
     const plan = encodeHighDepthHead(crop, options);
     const head = await bytesOf((await finalizeExportBlob({ blob: new Blob([plan.head], { type: options.format }), profileEmbedded: plan.profileEmbedded }, options)).blob);
     writeFileSync(jobPath, packNativeExport('x', {
       description: {
         path: '', format: options.format === 'image/png' ? 'png' : 'tiff', width, height, mirror: item.mirror ?? false,
         flatField: item.flatField ? { gridWidth: 24, gridHeight: 16 } : null, marks: settings.dustRemoval?.marks ?? [],
-        geometry: { crop, turns, rotatedWidth, rotatedHeight, cosine, sine }, spatial: recipe.spatial,
+        geometry: { crop, turns, rotatedWidth, rotatedHeight, cosine, sine }, recipe: toRecipeContent(args),
       },
-      recipe, flatFieldTables: item.flatField ? getFlatFieldTables(item.flatField) : null, ...plan, filename: 'x',
+      cubeLut: null, flatFieldTables: item.flatField ? getFlatFieldTables(item.flatField) : null, ...plan, filename: 'x',
     }, head));
     const took = execFileSync(engine, [jobPath, samplesPath, outputPath]).toString().trim();
     const actual = readFileSync(outputPath);

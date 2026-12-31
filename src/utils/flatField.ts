@@ -1,4 +1,4 @@
-import { getImageKernels } from './imageKernels';
+import { requireImageKernels } from './imageKernels';
 
 // Flat-field correction for camera scans. A frame of the bare light source,
 // shot with the same camera, lens and light as the roll, records how much
@@ -324,27 +324,13 @@ function padGains(gains: number[], width: number, height: number) {
       }
     }
   }
-  return { padded, paddedWidth };
-}
-
-// Bilinear interpolation between cell centres of the padded grid.
-function buildAxisWeights(size: number, cells: number) {
-  const lower = new Int32Array(size);
-  const weight = new Float32Array(size);
-  for (let position = 0; position < size; position += 1) {
-    // +1 for the padding ring; always within [0.5, cells + 0.5].
-    const coordinate = ((position + 0.5) / size) * cells + 0.5;
-    const low = Math.min(cells, Math.floor(coordinate));
-    lower[position] = low;
-    weight[position] = coordinate - low;
-  }
-  return { lower, weight };
+  return padded;
 }
 
 /** The tables the Rust kernels need to apply this map. */
 export function getFlatFieldTables(profile: FlatFieldProfile) {
   return {
-    gains: padGains(profile.gains, profile.gridWidth, profile.gridHeight).padded,
+    gains: padGains(profile.gains, profile.gridWidth, profile.gridHeight),
     decode: getDecodeLut(),
     encode: getEncodeLut(),
   };
@@ -359,38 +345,7 @@ export function applyFlatField(data: Uint16Array, width: number, height: number,
   if (!flatFieldMatches(profile, width, height) || data.length < width * height * 3) {
     return false;
   }
-  const decode = getDecodeLut();
-  const encode = getEncodeLut();
-  const encodeScale = encode.length - 1;
-  const { gridWidth, gridHeight } = profile;
-  const { padded, paddedWidth } = padGains(profile.gains, gridWidth, gridHeight);
-  const kernels = getImageKernels();
-  if (kernels) {
-    kernels.flatField(data, width, height, gridWidth, gridHeight, padded, decode, encode);
-    return true;
-  }
-  const columns = buildAxisWeights(width, gridWidth);
-  const rows = buildAxisWeights(height, gridHeight);
-  const rowGains = new Float32Array(paddedWidth * 3);
-
-  for (let y = 0; y < height; y += 1) {
-    const top = rows.lower[y] * paddedWidth * 3;
-    const bottom = top + paddedWidth * 3;
-    const wy = rows.weight[y];
-    for (let index = 0; index < rowGains.length; index += 1) {
-      rowGains[index] = padded[top + index] * (1 - wy) + padded[bottom + index] * wy;
-    }
-    let offset = y * width * 3;
-    for (let x = 0; x < width; x += 1) {
-      const left = columns.lower[x] * 3;
-      const wx = columns.weight[x];
-      for (let channel = 0; channel < 3; channel += 1) {
-        const gain = rowGains[left + channel] + (rowGains[left + 3 + channel] - rowGains[left + channel]) * wx;
-        const linear = decode[data[offset]] * gain;
-        data[offset] = linear >= 1 ? 65535 : encode[(linear * encodeScale + 0.5) | 0];
-        offset += 1;
-      }
-    }
-  }
+  const { gains, decode, encode } = getFlatFieldTables(profile);
+  requireImageKernels().flatField(data, width, height, profile.gridWidth, profile.gridHeight, gains, decode, encode);
   return true;
 }

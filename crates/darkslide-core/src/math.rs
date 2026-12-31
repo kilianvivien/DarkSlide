@@ -2,7 +2,7 @@
 //! place, so that the desktop app and the browser get the same numbers. They
 //! are also those JavaScript gave up to 1.4.
 
-pub use libm::{cos, exp, log10, pow, sin};
+pub use libm::{cos, exp, log10, log2, pow, sin};
 
 /// `Math.hypot`, as both V8 and JavaScriptCore compute it.
 pub fn hypot(x: f64, y: f64) -> f64 {

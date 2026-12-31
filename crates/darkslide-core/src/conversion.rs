@@ -1,6 +1,10 @@
 //! Conversion of pixels, and moving them around. All color calculations use f64,
-//! matching JS; only the existing Float32 raster/table boundaries round to f32.
+//! as the TypeScript did; only rasters and tables round to f32. The numbers in
+//! `p` are those of `Recipe::resolve`.
 
+use crate::recipe::{Recipe, PARAMETERS};
+
+#[inline(always)]
 fn clamp(v: f64) -> f64 { v.clamp(0.0, 1.0) }
 fn decode(v: f64, gamma: f64) -> f64 {
     if gamma > 0.0 { v.powf(gamma) }
@@ -12,13 +16,16 @@ fn encode(v: f64, gamma: f64) -> f64 {
     else if v <= 0.0031308 { v * 12.92 }
     else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
 }
+#[inline(always)]
 fn gray(c: [f64; 3]) -> f64 { 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2] }
+#[inline(always)]
 fn matrix(c: [f64; 3], p: &[f64], offset: usize) -> [f64; 3] {
     std::array::from_fn(|row| {
         let i = offset + row * 4;
         p[i] * c[0] + p[i + 1] * c[1] + p[i + 2] * c[2]
     })
 }
+#[inline(always)]
 fn contrast(v: f64, k: f64) -> f64 {
     let stretched = k * (v - 0.5) + 0.5;
     if k <= 1.0 { return stretched; }
@@ -28,6 +35,7 @@ fn contrast(v: f64, k: f64) -> f64 {
     else if stretched <= floor { 0.0 }
     else { toe * ((stretched - floor) / (toe - floor)).powf((toe - floor) / toe) }
 }
+#[inline(always)]
 fn shoulder(v: f64, protection: f64, rolloff: f64) -> f64 {
     let threshold = 200.0 / 255.0;
     if v <= threshold { return v; }
@@ -40,6 +48,7 @@ fn shoulder(v: f64, protection: f64, rolloff: f64) -> f64 {
         (top + slope * (s - 1.0)).min(1.0)
     }
 }
+#[inline(always)]
 fn tone(c: [f64; 3], p: &[f64]) -> [f64; 3] {
     let t = c.map(|v| {
         let mut n = contrast((v - p[18]) / (p[19] - p[18]).max(1.0 / 255.0), p[5]);
@@ -101,8 +110,8 @@ impl Table {
     }
 }
 
-/// Everything up to the first step that mixes the channels.
-fn invert_channel(v: f64, i: usize, p: &[f64]) -> f64 {
+/// One channel of the inversion, or of a slide's correction to its base.
+fn invert_code(v: f64, i: usize, p: &[f64]) -> f64 {
     let mode = if p[4] != 0.0 { p[49] } else { p[50] };
     let v = clamp(v - p[32 + i] * p[35]);
     let v = if p[64 + i] == 1.0 { v } else { clamp(encode(decode(v, mode) / p[64 + i].max(0.05), mode)) };
@@ -115,15 +124,33 @@ fn invert_channel(v: f64, i: usize, p: &[f64]) -> f64 {
         let sample = p[8 + i].clamp(1.0 / 255.0, 1.0);
         clamp((positive - (1.0 - sample)) / sample.max(1.0 / 255.0))
     };
-    let v = (v - p[68 + i]).max(0.0);
+    (v - p[68 + i]).max(0.0)
+}
+
+/// Everything up to the first step that mixes the channels.
+fn invert_channel(v: f64, i: usize, p: &[f64]) -> f64 {
+    let v = invert_code(v, i, p);
     if p[4] != 0.0 { decode(clamp(v), p[49]) } else { v }
 }
 
-/// One conversion's parameters with its tables. A raster arrives in many
-/// batches, so the tables are kept from one batch to the next.
-pub struct Conversion {
-    params: Vec<f64>,
-    curves: Vec<f32>,
+/// Reads a `.cube` table between its points. Red runs fastest. What lies
+/// outside the values it covers gets the colour at its edge.
+pub fn sample_lut(data: &[f32], size: usize, domain_min: [f64; 3], domain_max: [f64; 3], color: [f64; 3]) -> [f64; 3] {
+    let last = size - 1;
+    let at: [f64; 3] = std::array::from_fn(|i| clamp((color[i] - domain_min[i]) / (domain_max[i] - domain_min[i])) * last as f64);
+    let low = at.map(|v| (v.floor() as usize).min(last));
+    let high = low.map(|v| (v + 1).min(last));
+    let f: [f64; 3] = std::array::from_fn(|i| at[i] - low[i] as f64);
+    let mix = |a: f64, b: f64, t: f64| a * (1.0 - t) + b * t;
+    std::array::from_fn(|c| {
+        let point = |r: usize, g: usize, b: usize| data[(r + g * size + b * size * size) * 3 + c] as f64;
+        let row = |g: usize, b: usize| mix(point(low[0], g, b), point(high[0], g, b), f[0]);
+        let plane = |b: usize| mix(row(low[1], b), row(high[1], b), f[1]);
+        mix(plane(low[2]), plane(high[2]), f[2])
+    })
+}
+
+struct Tables {
     // Indexed by 16-bit code: unrotated scans hold nothing but those.
     inverted: [Vec<f64>; 3],
     decode_input: Table,
@@ -131,23 +158,42 @@ pub struct Conversion {
     encode_output: Table,
 }
 
+/// One conversion's parameters with its tables. A raster arrives in many
+/// batches, so the tables are kept from one batch to the next.
+pub struct Conversion {
+    params: [f64; PARAMETERS],
+    curves: Vec<f32>,
+    /// Empty without a LUT.
+    lut: Vec<f32>,
+    tables: Tables,
+}
+
 // Below this the inversion can be too steep to read between two codes.
 const FIRST_SMOOTH_CODE: usize = 1024;
+/// Of the points along one side of a LUT.
+const LUT_SIZES: std::ops::RangeInclusive<usize> = 2..=129;
 
 impl Conversion {
-    pub fn new(params: &[f64], curves: &[f32]) -> Option<Self> {
-        if params.len() != 93 || curves.len() % 3 != 0 || curves.len() < 6 { return None; }
+    /// `lut` is the table that belongs to the size in `params`.
+    pub fn new(params: &[f64], curves: &[f32], lut: &[f32]) -> Option<Self> {
+        if curves.len() % 3 != 0 || curves.len() < 6 { return None; }
+        let params: [f64; PARAMETERS] = params.try_into().ok()?;
+        let size = params[84] as usize;
+        if size == 0 && !lut.is_empty() || size != 0 && (!LUT_SIZES.contains(&size) || lut.len() != size * size * size * 3) { return None; }
         Some(Conversion {
-            params: params.to_vec(),
+            params,
             curves: curves.to_vec(),
-            inverted: std::array::from_fn(|_| vec![f64::NAN; if params[0] != 0.0 { 65536 } else { 0 }]),
-            decode_input: Table::new(0.0, 1.0),
-            decode_output: Table::new(0.0, 2.0),
-            encode_output: Table::new(1.0 / 256.0, 4.0),
+            lut: lut.to_vec(),
+            tables: Tables {
+                inverted: std::array::from_fn(|_| vec![f64::NAN; if params[0] != 0.0 && size == 0 { 65536 } else { 0 }]),
+                decode_input: Table::new(0.0, 1.0),
+                decode_output: Table::new(0.0, 2.0),
+                encode_output: Table::new(1.0 / 256.0, 4.0),
+            },
         })
     }
 
-    pub fn matches(&self, params: &[f64], curves: &[f32]) -> bool { self.params == params && self.curves == curves }
+    pub fn matches(&self, params: &[f64], curves: &[f32], lut: &[f32]) -> bool { self.params == params && self.curves == curves && self.lut == lut }
 
     #[inline(always)]
     fn invert(inverted: &mut [Vec<f64>; 3], p: &[f64], v: f64, i: usize) -> f64 {
@@ -165,24 +211,46 @@ impl Conversion {
         a + (at(code + 1) - a) * (position - code as f64)
     }
 
+    /// The first half: the positive in the output space, with its channels
+    /// balanced, before any tone. Nothing is clipped here.
+    #[inline(always)]
+    fn positive(p: &[f64; PARAMETERS], lut: &[f32], tables: &mut Tables, color: [f64; 3]) -> [f64; 3] {
+        let Tables { inverted, decode_input, encode_output, .. } = tables;
+        let mut c = color.map(clamp);
+        if p[92] != 0.0 && p[4] == 0.0 {
+            c = matrix(c.map(|v| decode_input.read(v, |v| decode(v, p[49]))), p, 52)
+                .map(|v| clamp(encode_output.read(clamp(v), |v| encode(v, p[50]))));
+        }
+        if p[0] == 0.0 { return c; }
+        if p[84] != 0.0 { c = sample_lut(lut, p[84] as usize, [p[85], p[86], p[87]], [p[88], p[89], p[90]], c); }
+        // Written out: as a closure it became a call per channel, a quarter slower.
+        else { c = [Self::invert(inverted, p, c[0], 0), Self::invert(inverted, p, c[1], 1), Self::invert(inverted, p, c[2], 2)]; }
+        if p[4] != 0.0 {
+            c = matrix(c, p, 52).map(|v| clamp(encode_output.read(clamp(v), |v| encode(v, p[50]))));
+        }
+        if p[48] != 0.0 { c = matrix(c, p, 36); }
+        if p[1] != 0.0 { c = [c[0] * p[12], c[1] * p[13], c[2] * p[14]]; }
+        c
+    }
+
+    /// The first half alone on 8-bit RGBA, for what is measured on a positive.
+    /// In codes, not rounded and not clipped.
+    pub fn positives(&mut self, pixels: &[u8]) -> Vec<f64> {
+        let Conversion { params, lut, tables, .. } = self;
+        pixels.chunks_exact(4).flat_map(|pixel| {
+            let [r, g, b] = Self::positive(params, lut, tables, [pixel[0], pixel[1], pixel[2]].map(|code| code as f64 / 255.0));
+            [r * 255.0, g * 255.0, b * 255.0, pixel[3] as f64]
+        }).collect()
+    }
+
     pub fn run(&mut self, pixels: &mut [f32], channels: usize) -> bool {
         if !(3..=4).contains(&channels) || pixels.len() % channels != 0 { return false; }
-        let Conversion { params, curves, inverted, decode_input, decode_output, encode_output } = self;
-        let p: &[f64; 93] = params.as_slice().try_into().expect("checked when created");
+        let Conversion { params: p, curves, lut, tables } = self;
         let size = curves.len() / 3;
         for pixel in pixels.chunks_exact_mut(channels) {
-            let mut c = [pixel[0] as f64, pixel[1] as f64, pixel[2] as f64].map(clamp);
-            if p[92] != 0.0 && p[4] == 0.0 {
-                c = matrix(c.map(|v| decode_input.read(v, |v| decode(v, p[49]))), p, 52)
-                    .map(|v| clamp(encode_output.read(clamp(v), |v| encode(v, p[50]))));
-            }
+            let mut c = Self::positive(p, lut, tables, [pixel[0] as f64, pixel[1] as f64, pixel[2] as f64]);
             if p[0] != 0.0 {
-                c = std::array::from_fn(|i| Self::invert(inverted, p, c[i], i));
-                if p[4] != 0.0 {
-                    c = matrix(c, p, 52).map(|v| clamp(encode_output.read(clamp(v), |v| encode(v, p[50]))));
-                }
-                if p[48] != 0.0 { c = matrix(c, p, 36); }
-                if p[1] != 0.0 { c = std::array::from_fn(|i| c[i] * p[12 + i]); }
+                let Tables { decode_output, encode_output, .. } = tables;
                 if p[1] == 0.0 || p[2] != 0.0 {
                     let g = gray(c);
                     let bw = if p[1] != 0.0 { clamp(g + (c[0] - g) * p[24] + (c[1] - g) * p[25] + (c[2] - g) * p[26]) } else { g };
@@ -213,6 +281,46 @@ impl Conversion {
             for i in 0..3 { pixel[i] = clamp(c[i]) as f32; }
         }
         true
+    }
+}
+
+impl Conversion {
+    /// The same on 8-bit RGBA. `batch` is only there to be used again.
+    pub fn run_bytes(&mut self, pixels: &mut [u8], batch: &mut Vec<f32>) {
+        batch.clear();
+        batch.extend(pixels.iter().map(|v| (*v as f64 / 255.0) as f32));
+        self.run(batch, 4);
+        for (rgba, converted) in pixels.chunks_exact_mut(4).zip(batch.chunks_exact(4)) {
+            for c in 0..3 { rgba[c] = (converted[c] as f64 * 255.0 + 0.5) as u8; }
+        }
+    }
+}
+
+impl Recipe {
+    /// What clear film still shows once it is inverted, per channel: the darkest
+    /// percent of the picture, 8-bit RGBA. None where nothing should come off.
+    pub fn residual_base(&self, pixels: &[u8]) -> Option<[f64; 3]> {
+        use crate::recipe::{BalanceSource, Film, ScaleSource};
+        if !self.is_color || self.film_type != Film::Negative || !self.settings.residual_base_correction { return None; }
+        let recipe = Recipe { residual_base_offset: None, cube_lut: None, ..self.clone() };
+        let resolved = recipe.resolve();
+        // The offsets of a measured balance line up every thin end already. This
+        // would only take them away again (it cancelled a 400D frame's blue
+        // offset and left it about 25% yellow).
+        let has_offsets = self.estimated_density_balance.is_some_and(|balance| balance.offset_r.is_some() || balance.offset_b.is_some());
+        if resolved.density.density_scale_source == ScaleSource::Balance(BalanceSource::CameraMeasured) && has_offsets { return None; }
+        let space = recipe.inversion_space();
+        let step = (pixels.len() / 4 / 50_000).max(1);
+        let mut channels: [Vec<f64>; 3] = Default::default();
+        for pixel in pixels.chunks_exact(4).step_by(step) {
+            let c = recipe.input_profile_id.convert([pixel[0], pixel[1], pixel[2]].map(|code| code as f64 / 255.0), space);
+            for i in 0..3 { channels[i].push(invert_code(c[i], i, &resolved.parameters)); }
+        }
+        if channels[0].len() < 64 { return None; }
+        Some(channels.map(|mut values| {
+            let index = (values.len() as f64 * 0.01) as usize;
+            *values.select_nth_unstable_by(index, f64::total_cmp).1
+        }))
     }
 }
 
@@ -300,8 +408,44 @@ mod tests {
         assert_eq!(output, source.iter().map(|v| (*v as f64 / 65535.0) as f32).collect::<Vec<_>>());
     }
     #[test]
+    fn a_lut_is_read_between_its_points_and_held_at_its_edges() {
+        let table: Vec<f32> = (0..8).flat_map(|i| [i & 1, i >> 1 & 1, i >> 2].map(|v| 1.0 - v as f32)).collect();
+        let read = |color| super::sample_lut(&table, 2, [0.0; 3], [1.0; 3], color);
+        assert_eq!(read([0.25, 0.5, 1.0]), [0.75, 0.5, 0.0]);
+        assert_eq!(read([-1.0, 2.0, 0.0]), [1.0, 0.0, 1.0]);
+    }
+    #[test]
+    fn contrast_eases_clipped_shadows_into_a_toe() {
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} is not {b}");
+        near(super::contrast(0.3, 1.0), 0.3);
+        near(super::contrast(0.3, 0.8), 0.34);
+        near(super::contrast(0.7, 1.4), 1.4 * 0.2 + 0.5);
+        near(super::contrast(0.0, 1.4), 0.0);
+        assert!(super::contrast(0.1, 1.4) > 0.0);
+        assert!((0..100).all(|i| super::contrast(i as f64 / 100.0, 1.4) <= super::contrast((i + 1) as f64 / 100.0, 1.4)));
+    }
+    #[test]
+    fn a_bright_highlight_is_compressed_without_changing_its_hue() {
+        let mut recipe = crate::recipe::Recipe::default();
+        recipe.settings.contrast = 0.0;
+        recipe.settings.black_point = 0.0;
+        recipe.settings.white_point = 255.0;
+        recipe.settings.highlight_protection = 30.0;
+        let p = recipe.resolve().parameters;
+        let [r, g, b] = super::tone([1.4, 0.9, 0.5], &p);
+        assert!([r, g, b].iter().all(|v| (0.0..=1.0).contains(v)));
+        assert!(((g - b) / (r - b) - (0.9 - 0.5) / (1.4 - 0.5)).abs() < 1e-5);
+        let [r, g, b] = super::tone([1.2; 3], &p);
+        assert!((r - g).abs() < 1e-6 && (g - b).abs() < 1e-6);
+    }
+    #[test]
     fn invalid_buffers_fail_without_processing() {
-        assert!(super::Conversion::new(&[], &[]).is_none());
+        assert!(super::Conversion::new(&[], &[], &[]).is_none());
+        let mut p = [0.0; 93];
+        assert!(super::Conversion::new(&p, &[0.0; 6], &[0.0; 24]).is_none());
+        p[84] = 2.0;
+        assert!(super::Conversion::new(&p, &[0.0; 6], &[0.0; 23]).is_none());
+        assert!(super::Conversion::new(&p, &[0.0; 6], &[0.0; 24]).is_some());
         assert!(!super::transform(&[], 0, 0, &mut [], &[]));
     }
 }

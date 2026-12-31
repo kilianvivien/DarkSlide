@@ -8,13 +8,12 @@ import { findDust } from '../../src/utils/dustSearch';
 import { estimateFlare } from '../../src/utils/flareEstimation';
 import { setImageModule } from '../../src/utils/imageKernels';
 import {
-  applyCrushGuard, applyInversionStage, asCameraMeasuredBalance, composeCameraColorMatrix, computeHighlightDensity,
-  computeRawDensityBalance, computeResidualBaseOffset, getFilmBaseBalance, processFloatRaster, resolveDensityInversionParams,
+  applyCrushGuard, asCameraMeasuredBalance, composeCameraColorMatrix, computeHighlightDensity, computeRawDensityBalance,
+  computeResidualBaseOffset, type ConversionRecipe, measurePositive, processFloatRaster,
 } from '../../src/utils/imagePipeline';
 import { withNeutralChannelGains, withStartupTone } from '../../src/utils/presetRecipe';
-import {
-  computeBrightPercentileSample, decodeRawIpcPayload, estimateFilmBase16, estimateStartupTone,
-} from '../../src/utils/rawImport';
+import { decodeRawIpcPayload, estimateFilmBase16, measureTone } from '../../src/utils/rawImport';
+import { sampleGrid } from '../../src/utils/scanSamples';
 
 type Box = [number, number, number, number];
 type Triple = [number, number, number];
@@ -26,7 +25,6 @@ globalThis.ImageData ??= class {
   constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
 } as unknown as typeof ImageData;
 
-// The conversions are measured without the kernels.
 setImageModule(new WebAssembly.Module(readFileSync(process.argv[5])));
 
 const decode = (v: number) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
@@ -98,11 +96,10 @@ function analyse(r: Raster) {
   const preview = reduce(r, Math.max(1, Math.round(Math.max(r.w, r.h) / 512)));
   const flarePreview = reduce(r, Math.max(1, Math.round(Math.max(r.w, r.h) / 1024)));
   if (!raw) return { base: null, balance: null, flare: [0, 0, 0] as Triple, startup: { exposure: 0, blackPoint: 0 }, preview: flarePreview };
-  const guarded = applyCrushGuard(raw, preview, computeBrightPercentileSample(preview.data, preview.width, preview.height, 4),
-    computeRawDensityBalance(r.d, r.w, r.h, raw.sample), 'srgb');
+  const guarded = applyCrushGuard(raw, preview, computeRawDensityBalance(r.d, r.w, r.h, raw.sample));
   const flare = estimateFlare(flarePreview.data, flarePreview.width, flarePreview.height, guarded.estimate.sample);
   return { base: guarded.estimate, balance: asCameraMeasuredBalance(guarded.densityBalance), flare,
-    startup: estimateStartupTone(r.d, r.w, r.h, 3, 65535, guarded.estimate), preview: flarePreview };
+    startup: measureTone(sampleGrid(r.d, r.w, r.h, 3, 65535), guarded.estimate).startupTone, preview: flarePreview };
 }
 type Analysis = ReturnType<typeof analyse>;
 
@@ -142,10 +139,15 @@ function profileFor(scan: Scan, profile = FILM_PROFILES.find((entry) => entry.id
   return { profile, settings, isColor: profile.type === 'color' };
 }
 
+const evidence = (a: Analysis, profileId: string, settings: ConversionRecipe['settings'], isColor: boolean): ConversionRecipe => ({
+  settings, isColor, comparisonMode: 'processed', profileId, filmType: 'negative', flareFloor: a.flare,
+  estimatedFilmBaseSample: a.base, estimatedDensityBalance: a.balance,
+});
+
 function render(r: Raster, scan: Scan, a: Analysis, cameraMatrix: ColorMatrix | null, preset?: FilmProfile, small = reduceFloat(r, 6)) {
   const { profile, settings: look, isColor } = profileFor(scan, preset);
   const settings = withStartupTone(look, profile, a.startup);
-  const residual = computeResidualBaseOffset(a.preview, settings, isColor, 'negative', 'srgb', 'srgb', [1, 1, 1], a.flare, profile.id, a.base, a.balance);
+  const residual = computeResidualBaseOffset(a.preview, evidence(a, profile.id, settings, isColor));
   const run = (highlight: number, custom = settings) => processFloatRaster({ ...small, data: small.data.slice() }, {
     settings: custom,
     isColor,
@@ -214,15 +216,10 @@ function reduceFloat(r: Raster, k: number) {
 // The picture the dust sheets are drawn from.
 function dustPositive(r: Raster, scan: Scan, a: Analysis, k: number) {
   const { profile, settings, isColor } = profileFor(scan);
-  const residual = computeResidualBaseOffset(a.preview, settings, isColor, 'negative', 'srgb', 'srgb', [1, 1, 1], a.flare, profile.id, a.base, a.balance);
-  const inversion = resolveDensityInversionParams(settings, isColor, 'negative', profile.id, a.base, a.balance, 'srgb', 'srgb', a.flare);
-  const balance = getFilmBaseBalance(settings.filmBaseSample);
-  const flare = a.flare.map((v) => v / 255) as Triple;
+  const recipe = evidence(a, profile.id, settings, isColor);
+  recipe.residualBaseOffset = computeResidualBaseOffset(a.preview, recipe);
   const image = reduce(r, k);
-  for (let i = 0; i < image.data.length; i += 4) {
-    const p = applyInversionStage(image.data[i] / 255, image.data[i + 1] / 255, image.data[i + 2] / 255, 'negative', 'srgb', balance, inversion, flare, 0.5, [1, 1, 1], residual);
-    for (let c = 0; c < 3; c += 1) image.data[i + c] = Math.round(p[c] * 255);
-  }
+  image.data.set(measurePositive(image, recipe));
   return image;
 }
 

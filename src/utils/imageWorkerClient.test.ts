@@ -1,4 +1,7 @@
+import { readFileSync } from 'node:fs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const engine = new WebAssembly.Module(readFileSync(`${import.meta.dirname}/wasm/darkslide_core.wasm`));
 
 type WorkerMessage = { id: string; type: string; payload: unknown };
 type MockLostInfo = { reason?: string; message?: string } | null;
@@ -168,9 +171,10 @@ vi.mock('./diagnostics', () => ({
 }));
 
 describe('ImageWorkerClient', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.useRealTimers();
     vi.resetModules();
+    (await import('./imageKernels')).setImageModule(engine);
     nativeState.invoke.mockReset();
     MockWorker.instances = [];
     gpuState.create.mockReset();
@@ -963,7 +967,7 @@ describe('ImageWorkerClient', () => {
     await decoded;
 
     const plan = {
-      description: { path: '/scan.nef' }, recipe: { parameters: new Float64Array([1.5]), curves: new Float32Array([1]), spatial: {} },
+      description: { path: '/scan.nef', recipe: { isColor: true } }, cubeLut: null,
       flatFieldTables: null, head: new Uint8Array([7, 8, 9]), profileEmbedded: false, filename: 'scan.tiff',
     };
     const options = { format: 'image/tiff', bitDepth: 16, quality: 1, filenameBase: 'scan', embedMetadata: false, outputProfileId: 'srgb', embedOutputProfile: false, saveSidecar: false, targetMaxDimension: null } as const;
@@ -978,9 +982,9 @@ describe('ImageWorkerClient', () => {
     expect(command).toBe('render_export');
     const length = new DataView(body.buffer).getUint32(0, true);
     expect(JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)))).toMatchObject({
-      path: '/scan.nef', id: (result.blob as InstanceType<typeof NativeExportFile>).id, lengths: { parameters: 1, curves: 1, head: 3, gains: 0, decode: 0, encode: 0 },
+      path: '/scan.nef', id: (result.blob as InstanceType<typeof NativeExportFile>).id, recipe: { isColor: true }, lengths: { lut: 0, head: 3, gains: 0, decode: 0, encode: 0 },
     });
-    expect(Array.from(body.subarray(4 + length + 12))).toEqual([7, 8, 9]);
+    expect(Array.from(body.subarray(4 + length))).toEqual([7, 8, 9]);
 
     nativeState.invoke.mockRejectedValue('The scan on disk is not the one that was opened.');
     const fallback = client.export({ ...createRenderPayload(), documentId: 'raw', options });
@@ -1023,7 +1027,7 @@ describe('ImageWorkerClient', () => {
     expect(command).toBe('search_dust');
     const length = new DataView(body.buffer).getUint32(0, true);
     expect(JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)))).toMatchObject({
-      path: '/scan.nef', dust: plan.request, lengths: { gains: 0, decode: 0, encode: 0 },
+      path: '/scan.nef', dust: { level: 'normal', maxRadius: 8, bounds: plan.request.bounds }, lengths: { gains: 0, decode: 0, encode: 0 },
     });
 
     nativeState.invoke.mockRejectedValue('Other scans are being read.');

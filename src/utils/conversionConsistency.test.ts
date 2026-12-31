@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createDefaultSettings } from '../constants';
-import { buildCurveLutBuffer, FLOAT_CURVE_TABLE_SIZE, processFloatRaster, processImageData } from './imagePipeline';
+import { CURVE_TABLE_SIZE } from './imageKernels';
+import { processFloatRaster, processImageData, resolveConversion } from './imagePipeline';
 
 describe('conversion backend consistency', () => {
   it('uses the same steep composed curves in 8-bit CPU output, GPU tables, and floating export', () => {
@@ -50,14 +51,14 @@ describe('conversion backend consistency', () => {
       profileId: null,
       filmType: 'slide',
     });
-    const gpu = buildCurveLutBuffer(settings, labCurve, labChannels);
-    expect(gpu.length).toBe(FLOAT_CURVE_TABLE_SIZE * 3);
+    const gpu = resolveConversion({ settings, labStyleToneCurve: labCurve, labStyleChannelCurves: labChannels }).curves;
+    expect(gpu.length).toBe(CURVE_TABLE_SIZE * 3);
     for (let i = 0; i < 256; i += 1) {
-      const position = (i / 255) * (FLOAT_CURVE_TABLE_SIZE - 1);
+      const position = (i / 255) * (CURVE_TABLE_SIZE - 1);
       const lower = Math.floor(position);
-      const upper = Math.min(lower + 1, FLOAT_CURVE_TABLE_SIZE - 1);
+      const upper = Math.min(lower + 1, CURVE_TABLE_SIZE - 1);
       for (let channel = 0; channel < 3; channel += 1) {
-        const offset = channel * FLOAT_CURVE_TABLE_SIZE;
+        const offset = channel * CURVE_TABLE_SIZE;
         // Shader interpolation, using the same input coordinate as the slide.
         const mapped = gpu[offset + lower] + (gpu[offset + upper] - gpu[offset + lower]) * (position - lower);
         expect(Math.abs(cpu.data[i * 4 + channel] - Math.round(expected[i * 3 + channel] * 255))).toBeLessThanOrEqual(1);

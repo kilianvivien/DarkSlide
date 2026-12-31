@@ -77,37 +77,40 @@ impl<'a, T: Sample> Source<'a, T> {
 }
 
 #[derive(Clone, Copy)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[derive(serde::Deserialize)]
 pub struct Bounds { pub x: usize, pub y: usize, pub width: usize, pub height: usize }
 
 #[derive(Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode { Spots, Scratches, Both }
 
 /// Low repairs only the surest marks and suggests nothing. High repairs the same
 /// marks as normal and suggests more.
 #[derive(Clone, Copy, PartialEq, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(rename_all = "lowercase"))]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Level { Low, Normal, High }
 
 /// A colour from 0 to 255, at any depth.
 #[derive(Clone, Copy)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[derive(serde::Deserialize)]
 pub struct Code { pub r: f64, pub g: f64, pub b: f64 }
 
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[derive(serde::Deserialize, serde::Serialize)]
 pub struct Spot { pub cx: f64, pub cy: f64, pub radius: f64 }
 
 /// The user's crop. The bounds of a rotated one reach past its corners.
 #[derive(Clone, Copy)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(rename_all = "camelCase"))]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct View { pub cosine: f64, pub sine: f64, pub rotated_width: f64, pub rotated_height: f64, pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
 
 /// `DustRequest` in `src/utils/dustSearch.ts`.
 #[derive(Clone)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(rename_all = "camelCase"))]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Request {
     pub level: Level,
     pub mode: Mode,
@@ -130,19 +133,19 @@ impl Request {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(serde::Serialize)]
 pub struct Point { pub x: f64, pub y: f64 }
 
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind"))]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind")]
 pub enum Mark {
     Spot { cx: f64, cy: f64, radius: f64 },
     Path { points: Vec<Point>, radius: f64, width_along_path: Vec<f64> },
 }
 
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(serde::Serialize)]
 pub struct SpotEvidence {
     /// Density added over the surroundings: middle channel.
     pub signal: f64,
@@ -163,7 +166,7 @@ pub struct SpotEvidence {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(serde::Serialize)]
 pub struct LineEvidence {
     /// Typical density added along the line; negative where dye was scraped off.
     pub signal: f64,
@@ -183,15 +186,15 @@ pub struct LineEvidence {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[cfg_attr(feature = "serde", serde(untagged))]
+#[derive(serde::Serialize)]
+#[serde(untagged)]
 pub enum Evidence { Spot(SpotEvidence), Line(LineEvidence) }
 
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(serde::Serialize)]
 pub struct Proposal { pub mark: Mark, pub evidence: Evidence }
 
 /// What the scan shows of dust, before anything is decided.
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(serde::Serialize)]
 pub struct Findings { pub proposals: Vec<Proposal>, pub soft: Vec<Spot> }
 
 // ------------------------------------------------------------------- Proposals

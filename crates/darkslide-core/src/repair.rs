@@ -23,7 +23,8 @@ pub enum Shape {
 
 /// Positions and sizes are fractions of the image, as the interface stores them.
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(from = "stored::StoredMark"))]
+#[derive(serde::Deserialize)]
+#[serde(from = "stored::StoredMark")]
 pub struct Mark {
     pub shape: Shape,
     pub radius: f64,
@@ -33,7 +34,6 @@ pub struct Mark {
 }
 
 /// `DustMark` in `src/types.ts`.
-#[cfg(feature = "serde")]
 mod stored {
     use super::{Mark, Shape};
     use serde::Deserialize;

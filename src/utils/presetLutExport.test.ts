@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { createDefaultSettings } from '../constants';
 import type { FilmProfile } from '../types';
-import { parseCubeLut, sampleCubeLut } from './cubeLut';
+import { parseCubeLut } from './cubeLut';
+import { sampleCubeLut } from '../test/fixtures/luts/sampleCubeLut';
 import { processImageData } from './imagePipeline';
 import { bakePresetToCubeLut } from './presetLutExport';
 import { buildSyntheticNegativeLutText } from '../test/fixtures/luts/syntheticNegativeLut';

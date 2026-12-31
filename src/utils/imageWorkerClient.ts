@@ -50,6 +50,7 @@ import {
 } from '../types';
 import { appendDiagnostic } from './diagnostics';
 import { pushToast } from './toastStore';
+import { loadImageKernels } from './imageKernels';
 import { accumulateHistogram, buildEmptyHistogram, composeCameraColorMatrix, computeHighlightDensity } from './imagePipeline';
 import { getExtensionFromFormat, sanitizeFilenameBase } from './fileNames';
 import { getBlobUrlDiagnostics } from './blobUrlTracker';
@@ -457,6 +458,8 @@ export class ImageWorkerClient {
     this.onGPUDeviceLost = options.onGPUDeviceLost;
     this.onExportStateChange = options.onExportStateChange;
     this.worker = this.createWorker();
+    // Early, so that the first picture does not wait for it.
+    void loadImageKernels();
   }
 
   private createWorker() {
@@ -1544,7 +1547,10 @@ export class ImageWorkerClient {
   async decode(payload: DecodeRequest, onProgress?: ProgressReport, readAgain?: () => Promise<ArrayBuffer>) {
     this.cachedPreviewSource = null;
     const cachedPayload = this.cloneDecodeRequest(payload, readAgain);
-    const decoded = await this.request<DecodedImage>('decode', payload, decodeTransfer(payload), onProgress);
+    // Roll matching, histograms and the shader's numbers need the engine here too.
+    const [decoded] = await Promise.all([
+      this.request<DecodedImage>('decode', payload, decodeTransfer(payload), onProgress), loadImageKernels(),
+    ]);
     this.decodeCache.set(payload.documentId, {
       payload: cachedPayload,
       estimatedFilmBaseSample: decoded.estimatedFilmBaseSample ?? null,

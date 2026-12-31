@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createDefaultSettings, DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS, FILM_PROFILES, LAB_STYLE_PROFILES_MAP } from '../constants';
 import type { FilmProfile, WorkspaceDocument } from '../types';
-import { processFloatRaster, resolveDensityInversionParams } from './imagePipeline';
+import { processFloatRaster, resolveDensityInversion } from './imagePipeline';
 import { createRawImportProfile } from './rawImport';
 import { buildProfileSettingsForDocument, createPresetRecipe, refitTone, resolveDocumentProfile, resolveProfileApplication, switchConversion, usesMeasuredBalance, withNeutralChannelGains } from './presetRecipe';
 import { encodeProfileForTransport, validateDarkslideFile } from './presetStore';
@@ -92,7 +92,9 @@ describe('preset conversion recipes', () => {
     document.settings = structuredClone(document.rawImportProfile.defaultSettings);
     const preset = createPresetRecipe(document, document.rawImportProfile, { id: 'custom-raw', name: 'RAW look' }, []);
     const applied = buildProfileSettingsForDocument(preset, document);
-    const resolved = resolveDensityInversionParams(applied, true, 'negative', preset.id, document.estimatedFilmBase, document.estimatedDensityBalance);
+    const resolved = resolveDensityInversion({
+      settings: applied, isColor: true, filmType: 'negative', profileId: preset.id, estimatedFilmBaseSample: document.estimatedFilmBase, estimatedDensityBalance: document.estimatedDensityBalance,
+    });
     expect(applied.filmBaseSample).toBeNull();
     expect(resolved.baseSampleSource).toBe('conservative-fallback');
     expect(resolved.baseConfidence).toBe(0);

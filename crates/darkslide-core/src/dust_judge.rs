@@ -9,7 +9,8 @@ use crate::pixels::{CoreError, Sample};
 
 /// Why a mark is only suggested.
 #[derive(Clone, Copy, PartialEq, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize), serde(rename_all = "camelCase"))]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Reason {
     /// The picture nearby holds similar detail.
     BusyGround,
@@ -26,12 +27,12 @@ pub enum Reason {
 }
 
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(serde::Serialize)]
 pub struct Candidate { pub mark: Mark, pub evidence: Evidence, pub reason: Reason }
 
 /// The two groups never mix: only the first one may change the picture.
 #[derive(Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(serde::Serialize)]
 pub struct DustReport { pub repair: Vec<Mark>, pub review: Vec<Candidate> }
 
 #[derive(Clone, Copy, PartialEq, Debug)]

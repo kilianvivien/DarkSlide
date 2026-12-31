@@ -6,10 +6,10 @@ import {
   isInvertingCubeLut,
   isValidCubeLut,
   parseCubeLut,
-  sampleCubeLut,
   serializeCubeLut,
   serializeCubeLutForJson,
 } from './cubeLut';
+import { sampleCubeLut } from '../test/fixtures/luts/sampleCubeLut';
 import {
   buildSyntheticNegativeLutText,
   SYNTHETIC_NEGATIVE_LUT_SIZE,
@@ -122,7 +122,7 @@ describe('parseCubeLut', () => {
   });
 });
 
-describe('sampleCubeLut', () => {
+describe('a LUT in the engine', () => {
   it('reproduces the input for an identity LUT', () => {
     const lut = buildIdentityLut(17);
 

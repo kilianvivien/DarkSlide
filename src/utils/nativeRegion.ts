@@ -44,9 +44,8 @@ export async function readBands(
   const grid = flatField && { gridWidth: flatField.gridWidth, gridHeight: flatField.gridHeight };
   const prepare = packNativeRequest({
     id, path, width, height, geometry, marks, mirror, flatField: grid, format: 'tiff',
-    spatial: { noiseReduction: 0, sharpenRadius: 0, sharpenAmount: 0 },
   }, {
-    parameters: new Float64Array(), curves: new Float32Array(), head: new Uint8Array(),
+    lut: new Float32Array(), head: new Uint8Array(),
     ...flatFieldParts(flatField && getFlatFieldTables(flatField)),
   });
   const { crop } = geometry;

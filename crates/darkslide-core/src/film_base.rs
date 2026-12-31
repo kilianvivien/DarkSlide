@@ -52,8 +52,8 @@ type Triple = [f64; 3];
 /// length covered by its best straight edge, `passed_over` the number of lighter
 /// or equal strips that were rejected.
 #[derive(Debug, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind"))]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind")]
 pub enum Measure {
     ClearFilm { tone: Triple, edge: f64, touches_border: bool, passed_over: usize },
     Lightest { tone: Triple, trusted: bool },

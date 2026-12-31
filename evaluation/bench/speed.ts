@@ -9,9 +9,10 @@ import { findDust } from '../../src/utils/dustSearch';
 import { encodeExportRaster } from '../../src/utils/exportEncoder';
 import { detectFrame } from '../../src/utils/frameDetection';
 import { copyQuarterTurn } from '../../src/utils/highDepthGeometry';
-import { ImageKernels, setImageKernels, setImageModule } from '../../src/utils/imageKernels';
-import { computeRawDensityBalance, processFloatRaster, processImageData, releaseScratchBuffers } from '../../src/utils/imagePipeline';
-import { estimateFilmBase16, estimateStartupTone, rgb16ToRgba8 } from '../../src/utils/rawImport';
+import { requireImageKernels, setImageModule } from '../../src/utils/imageKernels';
+import { computeRawDensityBalance, processFloatRaster, processImageData } from '../../src/utils/imagePipeline';
+import { estimateFilmBase16, measureTone, rgb16ToRgba8 } from '../../src/utils/rawImport';
+import { sampleGrid } from '../../src/utils/scanSamples';
 import { decodeTiffRaster } from '../../src/utils/tiff';
 
 class NodeImageData {
@@ -22,7 +23,7 @@ class NodeImageData {
 const [wasmPath, reportPath, filter] = process.argv.slice(2);
 const module = new WebAssembly.Module(readFileSync(wasmPath));
 setImageModule(module);
-const kernels = new ImageKernels(module);
+const kernels = requireImageKernels();
 const WIDTH = 6048;
 const HEIGHT = 4032;
 
@@ -107,26 +108,20 @@ await stage('import: 16-bit to 8-bit preview', none, () => rgb16ToRgba8(source, 
 await stage('import: film base', none, () => estimateFilmBase16(source, WIDTH, HEIGHT));
 const base = estimateFilmBase16(source, WIDTH, HEIGHT);
 if (base) await stage('import: density balance', none, () => computeRawDensityBalance(source, WIDTH, HEIGHT, base.sample));
-await stage('import: startup tone', none, () => estimateStartupTone(source, WIDTH, HEIGHT, 3, 65535, base));
+await stage('import: startup tone', none, () => measureTone(sampleGrid(source, WIDTH, HEIGHT, 3, 65535), base).startupTone);
 const tiff = await (await encodeExportRaster({ width: WIDTH, height: HEIGHT, data: floats }, exportOptions('image/tiff'))).blob.arrayBuffer();
 await stage('import: 16-bit TIFF decode', none, () => decodeTiffRaster(tiff), (decoded) => decoded.rgb16);
 await stage('detect: frame', () => image(2048, 1365), (input) => detectFrame(input.data, input.width, input.height));
 await stage('detect: dust', none, () => findDust({ data: source, width: WIDTH, height: HEIGHT, channels: 3 }, { sensitivity: 50, maxRadius: 8, mode: 'both', filmBase: base?.sample ?? null }), (found) => found.map((mark) => ({ ...mark, id: '' })));
 
 await stage('export: dust repair, 150 marks', none, () => applyDustRemoval16(source, WIDTH, HEIGHT, { marks } as never));
-setImageKernels(kernels);
 await stage('export: geometry, no rotation', none, () => copyQuarterTurn(source, WIDTH, HEIGHT, 0, { x: 0, y: 0, width: WIDTH, height: HEIGHT }));
 await stage('export: geometry, 1.5 degrees (WASM)', none, () => kernels.transform(source, WIDTH, HEIGHT, 6000, 4000, [70, 90, 6152, 4189, Math.cos(Math.PI / 120), Math.sin(Math.PI / 120), 0]));
 await stage('export: colour (WASM)', raster, (input) => processFloatRaster(input, { settings: cleanSettings, isColor: true, comparisonMode: 'processed' }).data);
 await stage('export: colour, noise, sharpen (WASM)', raster, (input) => processFloatRaster(input, { settings: spatialSettings, isColor: true, comparisonMode: 'processed' }).data);
-setImageKernels(null);
-releaseScratchBuffers();
 await stage('export: 16-bit TIFF', none, () => encodeExportRaster({ width: WIDTH, height: HEIGHT, data: floats }, exportOptions('image/tiff')), blobBytes);
 await stage('export: 16-bit TIFF at 3000 px', none, () => encodeExportRaster({ width: WIDTH, height: HEIGHT, data: floats }, exportOptions('image/tiff', 3000)), blobBytes);
 await stage('export: 16-bit PNG', none, () => encodeExportRaster({ width: WIDTH, height: HEIGHT, data: floats }, exportOptions('image/png')), async (encoded) => pngPixels(await blobBytes(encoded)));
-setImageKernels(kernels);
 await stage('8-bit CPU: colour, 2048 px', () => image(2048, 1365), (input) => [processImageData(input, { settings: cleanSettings, isColor: true, comparisonMode: 'processed' }), digest(input.data)]);
 await stage('8-bit CPU: colour, noise, sharpen, 2048 px', () => image(2048, 1365), (input) => [processImageData(input, { settings: spatialSettings, isColor: true, comparisonMode: 'processed' }), digest(input.data)]);
-setImageKernels(null);
-await stage('8-bit CPU: colour, no WASM, 2048 px', () => image(2048, 1365), (input) => [processImageData(input, { settings: cleanSettings, isColor: true, comparisonMode: 'processed' }), digest(input.data)]);
 if (reportPath && reportPath !== '-') writeFileSync(reportPath, `${JSON.stringify(report, null, 1)}\n`);

@@ -1,6 +1,6 @@
 //! Full-size 16-bit exports made without the web view: the scan never leaves
-//! this process. The interface sends a job that says exactly what to do, with
-//! the parameters it worked out itself, and saves the finished file by its id.
+//! this process. The interface sends a job that says exactly what to do, and
+//! saves the finished file by its id.
 //! See `src/utils/nativeExport.ts` for the other end.
 
 use std::borrow::Cow;
@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use darkslide_core::repair::{Mark, Repair};
-use darkslide_core::spatial::Spatial;
+use darkslide_core::recipe::{Recipe, Resolved};
 use darkslide_core::{flat_field as flat_field_rows, quarter_turn, transform, Channels, Conversion, Pixels};
 use flate2::{Compress, Compression, FlushCompress, Status};
 use rayon::prelude::*;
@@ -168,10 +168,6 @@ struct Geometry {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct JobSpatial { noise_reduction: f64, sharpen_radius: f64, sharpen_amount: f64 }
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct FlatFieldGrid { grid_width: usize, grid_height: usize }
 
 /// The flat-field map and its tables, as made by `getFlatFieldTables`.
@@ -188,7 +184,7 @@ impl FlatField {
 
 /// How many values of each table follow the description, in this order.
 #[derive(Deserialize)]
-struct Lengths { parameters: usize, curves: usize, head: usize, gains: usize, decode: usize, encode: usize }
+struct Lengths { lut: usize, head: usize, gains: usize, decode: usize, encode: usize }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -203,7 +199,8 @@ struct Description {
     flat_field: Option<FlatFieldGrid>,
     marks: Vec<Mark>,
     geometry: Geometry,
-    spatial: JobSpatial,
+    /// None for a job that only reads rows.
+    recipe: Option<Recipe>,
     lengths: Lengths,
 }
 
@@ -217,9 +214,9 @@ pub struct Job {
     flat_field: Option<FlatField>,
     marks: Vec<Mark>,
     geometry: Geometry,
-    spatial: Spatial,
-    parameters: Vec<f64>,
-    curves: Vec<f32>,
+    /// The original samples without one.
+    recipe: Option<Resolved>,
+    lut: Vec<f32>,
     /// The file up to its first pixel, written by the interface.
     head: Vec<u8>,
 }
@@ -245,18 +242,19 @@ impl Job {
     pub fn parse(mut bytes: &[u8]) -> Result<Self, String> {
         let bytes = &mut bytes;
         let d: Description = describe(bytes)?;
-        let doubles = |bytes: &[u8]| bytes.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().expect("eight bytes"))).collect();
         Ok(Job {
-            parameters: doubles(take(bytes, d.lengths.parameters, 8)?),
-            curves: floats(take(bytes, d.lengths.curves, 4)?),
+            lut: floats(take(bytes, d.lengths.lut, 4)?),
             head: take(bytes, d.lengths.head, 1)?.to_vec(),
             flat_field: FlatField::take(bytes, d.flat_field, [d.lengths.gains, d.lengths.decode, d.lengths.encode])?,
             id: d.id, path: d.path, format: d.format, width: d.width, height: d.height, mirror: d.mirror,
             marks: d.marks,
             geometry: d.geometry,
-            spatial: Spatial { noise_reduction: d.spatial.noise_reduction, sharpen_radius: d.spatial.sharpen_radius, sharpen_amount: d.spatial.sharpen_amount },
+            recipe: d.recipe.map(|recipe| recipe.resolve()),
         })
     }
+
+    /// How many rows away a finished pixel can depend on.
+    fn reach(&self) -> usize { self.recipe.as_ref().map_or(0, |recipe| recipe.spatial.reach()) }
 
     pub fn size(&self) -> (usize, usize) { (self.width, self.height) }
 
@@ -272,7 +270,7 @@ impl Job {
             return Err("The export request has an impossible crop.".to_string());
         }
         // Reach decides how large the bands are, so it must stay small.
-        if self.spatial.reach() > 1000 { return Err("The export request has an impossible radius.".to_string()); }
+        if self.reach() > 1000 { return Err("The export request has an impossible radius.".to_string()); }
         Ok(())
     }
 }
@@ -315,24 +313,26 @@ impl Renderer<'_> {
     /// Converted RGB for some rows. Like `planBands` in `conversionBands.ts`,
     /// it reads as many extra rows as sharpening and noise reduction need, so
     /// the result does not depend on where the bands are cut.
-    fn rows(&self, conversion: &mut Conversion, first: usize, count: usize) -> Vec<f32> {
+    fn rows(&self, conversion: &mut Option<Conversion>, first: usize, count: usize) -> Vec<f32> {
         let crop = &self.job.geometry.crop;
         let stride = crop.width * 3;
-        let reach = self.job.spatial.reach();
+        let reach = self.job.reach();
         let above = reach.min(first);
         let below = reach.min(crop.height - first - count);
         let mut band = vec![0f32; (above + count + below) * stride];
         self.read_rows(first - above, &mut band);
-        conversion.run(&mut band, 3);
-        self.job.spatial.apply(&mut band, crop.width);
+        if let (Some(conversion), Some(recipe)) = (conversion, &self.job.recipe) {
+            conversion.run(&mut band, 3);
+            recipe.spatial.apply(&mut band, crop.width, 3);
+        }
         band.truncate((above + count) * stride);
         band.drain(..above * stride);
         band
     }
 }
 
-/// A worker-only recipe (e.g. LUT) still needs the exact floating-point
-/// geometry of a native export. Keep one prepared negative between bands.
+/// An export the worker finishes itself, because it is made smaller, still needs
+/// the exact floating-point geometry of a native export. Keep one prepared negative between bands.
 #[derive(Default)]
 pub struct BandSource(Mutex<Option<(Job, Arc<Scan>)>>);
 
@@ -417,16 +417,15 @@ pub fn render(job: &Job, scan: &Scan, report: &(dyn Fn(&str, f64) + Sync)) -> Re
     let data = prepare(job, scan, report)?;
     let renderer = Renderer { job, data: &data, scan };
     let (stride, height) = (job.geometry.crop.width * 3, job.geometry.crop.height);
-    let rows = height.div_ceil(rayon::current_num_threads() * 4).max(job.spatial.reach()).max(1);
+    let rows = height.div_ceil(rayon::current_num_threads() * 4).max(job.reach()).max(1);
     let bands = height.div_ceil(rows);
     let done = AtomicUsize::new(0);
     let step = match job.format { Format::Tiff => "Converting the image", Format::Png => "Converting and compressing the image" };
     let start = if job.marks.is_empty() { 0.0 } else { 0.3 };
     report(step, start);
     let finished = || report(step, start + (1.0 - start) * (done.fetch_add(1, Ordering::Relaxed) + 1) as f64 / bands as f64);
-    let new_conversion = || Conversion::new(&job.parameters, &job.curves);
-    if new_conversion().is_none() { return Err("The export request has invalid parameters.".to_string()); }
-    let new_conversion = || new_conversion().expect("checked above");
+    let new_conversion = || job.recipe.as_ref().and_then(|recipe| Conversion::new(&recipe.parameters, &recipe.curves, &job.lut));
+    if job.recipe.is_some() && new_conversion().is_none() { return Err("The export request has an incomplete LUT.".to_string()); }
 
     match job.format {
         Format::Tiff => {
@@ -474,13 +473,11 @@ mod tests {
     use std::io::Read;
 
     fn job(format: Format, turns: Option<u8>, crop: Crop) -> Job {
-        // Mode "original": samples pass through, only the files are tested here.
-        let mut parameters = vec![0.0; 93];
-        parameters[49] = 0.0;
+        // Samples pass through: only the files are tested here.
         Job {
             id: "a".into(), path: String::new(), format, width: 40, height: 30, mirror: false, flat_field: None, marks: vec![],
             geometry: Geometry { crop, turns, rotated_width: 40.0, rotated_height: 30.0, cosine: 1.0, sine: 0.0 },
-            spatial: Spatial::default(), parameters, curves: vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0], head: b"head".to_vec(),
+            recipe: None, lut: vec![], head: b"head".to_vec(),
         }
     }
     fn scan() -> Scan { Scan { width: 40, height: 30, data: (0..40 * 30 * 3).map(|v| (v * 18) as u16).collect() } }
@@ -552,7 +549,7 @@ mod tests {
         assert!(run(job(Format::Tiff, Some(0), Crop { x: usize::MAX, y: 0, width: 5, height: 5 })));
         assert!(run(job(Format::Tiff, None, Crop { x: 0, y: 0, width: 0, height: 5 })));
         assert!(run(Job { width: 41, ..job(Format::Tiff, Some(0), Crop { x: 0, y: 0, width: 4, height: 3 }) }));
-        assert!(run(Job { parameters: vec![], ..job(Format::Tiff, Some(0), Crop { x: 0, y: 0, width: 4, height: 3 }) }));
+        assert!(run(Job { recipe: Some(Recipe::default().resolve()), lut: vec![0.0], ..job(Format::Tiff, Some(0), Crop { x: 0, y: 0, width: 4, height: 3 }) }));
         assert!(Job::parse(&[]).is_err() && Job::parse(&[255, 255, 255, 255, 1]).is_err());
     }
 

@@ -1,4 +1,4 @@
-import { getSpatialReach, processFloatRaster, processImageData } from './imagePipeline';
+import { processFloatRaster, processImageData, resolveConversion } from './imagePipeline';
 
 import type { ConversionRecipe } from './imagePipeline';
 
@@ -17,7 +17,7 @@ export type BandPlan = { first: number; rows: number; above: number; below: numb
  * than that margin, so a margin only reaches into the next band.
  */
 export function planBands(height: number, count: number, args: ConversionRecipe): BandPlan[] {
-  const reach = args.comparisonMode === 'processed' ? getSpatialReach(args.settings) : 0;
+  const { reach } = resolveConversion(args);
   const rows = Math.max(Math.ceil(height / count), reach, 1);
   const bands: BandPlan[] = [];
   for (let first = 0; first < height; first += rows) {

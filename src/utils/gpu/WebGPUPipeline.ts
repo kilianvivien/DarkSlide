@@ -7,15 +7,15 @@ import {
 } from '../../types';
 import {
   type ConversionRecipe,
-  buildCurveLutBuffer,
-  buildProcessingUniforms,
-  FLOAT_CURVE_TABLE_SIZE,
+  resolveConversion,
+  toUniforms,
 } from '../imagePipeline';
+import { CURVE_TABLE_SIZE, loadImageKernels } from '../imageKernels';
 import { cubeLutSignature } from '../cubeLut';
 import tiledRenderShader from './shaders/tiledRender.wgsl?raw';
 
 const PROCESSING_UNIFORM_BYTES = 92 * 4;
-const CURVE_LUT_BYTES = FLOAT_CURVE_TABLE_SIZE * 3 * 4;
+const CURVE_LUT_BYTES = CURVE_TABLE_SIZE * 3 * 4;
 // Minimum storage-buffer binding for the profile LUT when none is active.
 const EMPTY_CUBE_LUT_BYTES = 3 * 4;
 const BLUR_UNIFORM_BYTES = 32;
@@ -250,7 +250,8 @@ export class WebGPUPipeline {
     }
 
     try {
-      const device = await adapter.requestDevice();
+      // It works out what the shader converts with.
+      const [device] = await Promise.all([adapter.requestDevice(), loadImageKernels()]);
       const adapterName = await WebGPUPipeline.readAdapterName(adapter);
       const module = device.createShaderModule({ code: tiledRenderShader });
       const pipelines = await createRenderPipelines(device, module);
@@ -498,7 +499,7 @@ export class WebGPUPipeline {
     conversion: ConversionRecipe,
     sourceKey?: string,
   ) {
-    const { settings, labStyleToneCurve, labStyleChannelCurves, cubeLut = null } = conversion;
+    const { settings, cubeLut = null } = conversion;
     const applyProcessing = conversion.comparisonMode === 'processed';
     this.assertUsable();
 
@@ -542,7 +543,8 @@ export class WebGPUPipeline {
       this.uploadedSourceKey = sourceKey ?? null;
     }
 
-    const processingUniforms = buildProcessingUniforms(conversion);
+    const resolved = resolveConversion(conversion);
+    const processingUniforms = toUniforms(resolved);
     const processingUniformsHash = hashFloat32Array(processingUniforms);
     if (processingUniformsHash !== this.lastProcessingUniformsHash) {
       this.device.queue.writeBuffer(
@@ -553,7 +555,7 @@ export class WebGPUPipeline {
       this.lastProcessingUniformsHash = processingUniformsHash;
     }
 
-    const curveLut = buildCurveLutBuffer(settings, labStyleToneCurve, labStyleChannelCurves);
+    const curveLut = resolved.curves;
     const curveLutHash = hashFloat32Array(curveLut);
     if (curveLutHash !== this.lastCurveLutHash) {
       this.device.queue.writeBuffer(this.curveLutBuffer, 0, curveLut);

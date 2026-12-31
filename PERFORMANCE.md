@@ -25,15 +25,15 @@ The lockfiles are part of the change; image 0.25 and UTIF 3.1 remain in place.
   missing native measurements, scans up to 2048 pixels on the long side and
   scans over the 60 MP worker high-depth limit. An unavailable native command
   can also trigger a worker fallback.
-- Without WebGPU the desktop worker sends RGBA previews and a conversion
-  recipe to the native Rust kernel. It applies the byte-based spatial filters
-  and measures the histogram after conversion.
-- Rust WebAssembly kernels handle high-depth geometry, per-pixel conversion,
-  and flat-field correction inside the worker. Built-in profiles use the kernels;
-  parsed ICC curves and cube LUTs retain the TypeScript reference path.
-  Failed WASM loading uses the reference pipeline. Spatial noise reduction and
-  sharpening retain their existing order. Large WASM instances are released after
-  export because linear memory cannot shrink.
+- The interface describes a conversion once, as a recipe in JSON: settings,
+  film, lab style, analysis and colour spaces. `Recipe::resolve` in Rust turns it
+  into the 93 numbers and curve tables that the desktop app, the browser and the
+  WebGPU shader all use. The main thread loads the same module when the app opens.
+- Rust does the whole conversion, LUTs, embedded ICC profiles, noise reduction,
+  sharpening and histogram included. There is no TypeScript version. Without
+  WebAssembly the app says so. Large WASM instances are released after export
+  because linear memory cannot shrink.
+- Without WebGPU the desktop worker sends RGBA previews and the recipe to Rust.
 - Tone edits reuse immutable preview pixels and the GPU source upload. Worker
   epochs, document identities, geometry, and dust marks invalidate the relevant
   caches. Dust repair survives tone changes; analysis caches evict oldest entries.
@@ -42,7 +42,7 @@ The lockfiles are part of the change; image 0.25 and UTIF 3.1 remain in place.
   JSON array of every byte. JPEG and 8-bit PNG retain browser-native encoding.
 - Settings and batch dialogs load on first use and remain mounted afterward.
   Production main JavaScript is approximately 903 KB, with separate 47 KB settings
-  and 31 KB batch chunks. The worker includes a separate 44 KB WASM asset.
+  and 31 KB batch chunks. The Rust core is a separate WASM asset of 918 KB (301 KB gzip).
 
 ## TIFF correctness
 
@@ -171,7 +171,7 @@ cargo test --locked -p darkslide-core --all-features
 ```
 
 CI rebuilds the kernels before type checking and JavaScript tests so source and
-binary cannot silently drift. The kernels have no third-party Rust dependencies.
+binary cannot silently drift. The core depends on `libm`, `serde` and `serde_json`, and on `rayon` for the desktop.
 Rust is one workspace: `darkslide-core` (pixels), `darkslide-raw` (camera files),
 `darkslide-wasm` (the browser module), `darkslide-raw-wasm` (the browser's RAW reader) and `src-tauri` (the desktop app). All are
 built into `target/` at the root.
@@ -439,3 +439,22 @@ Not tested: Windows, Linux, phones, and computers with less memory. The limits a
 
 Reproduce with `npm run build`, then `npm run bench:roll` and
 `npm run bench:browser -- memory`.
+
+## Conversion in Rust only
+
+Measured on 31 December 2026 with `npm run bench:speed`: a synthetic 24 MP negative,
+Node 24, one thread. Every result has the same hash as before, so the pixels are equal.
+
+| Stage | Before | After |
+| --- | ---: | ---: |
+| Import: density balance | 38 ms | 14 ms |
+| Import: starting tone | 9 ms | 3 ms |
+| 16-bit export: colour | 1370 ms | 1357 ms |
+| 16-bit export: colour, noise reduction, sharpening | 2600 ms | 2033 ms |
+| 8-bit preview without WebGPU, 2048 px | 182 ms | 153 ms |
+| The same with noise reduction and sharpening | 404 ms | 257 ms |
+
+Conversions with a LUT or an embedded ICC profile used TypeScript in 1.4.0 and now
+read the same tables as all others. In 1,500 random edits they differ from 1.4.0 by at
+most 1 of 255 in 8 bits, and by up to 3 where strong sharpening enlarges it. Linear
+16-bit output differs by up to 110 of 65535 in a few dark or steep samples.

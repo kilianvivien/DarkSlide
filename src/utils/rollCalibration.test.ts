@@ -21,7 +21,7 @@ function frame(id: string, base: Triple = FILM, changes: Partial<RollFrame> & { 
     inputProfileId: 'srgb',
     locked: false,
     toneRange,
-    startupTone: fitStartupTone(toneRange),
+    startupTone: fitStartupTone(toneRange!),
     analysis: {
       filmBase: { sample: sampleAt(base), source, confidence: source === 'in-frame' ? 0.5 : 0.95, rejectedCandidates: 0, clamped: false },
       densityBalance: balance,
@@ -52,7 +52,7 @@ describe('calibrateRoll', () => {
     expect(analysis.filmBase.confidence).toBeGreaterThan(0.6);
     // The picture is 0.2 denser above the true film base than it seemed.
     expect(toneRange!.low).toBeCloseTo(0.4, 3);
-    expect(startupTone).toEqual(fitStartupTone(toneRange));
+    expect(startupTone).toEqual(fitStartupTone(toneRange!));
     expect(result.measuredFrom).not.toContain('bare');
   });
 

@@ -1,18 +1,25 @@
 import type { ProgressReport } from './activityStore';
 import type { DustReport, DustRequest, DustSource, FoundSpot } from './dustSearch';
 import type { FilmBaseMeasure, PixelBox } from './filmBaseFinder';
-import type { DustMark } from '../types';
+import type { ColorProfileId, DustMark, FilmBaseResolvedSource, DensityBalance } from '../types';
 
-// The Rust engine in the browser, `crates/darkslide-wasm`. The generated module
-// is reproducible with `npm run build:kernels`. A worker loads it once. Film
-// base, dust and repairs exist only there; conversion still has a TypeScript
-// version for when it is missing.
+// The Rust engine in the browser, `crates/darkslide-wasm`: everything that is
+// measured on a scan or done to its pixels. The generated module is
+// reproducible with `npm run build:kernels`. The page and every worker load it
+// once.
 interface KernelExports extends WebAssembly.Exports {
   memory: WebAssembly.Memory;
   allocate: (kind: number, length: number) => number;
   pointer: (handle: number) => number;
   release: (handle: number) => void;
-  process: (data: number, channels: number, params: number, curves: number) => number;
+  version: () => number;
+  resolve: (recipe: number, parameters: number, curves: number) => number;
+  begin: (parameters: number, curves: number, lut: number) => number;
+  process: (data: number, count: number, channels: number) => number;
+  positives: (data: number) => number;
+  spatial: (data: number, count: number, width: number, channels: number, noiseReduction: number, sharpenRadius: number, sharpenAmount: number) => number;
+  histogram: (data: number, first: number, count: number, counts: number) => number;
+  ask: (question: number, first: number, second: number) => number;
   transform: (source: number, width: number, height: number, output: number, params: number) => number;
   flat_field: (data: number, params: number, gains: number, decode: number, encode: number) => number;
   downscale: (source: number, output: number, params: number) => number;
@@ -29,10 +36,50 @@ interface KernelExports extends WebAssembly.Exports {
 type Samples = Float32Array | Float64Array | Uint16Array | Uint8Array;
 /** Codes of a scan. */
 export type Pixels = Uint16Array | Uint8Array | Uint8ClampedArray;
-const BATCH_PIXELS = 16384;
+/** Of the `version` in `crates/darkslide-wasm`. */
+const VERSION = 1;
+const BATCH_PIXELS = 65536;
+const FLOAT = 0;
 const DOUBLE = 1;
 const BYTE = 3;
-const kindOf = (data: Pixels) => (data.BYTES_PER_ELEMENT === 2 ? 2 : BYTE);
+const kindOf = (data: Pixels | Float32Array | Float64Array) => (
+  data instanceof Float64Array ? DOUBLE : data instanceof Float32Array ? FLOAT : data.BYTES_PER_ELEMENT === 2 ? 2 : BYTE);
+const REFUSED = 'The image engine refused the request.';
+
+const PARAMETERS = 93;
+/** Entries per channel of the curve tables. */
+export const CURVE_TABLE_SIZE = 4096;
+
+/** How density above the film base becomes a positive, and on what evidence. */
+export interface DensityInversionParams {
+  enabled: boolean;
+  gamma: [number, number, number];
+  /** Density of clear film, in the colour space of the inversion. */
+  baseDensity: [number, number, number];
+  /** Brings the contrast of the dye layers in line with green. */
+  densityScale: [number, number, number];
+  baseSampleSource: FilmBaseResolvedSource;
+  densityScaleSource: DensityBalance['source'] | 'neutral';
+  /** 1 for a picked base, 0 without any. */
+  baseConfidence: number;
+  /** A conservative reference had to be used, or a measurement was refused. */
+  lowConfidence: boolean;
+}
+
+/** What a conversion runs on: `Resolved` in `recipe.rs`. */
+export interface ResolvedConversion {
+  /** The first 92 are `Uniforms` in tiledRender.wgsl. */
+  parameters: Float64Array;
+  /** Red, green and blue, one after the other. */
+  curves: Float32Array;
+  /** Strengths in percent; zero leaves a step out. */
+  spatial: { noiseReduction: number; sharpenRadius: number; sharpenAmount: number };
+  /** How many rows away a converted pixel can depend on. */
+  reach: number;
+  density: DensityInversionParams;
+  /** Where the negative is inverted. A film base must be picked in the same. */
+  inversionSpace: ColorProfileId;
+}
 
 export class ImageKernels {
   private readonly exports: KernelExports;
@@ -44,6 +91,7 @@ export class ImageKernels {
       this.report?.(new TextDecoder().decode(new Uint8Array(this.exports.memory.buffer, step, length)), fraction);
     };
     this.exports = new WebAssembly.Instance(module, { env: { progress } }).exports as KernelExports;
+    if (this.exports.version?.() !== VERSION) throw new Error(OTHER_VERSION);
   }
   get memoryBytes() { return this.exports.memory.buffer.byteLength; }
   private allocate(kind: number, length: number) {
@@ -59,11 +107,11 @@ export class ImageKernels {
           : new Float32Array(this.exports.memory.buffer, pointer, length);
   }
   /** Copies the arrays in, runs the work with their handles, and frees them. */
-  private withBuffers<T>(arrays: Array<Pixels | Float64Array>, work: (...handles: number[]) => T): T {
+  private withBuffers<T>(arrays: Array<Pixels | Float32Array | Float64Array>, work: (...handles: number[]) => T): T {
     const handles: number[] = [];
     return this.guard(() => {
       for (const array of arrays) {
-        const kind = array instanceof Float64Array ? DOUBLE : kindOf(array);
+        const kind = kindOf(array);
         const handle = this.allocate(kind, array.length); handles.push(handle);
         this.view(kind, handle, array.length).set(array);
       }
@@ -82,7 +130,7 @@ export class ImageKernels {
     }
   }
   private takeBytes(handle: number) {
-    if (!handle) throw new Error('The image engine refused the request.');
+    if (!handle) throw new Error(REFUSED);
     const bytes = (this.view(BYTE, handle, this.exports.length(handle)) as Uint8Array).slice();
     this.exports.release(handle);
     return bytes;
@@ -93,7 +141,7 @@ export class ImageKernels {
   private read(trace: boolean, data: Pixels, width: number, height: number, channels: 3 | 4, box: number[] = []) {
     if (data.length < width * height * channels) throw new Error('The scan is incomplete.');
     const step = this.withBuffers([Float64Array.of(width, height, ...box)], (params) => this.exports.read_begin(Number(trace), params));
-    if (!step) throw new Error('The image engine refused the request.');
+    if (!step) throw new Error(REFUSED);
     const rows = Math.min(height, step * Math.max(1, Math.round(64 / step)));
     const stride = width * channels;
     const part = this.allocate(kindOf(data), rows * stride);
@@ -101,7 +149,7 @@ export class ImageKernels {
       for (let row = 0; row < height; row += rows) {
         const count = Math.min(rows, height - row);
         this.view(kindOf(data), part, rows * stride).set(data.subarray(row * stride, (row + count) * stride));
-        if (!this.exports.read_add(part, width, count, channels)) throw new Error('The image engine refused the request.');
+        if (!this.exports.read_add(part, width, count, channels)) throw new Error(REFUSED);
       }
       return this.exports.read_end();
     }, [part]);
@@ -152,42 +200,94 @@ export class ImageKernels {
     });
   }
 
-  process(data: Float32Array, channels: number, params: Float64Array, curves: Float32Array) {
-    this.convert(data.length, channels, params, curves,
-      (batch, offset) => batch.set(data.subarray(offset, offset + batch.length)),
-      (batch, offset) => data.set(batch, offset));
+  /** Works out what a recipe, as JSON, converts with. */
+  resolve(recipe: string): ResolvedConversion {
+    const [parameters, curves] = [new Float64Array(PARAMETERS), new Float32Array(CURVE_TABLE_SIZE * 3)];
+    const rest = this.withBuffers([new TextEncoder().encode(recipe), parameters, curves], (text, p, c) => {
+      const answer = this.takeJson(this.exports.resolve(text, p, c)) as Omit<ResolvedConversion, 'parameters' | 'curves'>;
+      parameters.set(this.view(DOUBLE, p, parameters.length));
+      curves.set(this.view(FLOAT, c, curves.length));
+      return answer;
+    });
+    return { ...rest, parameters, curves };
   }
-  // The same conversion on 8-bit RGBA. Alpha is left alone.
-  processBytes(data: Uint8ClampedArray, params: Float64Array, curves: Float32Array) {
-    this.convert(data.length, 4, params, curves,
-      (batch, offset) => { for (let i = 0; i < batch.length; i += 1) batch[i] = data[offset + i] / 255; },
-      (batch, offset) => {
-        for (let i = 0; i < batch.length; i += 4) {
-          data[offset + i] = Math.round(batch[i] * 255);
-          data[offset + i + 1] = Math.round(batch[i + 1] * 255);
-          data[offset + i + 2] = Math.round(batch[i + 2] * 255);
-        }
-      });
+  private begin({ parameters, curves }: ResolvedConversion, lut: Float32Array | null) {
+    this.withBuffers([parameters, curves, ...(lut ? [lut] : [])], (p, c, l = 0) => {
+      if (!this.exports.begin(p, c, l)) throw new Error('The LUT is damaged.');
+    });
   }
-  private convert(total: number, channels: number, params: Float64Array, curves: Float32Array,
-    read: (batch: Float32Array, offset: number) => void, write: (batch: Float32Array, offset: number) => void) {
+  /**
+   * Converts a picture in place: floats, or 8-bit RGBA. It goes through in
+   * strips, with the rows around them that sharpening and noise reduction read.
+   * `counts` takes the histogram of 8-bit pictures.
+   */
+  convert(data: Float32Array | Uint8Array | Uint8ClampedArray, width: number, channels: 3 | 4, conversion: ResolvedConversion, lut: Float32Array | null, counts?: Float64Array) {
+    if (!data.length) return;
+    const { reach, spatial: { noiseReduction, sharpenRadius, sharpenAmount } } = conversion;
+    this.begin(conversion, lut);
+    const stride = width * channels;
+    const height = data.length / stride;
+    // Rows within reach of two strips are converted twice, so strips are much taller.
+    const rows = Math.min(height, Math.max(1, Math.floor(BATCH_PIXELS / width), reach * 24));
+    const kind = kindOf(data);
     const handles: number[] = [];
-    try {
-      const p = this.allocate(1, params.length); handles.push(p);
-      const c = this.allocate(0, curves.length); handles.push(c);
-      const length = Math.min(total, BATCH_PIXELS * channels);
-      const d = this.allocate(0, length); handles.push(d);
-      this.view(1, p, params.length).set(params);
-      this.view(0, c, curves.length).set(curves);
-      for (let offset = 0; offset < total; offset += length) {
-        const count = Math.min(length, total - offset);
-        // The padding in the last batch is never copied back to the raster.
-        read(this.view(0, d, count) as Float32Array, offset);
-        if (!this.exports.process(d, channels, p, c)) throw new Error('Invalid image kernel parameters.');
-        // The first batch builds tables, which can move the memory.
-        write(this.view(0, d, count) as Float32Array, offset);
+    this.guard(() => {
+      const held = Math.min(height, rows + 2 * reach) * stride;
+      const part = this.allocate(kind, held); handles.push(part);
+      if (counts) handles.push(this.allocate(DOUBLE, counts.length));
+      // Rows of the original that the strip before has replaced.
+      let before = data.slice(0, 0);
+      for (let first = 0; first < height; first += rows) {
+        const own = Math.min(rows, height - first);
+        const above = before.length / stride;
+        const end = Math.min(height, first + own + reach);
+        const length = (end - first + above) * stride;
+        const view = this.view(kind, part, held);
+        view.set(before);
+        view.set(data.subarray(first * stride, end * stride), before.length);
+        if (reach) before = data.slice(Math.max(0, first + own - reach) * stride, (first + own) * stride);
+        if (!this.exports.process(part, length, channels)
+          || (reach && !this.exports.spatial(part, length, width, channels, noiseReduction, sharpenRadius, sharpenAmount))) throw new Error(REFUSED);
+        if (counts && !this.exports.histogram(part, above * stride, own * stride, handles[1])) throw new Error(REFUSED);
+        // Tables are built on the way, which can move the memory.
+        data.set(this.view(kind, part, held).subarray(above * stride, (above + own) * stride), first * stride);
       }
-    } finally { handles.forEach((handle) => this.exports.release(handle)); }
+      counts?.set(this.view(DOUBLE, handles[1], counts.length));
+    }, handles);
+  }
+  /** The positive of 8-bit RGBA before any tone, in codes that are neither rounded nor clipped. */
+  positives(data: Uint8ClampedArray, conversion: ResolvedConversion, lut: Float32Array | null) {
+    this.begin(conversion, lut);
+    const result = new Float64Array(data.length);
+    for (let first = 0; first < data.length; first += BATCH_PIXELS * 4) {
+      const part = data.subarray(first, first + BATCH_PIXELS * 4);
+      this.withBuffers([part], (pixels) => {
+        const found = this.exports.positives(pixels);
+        if (!found) throw new Error(REFUSED);
+        result.set(this.view(DOUBLE, found, part.length), first);
+        this.exports.release(found);
+      });
+    }
+    return result;
+  }
+  /** Adds 8-bit RGBA to counts of red, green, blue and brightness. */
+  countTones(data: Uint8ClampedArray, counts: Float64Array) {
+    const handles: number[] = [];
+    this.guard(() => {
+      const length = Math.min(data.length, BATCH_PIXELS * 16);
+      handles.push(this.allocate(BYTE, length), this.allocate(DOUBLE, counts.length));
+      for (let first = 0; first < data.length; first += length) {
+        const part = data.subarray(first, first + length);
+        this.view(BYTE, handles[0], length).set(part);
+        if (!this.exports.histogram(handles[0], 0, part.length, handles[1])) throw new Error(REFUSED);
+      }
+      counts.set(this.view(DOUBLE, handles[1], counts.length));
+    }, handles);
+  }
+  /** Answers one `Question` of `crates/darkslide-wasm`, about up to two sets of pixels. */
+  ask(question: object, ...pixels: Array<Pixels>): unknown {
+    return this.withBuffers([new TextEncoder().encode(toJson(question)), ...pixels], (text, first = 0, second = 0) => (
+      this.takeJson(this.exports.ask(text, first, second))));
   }
   flatField(data: Uint16Array, width: number, height: number, gridWidth: number, gridHeight: number,
     gains: Float32Array, decode: Float32Array, encode: Uint16Array) {
@@ -255,26 +355,27 @@ export class ImageKernels {
   }
 }
 
+/** Without what has no value: a missing number has its default in Rust, or counts as unusable. */
+export function toJson(value: object) {
+  return JSON.stringify(value, (_, item: unknown) => (item === null || (typeof item === 'number' && !Number.isFinite(item)) ? undefined : item));
+}
+
 export const NO_ENGINE = 'DarkSlide needs WebAssembly, which this browser does not run. Some security settings turn it off. The desktop app does not depend on the browser.';
 const NOT_DOWNLOADED = 'A part of DarkSlide could not be downloaded. Check the connection and try again.';
+const OTHER_VERSION = 'DarkSlide was updated while it was open. Reload the page to go on.';
 
 let compiled: WebAssembly.Module | null = null;
 let problem = NO_ENGINE;
 let kernels: ImageKernels | null = null;
-let required: ImageKernels | null = null;
-let loading: Promise<ImageKernels | null> | null = null;
-/** For steps that can do without. */
-export function getImageKernels() { return kernels; }
-export function setImageKernels(value: ImageKernels | null) { kernels = value; }
-/** For steps that exist only in Rust. */
+let loading: Promise<void> | null = null;
+/** Throws what to tell the user when it is not there. */
 export function requireImageKernels() {
   if (kernels && !kernels.broken) return kernels;
   if (!compiled) throw new Error(problem);
-  if (kernels) return kernels = new ImageKernels(compiled);
-  return required = required && !required.broken ? required : new ImageKernels(compiled);
+  return kernels = new ImageKernels(compiled);
 }
 /** Tests and benches have no server to load the module from. */
-export function setImageModule(module: WebAssembly.Module) { compiled = module; }
+export function setImageModule(module: WebAssembly.Module) { compiled = module; kernels = null; }
 
 async function download() {
   const url = new URL('./wasm/darkslide_core.wasm', import.meta.url);
@@ -285,28 +386,28 @@ async function download() {
   }
   return null;
 }
+/** Never fails: the first step that needs the engine reports what is wrong. */
 export function loadImageKernels() {
   loading ??= (async () => {
     try {
       if (!compiled) {
         problem = NOT_DOWNLOADED;
         const bytes = await download();
-        if (!bytes) return null;
+        if (!bytes) return;
         problem = NO_ENGINE;
         compiled = await WebAssembly.compile(bytes);
       }
-      kernels ??= new ImageKernels(compiled);
-    } catch { /* reported by the first step that needs it */ } finally {
+      requireImageKernels();
+    } catch { /* reported later */ } finally {
       if (!kernels) loading = null;
     }
-    return kernels;
   })();
   return loading;
 }
 
 // WebAssembly linear memory cannot shrink. Drop a large instance once its
-// buffers have been released, so inactive documents do not retain it. A new one
-// takes its place straight away: previews use it too.
+// buffers have been released, so inactive documents do not retain it. The next
+// step makes a new one.
 export function recycleImageKernels() {
-  if (compiled && kernels && kernels.memoryBytes > 32 * 1024 * 1024) kernels = new ImageKernels(compiled);
+  if (kernels && kernels.memoryBytes > 32 * 1024 * 1024) kernels = null;
 }

@@ -26,7 +26,7 @@ import { savePreferences, UserPreferences } from '../utils/preferenceStore';
 import { saveMaxResidentDocs, MaxResidentDocs } from '../utils/residentDocsStore';
 import { notifyExportFinished, primeExportNotificationsPermission } from '../utils/exportNotifications';
 import { clamp } from '../utils/math';
-import { computeHighlightDensity, getInversionWorkingProfile, resolveDensityInversionParams } from '../utils/imagePipeline';
+import { computeHighlightDensity, resolveConversion, resolveDensityInversion } from '../utils/imagePipeline';
 import { getAutoFrameCrop } from '../utils/frameDetection';
 import { getFilmBaseCorrectionSettings } from '../utils/rawImport';
 import { buildProfileSettingsForDocument, createPresetRecipe, resolveProfileApplication } from '../utils/presetRecipe';
@@ -1410,8 +1410,10 @@ export function useWorkspaceCommands({
     if (isPickingFilmBase) {
       try {
         const inputProfileId = getResolvedInputProfileId(documentState.source, documentState.colorManagement);
-        const sampleProfileId = getInversionWorkingProfile(inputProfileId, documentState.colorManagement.outputProfileId,
-          activeProfile.filmType ?? 'negative', usesColorChannelPipeline(activeProfile), activeProfile.lut ?? null);
+        const sampleProfileId = resolveConversion({
+          inputProfileId, outputProfileId: documentState.colorManagement.outputProfileId,
+          filmType: activeProfile.filmType, isColor: usesColorChannelPipeline(activeProfile), cubeLut: activeProfile.lut,
+        }).inversionSpace;
         const sample = await workerClientRef.current.sampleFilmBase({
           documentId: documentState.id,
           settings: displaySettings,
@@ -1537,19 +1539,19 @@ export function useWorkspaceCommands({
           const isColor = usesColorChannelPipeline({ type: activeProfile.type });
           const inputProfileId = getResolvedInputProfileId(documentState.source, documentState.colorManagement);
           const outputProfileId = documentState.colorManagement.outputProfileId;
-          const filmBaseParams = resolveDensityInversionParams(
-            documentState.settings,
+          const filmBaseParams = resolveDensityInversion({
+            settings: documentState.settings,
             isColor,
-            activeProfile.filmType ?? 'negative',
-            activeProfile.id,
-            documentState.estimatedFilmBase ?? documentState.estimatedFilmBaseSample ?? null,
-            documentState.estimatedDensityBalance ?? null,
+            filmType: activeProfile.filmType,
+            profileId: activeProfile.id,
+            estimatedFilmBaseSample: documentState.estimatedFilmBase ?? documentState.estimatedFilmBaseSample,
+            estimatedDensityBalance: documentState.estimatedDensityBalance,
             inputProfileId,
             outputProfileId,
-            documentState.estimatedFlare ?? null,
-            (documentState.settings.flareCorrection ?? 50) / 100,
-            getLightSourceProfile(documentState.lightSourceId ?? null).spectralBias,
-          );
+            flareFloor: documentState.estimatedFlare,
+            lightSourceBias: getLightSourceProfile(documentState.lightSourceId ?? null).spectralBias,
+            cubeLut: activeProfile.lut,
+          });
           return {
             activePipeline: 'standard',
             profileType: activeProfile.type,

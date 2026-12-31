@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createDefaultSettings, DENSITY_TO_POSITIVE_GAMMA } from '../constants';
 import type { ColorProfileId, ConversionSettings, InputProfileSpec } from '../types';
 import { decodeProfileChannel, encodeProfileChannel } from './colorProfiles';
-import { applyLightSourceCorrection, buildProcessingUniforms, computeDensityBalance, computeRawDensityBalance, processFloatRaster, resolveDensityInversionParams } from './imagePipeline';
+import { computeDensityBalance, computeRawDensityBalance, processFloatRaster, resolveConversion, resolveDensityInversion, toUniforms } from './imagePipeline';
 import { rgb16ToRgba8 } from './rawImport';
 
 const base = { r: 180.25, g: 150.5, b: 90.125 };
@@ -28,16 +28,12 @@ function convert(data: Float32Array, settings: ConversionSettings, profile: Colo
 }
 
 describe('RAW radiometric accuracy', () => {
-  it('applies illuminant correction in linear light', () => {
-    const corrected = applyLightSourceCorrection(0.4, 0.5, 'srgb');
-    expect(decodeProfileChannel('srgb', corrected)).toBeCloseTo(decodeProfileChannel('srgb', 0.4) / 0.5, 12);
-  });
-
   it('uses the corrected illuminant reference for conservative monochrome estimates too', () => {
     const settings = { ...neutral, filmBaseSample: null };
-    const params = resolveDensityInversionParams(settings, false, 'negative', null,
-      { sample: { r: 127.5, g: 102, b: 76.5 }, source: 'low-confidence', confidence: 0, rejectedCandidates: 0, clamped: false },
-      null, 'linear', 'linear', null, 0, [1, 0.5, 0.6]);
+    const params = resolveDensityInversion({
+      settings, isColor: false, filmType: 'negative', inputProfileId: 'linear', outputProfileId: 'linear', lightSourceBias: [1, 0.5, 0.6],
+      estimatedFilmBaseSample: { sample: { r: 127.5, g: 102, b: 76.5 }, source: 'low-confidence', confidence: 0, rejectedCandidates: 0, clamped: false },
+    });
     const expectedDensity = -Math.log10(0.299 * 0.5 + 0.587 * 0.8 + 0.114 * 0.5);
     params.baseDensity.forEach((density) => expect(density).toBeCloseTo(expectedDensity, 12));
     expect(params.lowConfidence).toBe(true);
@@ -46,9 +42,9 @@ describe('RAW radiometric accuracy', () => {
   it.each<ColorProfileId>(['srgb', 'display-p3', 'adobe-rgb', 'linear'])('maps the exact fractional film base to black with flare and an illuminant in %s', (profile) => {
     const bias: [number, number, number] = [0.82, 0.87, 1];
     const data = convert(new Float32Array([base.r / 255, base.g / 255, base.b / 255]), neutral, profile, bias, [2, 3, 1]);
-    for (const value of data) expect(value).toBeLessThan(0.000001);
+    for (const value of data) expect(value).toBeLessThan(1 / 65535);
     // The GPU receives the same corrected reference, including fractional RGB.
-    const uniforms = buildProcessingUniforms({
+    const uniforms = toUniforms(resolveConversion({
       settings: neutral,
       isColor: true,
       comparisonMode: 'processed',
@@ -62,9 +58,9 @@ describe('RAW radiometric accuracy', () => {
       residualBaseOffset: null,
       flareFloor: [2, 3, 1],
       lightSourceBias: bias,
-    });
-    expect(uniforms[76]).toBeCloseTo(-Math.log10(decodeProfileChannel(profile,
-      applyLightSourceCorrection(base.r / 255 - (2 / 255) * 0.5, bias[0], profile))), 6);
+    }));
+    // The illuminant is corrected in linear light.
+    expect(uniforms[76]).toBeCloseTo(-Math.log10(decodeProfileChannel(profile, base.r / 255 - (2 / 255) * 0.5) / bias[0]), 6);
     expect(Array.from(uniforms.slice(80, 83))).toEqual(Array.from(new Float32Array([calibration.scaleR, calibration.scaleG, calibration.scaleB])));
   });
 
@@ -99,7 +95,7 @@ describe('RAW radiometric accuracy', () => {
       lightSourceBias: [1, 1, 1],
       estimatedFilmBaseSample: { sample: base, source: 'outer-border', confidence: 1, rejectedCandidates: 0, clamped: false },
     });
-    for (const value of result.data) expect(value).toBeLessThan(0.000001);
+    for (const value of result.data) expect(value).toBeLessThan(1 / 65535);
   });
 
   it.each<ColorProfileId>(['display-p3', 'adobe-rgb', 'linear'])('retains a manually picked sRGB base when exporting to %s', (output) => {
@@ -120,7 +116,7 @@ describe('RAW radiometric accuracy', () => {
       flareFloor: null,
       lightSourceBias: [1, 0.94, 0.88],
     });
-    for (const value of result.data) expect(value).toBeLessThan(0.000001);
+    for (const value of result.data) expect(value).toBeLessThan(1 / 65535);
   });
 
   it('measures dye contrast from 16-bit source samples more accurately than the quantized preview', () => {

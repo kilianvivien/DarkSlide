@@ -15,18 +15,17 @@ import { parseCubeLut } from '../../src/utils/cubeLut';
 import { toFilmBaseEstimate } from '../../src/utils/filmBaseFinder';
 import { estimateFlare } from '../../src/utils/flareEstimation';
 import {
-  applyCrushGuard, asCameraMeasuredBalance, buildFloatCurveTables, buildProcessingParameters, composeCameraColorMatrix, computeDensityBalance,
-  computeHighlightDensity, computeRawDensityBalance, computeResidualBaseOffset, type ConversionRecipe, processFloatRaster, processImageData,
-  RASTER_BALANCE_LIMIT, resolveEffectiveSettings,
+  asCameraMeasuredBalance, composeCameraColorMatrix, computeDensityBalance, computeHighlightDensity, computeRawDensityBalance,
+  type ConversionRecipe, processFloatRaster, processImageData, RASTER_BALANCE_LIMIT,
 } from '../../src/utils/imagePipeline';
 import { estimateLegacyFilmBase, estimateLegacyFlare } from '../../src/utils/legacyAnalysis';
 import { withNeutralChannelGains, withStartupTone } from '../../src/utils/presetRecipe';
-import { computeBrightPercentileSample, decodeRawIpcPayload, estimateFilmBase, measureTone } from '../../src/utils/rawImport';
+import { decodeRawIpcPayload, estimateFilmBase, measureTone } from '../../src/utils/rawImport';
 import { calibrateRoll, type RollFrame } from '../../src/utils/rollCalibration';
 import { sampleGrid } from '../../src/utils/scanSamples';
 import { findScannerDust, type ScanTrace } from '../../src/utils/scannerDust';
 import { buildSidecarFile, parseSidecar, serializeSidecar } from '../../src/utils/sidecarSettings';
-import { applyDustRemoval, applyDustRemoval16, filmBaseOf, loadEngine, searchDust as search, traceOf } from './goldenEngine';
+import { applyDustRemoval, applyDustRemoval16, filmBaseOf, guardFilmBase, loadEngine, resolveRecipe, searchDust as search, residualBaseOf, traceOf } from './goldenEngine';
 
 class NodeImageData {
   constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
@@ -78,8 +77,7 @@ function measure(scan: Scan, small: ImageData, preview: ImageData, raster: Image
   const prior = raw && (raster
     ? computeDensityBalance(raster, raw.sample, 'srgb', RASTER_BALANCE_LIMIT)
     : computeRawDensityBalance(scan.data, scan.width, scan.height, raw.sample));
-  const guarded = raw && applyCrushGuard(raw, small, () => computeBrightPercentileSample(small.data, small.width, small.height, 4), prior, 'srgb',
-    raster ? RASTER_BALANCE_LIMIT : undefined);
+  const guarded = raw && guardFilmBase(raw, small, prior, raster ? RASTER_BALANCE_LIMIT : undefined);
   const balance = asCameraMeasuredBalance(guarded?.densityBalance ?? null);
   const flare = estimateFlare(preview.data, preview.width, preview.height, guarded?.estimate.sample ?? null, 'srgb');
   const samples = raster ? sampleGrid(preview.data, preview.width, preview.height, 4, 255) : sampleGrid(scan.data, scan.width, scan.height, 3, 65535);
@@ -95,8 +93,7 @@ function measure(scan: Scan, small: ImageData, preview: ImageData, raster: Image
 function measureLegacy(scan: Scan, small: ImageData, preview: ImageData): ConversionAnalysis | null {
   const estimate = estimateLegacyFilmBase(scan.data, scan.width, scan.height, 3, 255 / 65535);
   if (!estimate) return null;
-  const guarded = applyCrushGuard(estimate, small, () => computeBrightPercentileSample(small.data, small.width, small.height, 4),
-    computeRawDensityBalance(scan.data, scan.width, scan.height, estimate.sample), 'srgb');
+  const guarded = guardFilmBase(estimate, small, computeRawDensityBalance(scan.data, scan.width, scan.height, estimate.sample));
   return {
     filmBase: guarded.estimate, densityBalance: scan.matrix ? asCameraMeasuredBalance(guarded.densityBalance) : guarded.densityBalance,
     flare: estimateLegacyFlare(preview.data, preview.width, preview.height), legacy: true,
@@ -152,18 +149,18 @@ function convert(item: Case, scan: Scan, preview: ImageData, tiles: Scan): Steps
   const isColor = profile.type === 'color';
   const base = analysis?.filmBase ?? null;
   const balance = analysis?.densityBalance ?? null;
-  const residual = item.lut ? null
-    : computeResidualBaseOffset(preview, settings, isColor, filmType, input, 'srgb', [1, 1, 1], analysis?.flare ?? null, profile.id, base, balance);
   const recipe: ConversionRecipe = {
     settings, isColor, comparisonMode: 'processed', maskTuning: profile.maskTuning, colorMatrix: composeCameraColorMatrix(profile.colorMatrix, scan.matrix),
     tonalCharacter: profile.tonalCharacter, labStyleToneCurve: lab?.toneCurve, labStyleChannelCurves: lab?.channelCurves,
     labTonalCharacterOverride: lab?.tonalCharacterOverride, labSaturationBias: lab?.saturationBias ?? 0, labTemperatureBias: lab?.temperatureBias ?? 0,
-    highlightDensityEstimate: 0, inputProfileId: input, outputProfileId: 'srgb', profileId: profile.id, filmType, residualBaseOffset: residual,
+    highlightDensityEstimate: 0, inputProfileId: input, outputProfileId: 'srgb', profileId: profile.id, filmType, residualBaseOffset: null,
     flareFloor: analysis?.flare ?? null, lightSourceBias: [1, 1, 1], estimatedFilmBaseSample: base, estimatedDensityBalance: balance, cubeLut: item.lut ?? null,
   };
+  const residual = item.lut ? null : residualBaseOf(preview, recipe);
+  recipe.residualBaseOffset = residual;
   const histogram = processImageData(new ImageData(preview.data.slice(), preview.width, preview.height), recipe);
   recipe.highlightDensityEstimate = computeHighlightDensity(histogram);
-  const curves = buildFloatCurveTables(resolveEffectiveSettings(settings, profile.maskTuning), recipe.labStyleToneCurve, recipe.labStyleChannelCurves);
+  const { parameters, curves } = resolveRecipe(recipe);
 
   const bytes = toBytes(tiles, tiles.width, tiles.height, (x, y) => (y * tiles.width + x) * 3);
   processImageData(bytes, recipe);
@@ -171,10 +168,10 @@ function convert(item: Case, scan: Scan, preview: ImageData, tiles: Scan): Steps
   return {
     'residual base offset': residual,
     'highlight density': recipe.highlightDensityEstimate,
-    parameters: Array.from(buildProcessingParameters(recipe)),
+    parameters,
     curves: Object.fromEntries(Object.entries(curves).map(([name, table]) => {
-      const values = table as Float32Array | null;
-      return [name, values && { hash: hash(values), samples: Array.from({ length: 17 }, (_, i) => values[Math.round((i * (values.length - 1)) / 16)]) }];
+      const values = table as Float32Array;
+      return [name, { hash: hash(values), samples: Array.from({ length: 17 }, (_, i) => values[Math.round((i * (values.length - 1)) / 16)]) }];
     })),
     'pixels, 8 bits': pixels(bytes.data),
     'pixels, 16 bits': pixels(Uint16Array.from(deep.data, (value) => Math.round(Math.max(0, Math.min(1, value)) * 65535))),

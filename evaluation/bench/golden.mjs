@@ -44,7 +44,9 @@ const source = refresh ? `${checkout}/` : root;
 
 const isNumber = (value) => typeof value === 'number';
 const isPixels = (value) => typeof value?.data === 'string' && Boolean(value.hash);
-function comparePixels(expected, actual) {
+/** 1.4.0 converted these without the tables that every other 16-bit export is read from. */
+const WITHOUT_TABLES = ['LUT', 'Phoenix II LUT', 'parsed ICC profile'];
+function comparePixels(expected, actual, path) {
   if (expected.hash === actual.hash) return null;
   const [a, b] = [expected, actual].map(({ data, bits }) => {
     const bytes = Uint8Array.from(Buffer.from(data, 'base64'));
@@ -53,13 +55,14 @@ function comparePixels(expected, actual) {
   if (a.length !== b.length) return `${a.length} samples against ${b.length}`;
   let [different, most] = [0, 0];
   a.forEach((value, i) => { if (value !== b[i]) { different += 1; most = Math.max(most, Math.abs(value - b[i])); } });
-  const allowed = flags.has('--portable') ? (expected.bits === 16 ? 257 : 1) : 0;
+  const allowed = flags.has('--portable') ? (expected.bits === 16 ? 257 : 1)
+    : expected.bits === 16 && path.some((step) => WITHOUT_TABLES.includes(step)) ? 1 : 0;
   return most <= allowed ? null : `${different} of ${a.length} samples differ, by up to ${most} of ${expected.bits === 16 ? 65535 : 255}`;
 }
 /** Every difference, in the order the app takes the steps. */
 function differences(expected, actual, path = []) {
   if (isPixels(expected) && isPixels(actual)) {
-    const problem = comparePixels(expected, actual);
+    const problem = comparePixels(expected, actual, path);
     return problem ? [[path, problem]] : [];
   }
   if (isNumber(expected) && isNumber(actual)) {

@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { ArrowDownUp, Box, Check, ChevronDown, Download, Film, FolderOpen, FolderPlus, Grid3x3, Layers, Pencil, Plus, Search, SlidersHorizontal, Trash2, Upload, X } from 'lucide-react';
 import { DARKSLIDE_PRESET_FILE_VERSION, FILM_PROFILES, LAB_STYLE_PROFILES_MAP, LIGHT_SOURCE_PROFILES } from '../constants';
 import { confirmDeletePreset, isDesktopShell, saveCubeLutFile, savePresetFile, openPresetFile } from '../utils/fileBridge';
+import { loadImageKernels } from '../utils/imageKernels';
 import { CubeLutParseError, parseCubeLut, serializeCubeLut } from '../utils/cubeLut';
 import { bakePresetToCubeLut, createProfileFromCubeLut, cubeLutPerformsInversion } from '../utils/presetLutExport';
 import { encodeProfileForTransport, validateDarkslideFile } from '../utils/presetStore';
@@ -581,6 +582,7 @@ export const PresetsPane: React.FC<PresetsPaneProps> = ({
 
   const handleExportPresetAsCubeLut = async (profile: FilmProfile) => {
     try {
+      await loadImageKernels();
       await saveCubeLutFile(
         serializeCubeLut(
           bakePresetToCubeLut(profile),

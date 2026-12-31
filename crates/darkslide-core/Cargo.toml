@@ -9,10 +9,10 @@ publish = false
 [features]
 # Every core helps. The browser runs on one; both give the same numbers.
 parallel = ["dep:rayon"]
-# Requests and results as the desktop interface exchanges them.
-serde = ["dep:serde"]
 
 [dependencies]
 libm = "0.2"
 rayon = { version = "1.12", optional = true }
-serde = { version = "1.0", features = ["derive"], optional = true }
+# Recipes, requests and results travel as JSON, and film data is kept that way.
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }

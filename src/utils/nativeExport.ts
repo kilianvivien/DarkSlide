@@ -1,5 +1,5 @@
-import type { DustMark } from '../types';
-import type { KernelRecipe } from './imagePipeline';
+import type { CubeLut, DustMark } from '../types';
+import { toJson } from './imageKernels';
 
 /** An export the desktop engine has finished and holds until it is saved. */
 export class NativeExportFile {
@@ -26,14 +26,15 @@ export interface NativeExportDescription {
     cosine: number;
     sine: number;
   };
-  spatial: KernelRecipe['spatial'];
+  /** `Recipe` in recipe.rs. Without one, the job only reads rows. */
+  recipe?: object;
 }
 
 export interface FlatFieldTables { gains: Float32Array; decode: Float32Array; encode: Uint16Array }
 
 export interface NativeExportPlan {
   description: NativeExportDescription;
-  recipe: KernelRecipe;
+  cubeLut: CubeLut | null;
   flatFieldTables: FlatFieldTables | null;
   /** The file up to its first pixel. */
   head: Uint8Array<ArrayBuffer>;
@@ -42,8 +43,7 @@ export interface NativeExportPlan {
 }
 
 export function packNativeExport(id: string, plan: NativeExportPlan, head: Uint8Array): Uint8Array<ArrayBuffer> {
-  const { parameters, curves } = plan.recipe;
-  return packNativeRequest({ ...plan.description, id }, { parameters, curves, head, ...flatFieldParts(plan.flatFieldTables) });
+  return packNativeRequest({ ...plan.description, id }, { lut: plan.cubeLut?.data ?? new Float32Array(), head, ...flatFieldParts(plan.flatFieldTables) });
 }
 
 export function flatFieldParts(tables: FlatFieldTables | null) {
@@ -54,7 +54,7 @@ export function flatFieldParts(tables: FlatFieldTables | null) {
 export function packNativeRequest(content: object, tables: Record<string, ArrayBufferView & { length: number }>): Uint8Array<ArrayBuffer> {
   const parts = Object.values(tables);
   const lengths = Object.fromEntries(Object.entries(tables).map(([name, part]) => [name, part.length]));
-  const description = new TextEncoder().encode(JSON.stringify({ ...content, lengths }));
+  const description = new TextEncoder().encode(toJson({ ...content, lengths }));
   const body = new Uint8Array(4 + description.length + parts.reduce((sum, part) => sum + part.byteLength, 0));
   new DataView(body.buffer).setUint32(0, description.length, true);
   body.set(description, 4);

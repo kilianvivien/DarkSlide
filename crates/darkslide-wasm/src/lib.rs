@@ -7,11 +7,14 @@ use std::cell::RefCell;
 use darkslide_core::film_base::{PictureBox, Search};
 use darkslide_core::repair::{Area, Mark, Repair};
 use darkslide_core::scanner_dust::{self, Trace, Tracer};
-use darkslide_core::{dust_judge, dust_search, Channels, Pixels, Sample};
+use darkslide_core::measure::{self, Calibration, Samples, ToneRange};
+use darkslide_core::recipe::{DensityInversion, FilmBase, Recipe, Resolved, Rgb};
+use darkslide_core::spatial::Spatial;
+use darkslide_core::{dust_judge, dust_search, Channels, ColorSpace, Conversion, InputProfile, Pixels, Sample};
 
 enum Buffer { Float(Vec<f32>), Double(Vec<f64>), Short(Vec<u16>), Byte(Vec<u8>) }
 thread_local! { static BUFFERS: RefCell<Vec<Option<Buffer>>> = const { RefCell::new(Vec::new()) }; }
-thread_local! { static CONVERSION: RefCell<Option<darkslide_core::Conversion>> = const { RefCell::new(None) }; }
+thread_local! { static CONVERSION: RefCell<Option<Conversion>> = const { RefCell::new(None) }; }
 /// A whole scan of 120 megapixels in 8 bits, or of 80 in 16.
 const MAX_BYTES: usize = 512 * 1024 * 1024;
 
@@ -51,21 +54,143 @@ pub extern "C" fn pointer(handle: usize) -> usize {
 }
 #[no_mangle]
 pub extern "C" fn release(handle: usize) { BUFFERS.with(|b| { if let Some(v) = b.borrow_mut().get_mut(handle.wrapping_sub(1)) { *v = None; } }); }
+/// Changes with every change to what these functions take or give. The page
+/// refuses a module of another version: a browser can hold on to an old one.
 #[no_mangle]
-pub extern "C" fn process(data: usize, channels: usize, params: usize, curves: usize) -> bool {
-    if data == params || data == curves { return false; }
+pub extern "C" fn version() -> u32 { 1 }
+
+/// Works out what a `Recipe` converts with. Fills `parameters` and `curves`, and
+/// answers with the rest.
+#[no_mangle]
+pub extern "C" fn resolve(recipe: usize, parameters: usize, curves: usize) -> usize {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Rest { spatial: Spatial, reach: usize, density: DensityInversion, inversion_space: ColorSpace }
+    let rest = BUFFERS.with(|buffers| {
+        let mut b = buffers.borrow_mut();
+        let Some(Buffer::Byte(text)) = b.get(recipe.wrapping_sub(1)).and_then(Option::as_ref) else { return None };
+        let recipe: Recipe = serde_json::from_slice(text).ok()?;
+        let resolved = recipe.resolve();
+        match b.get_mut(parameters.wrapping_sub(1)).and_then(Option::as_mut) {
+            Some(Buffer::Double(out)) if out.len() == resolved.parameters.len() => out.copy_from_slice(&resolved.parameters),
+            _ => return None,
+        }
+        match b.get_mut(curves.wrapping_sub(1)).and_then(Option::as_mut) {
+            Some(Buffer::Float(out)) if out.len() == resolved.curves.len() => out.copy_from_slice(&resolved.curves),
+            _ => return None,
+        }
+        let Resolved { spatial, density, .. } = resolved;
+        Some(Rest { reach: spatial.reach(), spatial, density, inversion_space: recipe.inversion_space() })
+    });
+    rest.map_or(0, |rest| answer(&rest))
+}
+
+/// Gets a conversion ready for `process` and `positives`. `lut` is 0 without one.
+#[no_mangle]
+pub extern "C" fn begin(params: usize, curves: usize, lut: usize) -> bool {
+    BUFFERS.with(|buffers| {
+        let b = buffers.borrow();
+        let get = |id: usize| b.get(id.wrapping_sub(1)).and_then(Option::as_ref);
+        let lut: &[f32] = match (lut, get(lut)) { (0, _) => &[], (_, Some(Buffer::Float(l))) => l, _ => return false };
+        let (Some(Buffer::Double(p)), Some(Buffer::Float(c))) = (get(params), get(curves)) else { return false };
+        CONVERSION.with(|conversion| {
+            let mut conversion = conversion.borrow_mut();
+            if !conversion.as_ref().is_some_and(|known| known.matches(p, c, lut)) { *conversion = Conversion::new(p, c, lut); }
+            conversion.is_some()
+        })
+    })
+}
+/// Converts the first `count` values of a buffer: floats, or 8-bit RGBA.
+#[no_mangle]
+pub extern "C" fn process(data: usize, count: usize, channels: usize) -> bool {
+    BUFFERS.with(|buffers| match buffers.borrow_mut().get_mut(data.wrapping_sub(1)).and_then(Option::as_mut) {
+        Some(Buffer::Float(d)) if count <= d.len() => CONVERSION.with(|conversion| conversion.borrow_mut().as_mut().is_some_and(|conversion| conversion.run(&mut d[..count], channels))),
+        Some(Buffer::Byte(d)) if count <= d.len() && count % 4 == 0 && channels == 4 => CONVERSION.with(|conversion| conversion.borrow_mut().as_mut().is_some_and(|conversion| {
+            // Small, so that the floats stay few.
+            let mut batch = Vec::new();
+            d[..count].chunks_mut(16384 * 4).for_each(|part| conversion.run_bytes(part, &mut batch));
+            true
+        })),
+        _ => false,
+    })
+}
+/// The positive before any tone, of 8-bit RGBA, in codes that are not rounded.
+#[no_mangle]
+pub extern "C" fn positives(data: usize) -> usize {
+    let found = BUFFERS.with(|buffers| match buffers.borrow().get(data.wrapping_sub(1)).and_then(Option::as_ref) {
+        Some(Buffer::Byte(d)) => CONVERSION.with(|conversion| conversion.borrow_mut().as_mut().map(|conversion| conversion.positives(d))),
+        _ => None,
+    });
+    found.map_or(0, |found| keep(Buffer::Double(found)))
+}
+/// Noise reduction and sharpening of the first `count` values, floats or bytes.
+#[no_mangle]
+pub extern "C" fn spatial(data: usize, count: usize, width: usize, channels: usize, noise_reduction: f64, sharpen_radius: f64, sharpen_amount: f64) -> bool {
+    let spatial = Spatial { noise_reduction, sharpen_radius, sharpen_amount };
+    BUFFERS.with(|buffers| match buffers.borrow_mut().get_mut(data.wrapping_sub(1)).and_then(Option::as_mut) {
+        Some(Buffer::Float(d)) if count <= d.len() => { spatial.apply(&mut d[..count], width, channels); true }
+        Some(Buffer::Byte(d)) if count <= d.len() => { spatial.apply(&mut d[..count], width, channels); true }
+        _ => false,
+    })
+}
+/// Adds `count` values of 8-bit RGBA, starting at `first`, to 1024 counts.
+#[no_mangle]
+pub extern "C" fn histogram(data: usize, first: usize, count: usize, counts: usize) -> bool {
+    if data == counts { return false; }
     BUFFERS.with(|buffers| {
         let mut b = buffers.borrow_mut();
-        let Some(mut value) = b.get_mut(data.wrapping_sub(1)).and_then(Option::take) else { return false; };
-        let result = match (&mut value, b.get(params.wrapping_sub(1)).and_then(Option::as_ref), b.get(curves.wrapping_sub(1)).and_then(Option::as_ref)) {
-            (Buffer::Float(d), Some(Buffer::Double(p)), Some(Buffer::Float(c))) => CONVERSION.with(|conversion| {
-                let mut conversion = conversion.borrow_mut();
-                if !conversion.as_ref().is_some_and(|known| known.matches(p, c)) { *conversion = darkslide_core::Conversion::new(p, c); }
-                conversion.as_mut().is_some_and(|conversion| conversion.run(d, channels))
-            }), _ => false,
+        let Some(mut value) = b.get_mut(counts.wrapping_sub(1)).and_then(Option::take) else { return false };
+        let done = match (b.get(data.wrapping_sub(1)).and_then(Option::as_ref), &mut value) {
+            (Some(Buffer::Byte(d)), Buffer::Double(counts)) => match (d.get(first..first.saturating_add(count)), counts.as_mut_slice().try_into()) {
+                (Some(pixels), Ok(counts)) => { measure::count_tones(pixels, counts); true }
+                _ => false,
+            },
+            _ => false,
         };
-        b[data - 1] = Some(value); result
+        b[counts - 1] = Some(value);
+        done
     })
+}
+
+/// What an import asks about a negative. Pixels come in up to two buffers.
+#[derive(serde::Deserialize)]
+#[serde(tag = "ask", rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum Question {
+    /// Samples: every so many pixels, and the grid.
+    Balance { columns: usize, rows: usize, white: f64, film_base: Rgb, #[serde(flatten)] reading: measure::Reading },
+    /// Samples: none, and the grid.
+    Tone { columns: usize, rows: usize, white: f64, film_base: Option<FilmBase>, #[serde(default)] profile: InputProfile },
+    FitTone { range: ToneRange },
+    /// These take a picture in 8-bit RGBA.
+    Guard { width: usize, height: usize, found: Calibration, #[serde(flatten)] reading: measure::Reading },
+    Flare { width: usize, height: usize, film_base: Option<Rgb>, #[serde(default)] profile: InputProfile },
+    ResidualBase { recipe: Box<Recipe> },
+}
+#[no_mangle]
+pub extern "C" fn ask(question: usize, first: usize, second: usize) -> usize {
+    fn reply(question: Question, first: Option<&Buffer>, second: Option<&Buffer>) -> Option<Vec<u8>> {
+        let samples = |columns, rows, white| {
+            let even: &[u16] = match first { Some(Buffer::Short(even)) => even, _ => &[] };
+            let Some(Buffer::Short(grid)) = second else { return None };
+            Some(Samples { even, grid, columns, rows, white }).filter(Samples::fits)
+        };
+        let picture = |width, height| match first { Some(Buffer::Byte(data)) => measure::picture(data, width, height), _ => None };
+        match question {
+            Question::Balance { columns, rows, white, film_base, reading } => serde_json::to_vec(&measure::density_balance(&samples(columns, rows, white)?, film_base, &reading)),
+            Question::Tone { columns, rows, white, film_base, profile } => serde_json::to_vec(&measure::tone(&samples(columns, rows, white)?, film_base, &profile)),
+            Question::FitTone { range } => serde_json::to_vec(&measure::fit_tone(range)),
+            Question::Guard { width, height, found, reading } => serde_json::to_vec(&measure::guard(&picture(width, height)?, found, &reading)),
+            Question::Flare { width, height, film_base, profile } => serde_json::to_vec(&measure::flare(&picture(width, height)?, film_base, &profile)),
+            Question::ResidualBase { recipe } => match first { Some(Buffer::Byte(data)) => serde_json::to_vec(&recipe.residual_base(data)), _ => return None },
+        }.ok()
+    }
+    let found = BUFFERS.with(|buffers| {
+        let b = buffers.borrow();
+        let get = |id: usize| b.get(id.wrapping_sub(1)).and_then(Option::as_ref);
+        let Some(Buffer::Byte(text)) = get(question) else { return None };
+        reply(serde_json::from_slice(text).ok()?, get(first), get(second))
+    });
+    found.map_or(0, |text| keep(Buffer::Byte(text)))
 }
 #[no_mangle]
 pub extern "C" fn transform(source: usize, width: usize, height: usize, output: usize, params: usize) -> bool {
