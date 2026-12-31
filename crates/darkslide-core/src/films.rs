@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use serde::Deserialize;
 
-use crate::recipe::{ColorMatrix, Curve, CurveSet, Film, LabTone, MaskTuning, Settings, TonalCharacter};
+use crate::recipe::{ColorMatrix, Curve, CurveSet, Film, LabTone, MaskTuning, Settings, TonalCharacter, Triple};
 
 /// Contrast of the red and blue dye layers against green.
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -83,6 +83,18 @@ pub fn films() -> &'static Films {
     &FILMS
 }
 
+/// A lamp or panel a film was scanned on.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LightSource { pub id: String, pub name: String, pub spectral_bias: Triple }
+
+pub fn light_sources() -> &'static [LightSource] {
+    static SOURCES: LazyLock<Vec<LightSource>> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../data/light-sources.json")).expect("the light source file is part of the program")
+    });
+    &SOURCES
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +108,7 @@ mod tests {
         let portra = films.profiles.iter().find(|profile| profile.id == "portra-400").unwrap();
         assert_eq!(portra.color_matrix.unwrap()[0], 1.15);
         assert_eq!(portra.default_settings.white_point, Settings::default().white_point);
+        assert_eq!((light_sources().len(), light_sources()[0].spectral_bias), (10, [1.0; 3]));
         for id in DENSITY.stock_balance.keys() {
             assert!(films.profiles.iter().any(|profile| profile.id == *id && profile.kind == FilmKind::Color), "{id}");
         }

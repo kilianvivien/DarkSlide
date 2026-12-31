@@ -5,6 +5,7 @@
 mod color;
 mod conversion;
 mod density;
+pub mod develop;
 pub mod dust_judge;
 pub mod dust_search;
 pub mod film_base;

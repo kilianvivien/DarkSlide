@@ -745,6 +745,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "darkslide-cli"
+version = "0.1.0"
+dependencies = [
+ "darkslide-core",
+ "darkslide-raw",
+ "flate2",
+ "rayon",
+ "serde",
+ "serde_json",
+ "weezl",
+]
+
+[[package]]
 name = "darkslide-core"
 version = "0.1.0"
 dependencies = [

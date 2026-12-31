@@ -1,6 +1,7 @@
 import { ColorManagementSettings, ConversionSettings, CropTab, DensityBalance, DustMark, DustRemovalSettings, ExportOptions, FilmProfile, LabStyleProfile, LightSourceProfile, NotificationSettings, QuickExportPreset } from './types';
 import filmDensity from '../crates/darkslide-core/data/film-density.json';
 import filmProfiles from '../crates/darkslide-core/data/film-profiles.json';
+import lightSources from '../crates/darkslide-core/data/light-sources.json';
 import { clamp } from './utils/math';
 
 export const DEFAULT_DUST_REMOVAL: DustRemovalSettings = {
@@ -261,22 +262,11 @@ export const FILM_BASE_CONFIDENCE: {
   maxCrushedFraction: number;
 } = filmDensity.filmBaseConfidence;
 
-export const LIGHT_SOURCE_PROFILES: LightSourceProfile[] = [
-  { id: 'auto', name: 'Auto (no correction)', colorTemperature: 0, spectralBias: [1, 1, 1], flareCharacteristic: 'medium' },
-  { id: 'daylight', name: 'Generic daylight LED panel', colorTemperature: 5500, spectralBias: [1.0, 0.98, 0.95], flareCharacteristic: 'low' },
-  // CineStill publishes the original CS-LITE as a three-mode 3200-9000K source.
-  // Biases are normalized from those mode temperatures so Cool stays blue-heavy,
-  // White lands near daylight, and Warm behaves like a tungsten-balanced source.
-  // We keep the legacy `cs-lite` id on the neutral White mode for saved defaults/docs.
-  { id: 'cs-lite-cool', name: 'CineStill CS-LITE Cool (Color Negative)', colorTemperature: 9000, spectralBias: [0.82, 0.87, 1.0], flareCharacteristic: 'low' },
-  { id: 'cs-lite', name: 'CineStill CS-LITE White (B&W)', colorTemperature: 5600, spectralBias: [1.0, 0.94, 0.88], flareCharacteristic: 'low' },
-  { id: 'cs-lite-warm', name: 'CineStill CS-LITE Warm (Slide)', colorTemperature: 3200, spectralBias: [1.0, 0.72, 0.48], flareCharacteristic: 'low' },
-  { id: 'skier', name: 'Skier Sunray Copy Box 3', colorTemperature: 5600, spectralBias: [1.0, 0.97, 0.93], flareCharacteristic: 'low' },
-  { id: 'valoi', name: 'VALOI easy35 / Pluto LED', colorTemperature: 5000, spectralBias: [1.0, 0.94, 0.87], flareCharacteristic: 'medium' },
-  { id: 'kaiser', name: 'Kaiser Slimlite Plano', colorTemperature: 5300, spectralBias: [1.0, 0.96, 0.91], flareCharacteristic: 'low' },
-  { id: 'lomo', name: 'Lomography DigitaLIZA+ LED', colorTemperature: 6000, spectralBias: [0.92, 0.96, 1.0], flareCharacteristic: 'medium' },
-  { id: 'tablet', name: 'iPad / tablet backlight', colorTemperature: 6500, spectralBias: [0.88, 0.94, 1.0], flareCharacteristic: 'high' },
-];
+// CineStill publishes the original CS-LITE as a three-mode 3200-9000K source.
+// Biases are normalized from those mode temperatures so Cool stays blue-heavy,
+// White lands near daylight, and Warm behaves like a tungsten-balanced source.
+// We keep the legacy `cs-lite` id on the neutral White mode for saved defaults/docs.
+export const LIGHT_SOURCE_PROFILES = lightSources as LightSourceProfile[];
 
 const CS_LITE_LIGHT_SOURCE_IDS = ['cs-lite-cool', 'cs-lite', 'cs-lite-warm'] as const;
 

@@ -4,13 +4,15 @@
 //! (past the end of the strip, or through sprocket holes) has the same shape
 //! but sits a distinct step lighter than the clear film beside it.
 //!
-//! What was found becomes an estimate in `src/utils/filmBaseFinder.ts`. Sums
-//! keep their order and rounding to `f32` stays where it is, so that every
-//! computer gets the same numbers.
+//! What was found becomes an estimate in `Measure::estimate`, and for the app in
+//! `src/utils/filmBaseFinder.ts`. Sums keep their order and rounding to `f32`
+//! stays where it is, so that every computer gets the same numbers.
 
-use crate::math::round;
+use crate::color::Transfer;
+use crate::math::{pow, round};
 use crate::parallel::*;
 use crate::pixels::{Pixels, Sample};
+use crate::recipe::{BaseEvidence, FilmBase};
 
 /// Cells along the longer side.
 const GRID_CELLS: usize = 250;
@@ -57,6 +59,26 @@ type Triple = [f64; 3];
 pub enum Measure {
     ClearFilm { tone: Triple, edge: f64, touches_border: bool, passed_over: usize },
     Lightest { tone: Triple, trusted: bool },
+}
+
+impl Measure {
+    /// The same as `toFilmBaseEstimate` in `filmBaseFinder.ts`.
+    pub fn estimate(&self) -> FilmBase {
+        let code = |density: f64| (round(Transfer::Srgb.encode(pow(10.0, -density)) * 25500.0) / 100.0).clamp(1.0, 255.0);
+        match self {
+            // From 0.7 at the weakest accepted edge to 1 for an unbroken one.
+            Self::ClearFilm { tone, edge, touches_border, passed_over } => FilmBase {
+                sample: tone.map(code).into(),
+                source: if *touches_border { BaseEvidence::OuterBorder } else { BaseEvidence::FrameRebate },
+                confidence: 0.7 + 0.3 * ((edge - MIN_EDGE) / (1.0 - MIN_EDGE)), rejected_candidates: *passed_over as f64, clamped: false,
+            },
+            Self::Lightest { tone, trusted } => FilmBase {
+                sample: tone.map(code).into(),
+                source: if *trusted { BaseEvidence::InFrame } else { BaseEvidence::LowConfidence },
+                confidence: if *trusted { 0.5 } else { 0.0 }, rejected_candidates: 0.0, clamped: false,
+            },
+        }
+    }
 }
 
 /// In pixels. Nothing inside it can be film base, but it still counts as the

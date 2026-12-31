@@ -40,7 +40,8 @@ impl ColorSpace {
             Self::Linear => Transfer::Gamma { gamma: 1.0 },
         }
     }
-    fn to_xyz(self) -> Matrix {
+    /// Light to XYZ under D65.
+    pub fn to_xyz(self) -> [f64; 9] {
         match self {
             Self::Srgb | Self::Linear => SRGB_TO_XYZ,
             Self::DisplayP3 => [0.48657095, 0.26566769, 0.19821729, 0.22897456, 0.69173852, 0.07928691, 0.0, 0.04511338, 1.04394437],
@@ -81,7 +82,8 @@ impl InputProfile {
 impl Transfer {
     /// As the conversion and the shader take it: 0 for sRGB, or the gamma.
     pub(crate) fn mode(self) -> f64 { match self { Self::Srgb => 0.0, Self::Gamma { gamma } => gamma } }
-    pub(crate) fn decode(self, value: f64) -> f64 {
+    /// A stored value to light.
+    pub fn decode(self, value: f64) -> f64 {
         let v = value.clamp(0.0, 1.0);
         match self {
             Self::Gamma { gamma } => pow(v, gamma),

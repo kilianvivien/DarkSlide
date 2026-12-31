@@ -47,7 +47,7 @@ pub struct Reading {
 
 /// Outside of these a measurement failed. It is refused, not cut off.
 const SMALLEST_SCALE: f64 = 0.4;
-fn largest_scale() -> f64 { 2.0 }
+pub(crate) fn largest_scale() -> f64 { 2.0 }
 
 /// Denser than this above the base is sensor noise, or clipped.
 const LEAST_TRANSMITTANCE: f64 = 1e-3;
@@ -268,7 +268,7 @@ pub fn flare(picture: &Pixels<u8>, film_base: Option<Rgb>, profile: &InputProfil
 pub struct ToneRange { pub low: f64, pub high: f64 }
 
 /// Added to the starting settings of one negative.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartupTone {
     pub exposure: f64,

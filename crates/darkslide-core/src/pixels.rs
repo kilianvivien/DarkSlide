@@ -13,6 +13,8 @@ pub enum CoreError {
     TooLarge,
     WrongLength { expected: usize, actual: usize },
     BadDustRequest,
+    /// Its table does not have the size it says.
+    BadLut,
 }
 
 impl fmt::Display for CoreError {
@@ -22,6 +24,7 @@ impl fmt::Display for CoreError {
             Self::TooLarge => write!(f, "The picture is too large."),
             Self::WrongLength { expected, actual } => write!(f, "The picture should have {expected} samples, not {actual}."),
             Self::BadDustRequest => write!(f, "The dust search request is not valid."),
+            Self::BadLut => write!(f, "The LUT is incomplete."),
         }
     }
 }

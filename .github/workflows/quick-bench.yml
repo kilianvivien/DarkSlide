@@ -33,6 +33,11 @@ jobs:
       # On one core, as in the browser, then shared between cores.
       - run: cargo test --locked -p darkslide-core
       - run: cargo test --locked -p darkslide-core --all-features
+      # The command line, and the examples on a picture they draw themselves.
+      - run: cargo test --locked -p darkslide-cli
+      - run: cargo run --locked --release -p darkslide-core --example convert
+      - run: cargo run --locked --release -p darkslide-core --example list_doubtful_marks
+      - run: cargo run --locked --release -p darkslide-core --example repair_chosen_marks
       - run: npm run bench:quick
       # The full set needs private scans and stays local.
       - run: npm run bench:golden -- --public --portable

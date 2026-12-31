@@ -60,6 +60,17 @@ mod stored {
     }
 }
 
+impl From<&crate::dust_search::Mark> for Mark {
+    fn from(mark: &crate::dust_search::Mark) -> Self {
+        use crate::dust_search::Mark as Found;
+        let (shape, radius) = match mark {
+            Found::Spot { cx, cy, radius } => (Shape::Spot { center: (*cx, *cy) }, *radius),
+            Found::Path { points, radius, width_along_path } => (Shape::Path { points: points.iter().map(|p| (p.x, p.y)).collect(), widths: width_along_path.clone() }, *radius),
+        };
+        Mark { shape, radius, manual: false, detected: true }
+    }
+}
+
 /// A rectangle of the image, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Area { pub x: usize, pub y: usize, pub width: usize, pub height: usize }
