@@ -24,8 +24,8 @@ tauri-plugin-fs = "2.8.0"
 tauri-plugin-notification = "2.8.1"
 tauri-plugin-updater = "2.14.1"
 tauri-plugin-process = "2.4.0"
-rawler = "0.8"
 rayon = "1.12"
+darkslide-raw = { path = "../crates/darkslide-raw" }
 darkslide-core = { path = "../crates/darkslide-core", features = ["parallel", "serde"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 bytemuck = "1.25"

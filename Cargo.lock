@@ -727,11 +727,11 @@ version = "1.4.0"
 dependencies = [
  "bytemuck",
  "darkslide-core",
+ "darkslide-raw",
  "flate2",
  "libc",
  "objc2-foundation",
  "percent-encoding",
- "rawler",
  "rayon",
  "serde",
  "serde_json",
@@ -750,6 +750,14 @@ version = "0.1.0"
 dependencies = [
  "rayon",
  "serde",
+]
+
+[[package]]
+name = "darkslide-raw"
+version = "0.1.0"
+dependencies = [
+ "rawler",
+ "rayon",
 ]
 
 [[package]]

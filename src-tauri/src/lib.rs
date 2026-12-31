@@ -3,7 +3,6 @@ mod analysis;
 mod export;
 mod export_activity;
 mod file_access;
-mod film_demosaic;
 #[cfg(target_os = "macos")]
 mod large_buffers;
 mod preview_conversion;
@@ -13,13 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use rawler::decoders::RawDecodeParams;
-use rawler::rawsource::RawSource;
-use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
-use rawler::imgop::sensor::SensorType;
-use rawler::pixarray::Color2D;
-use rawler::rawimage::RawPhotometricInterpretation;
-use rayon::prelude::*;
+use darkslide_raw::{RawScan, ReadOptions, Source, Step};
 use serde::{Deserialize, Serialize};
 use file_access::{FileAccess, IMAGE_EXTENSIONS, RAW_EXTENSIONS, TEXT_EXTENSIONS};
 use tauri::menu::{AboutMetadataBuilder, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
@@ -73,19 +66,8 @@ struct PendingOpenedFilesState {
     listener_ready: bool,
 }
 
-struct DecodedRaw {
-    width: u32,
-    height: u32,
-    data: Vec<u16>,
-    orientation: Option<u16>,
-    // Set when `data` is camera-native RGB: the matrix that maps it to sRGB.
-    camera_to_srgb: Option<[f32; 9]>,
-}
-
-impl DecodedRaw {
-    fn into_scan(self) -> export::Scan {
-        export::Scan { width: self.width as usize, height: self.height as usize, data: self.data }
-    }
+fn into_scan(raw: RawScan) -> export::Scan {
+    export::Scan { width: raw.width as usize, height: raw.height as usize, data: raw.data }
 }
 
 struct DecodeLimiter {
@@ -141,7 +123,7 @@ fn raw_decode_limiter() -> &'static DecodeLimiter {
     LIMITER.get_or_init(|| DecodeLimiter::new(RAW_DECODE_CONCURRENCY))
 }
 
-fn encode_raw_header(decoded: &DecodedRaw) -> Result<Vec<u8>, String> {
+fn encode_raw_header(decoded: &RawScan) -> Result<Vec<u8>, String> {
     let expected_samples = u64::from(decoded.width)
         .checked_mul(u64::from(decoded.height))
         .and_then(|value| value.checked_mul(3))
@@ -172,7 +154,7 @@ fn encode_raw_header(decoded: &DecodedRaw) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn encode_raw_ipc_payload(decoded: &DecodedRaw) -> Result<Vec<u8>, String> {
+fn encode_raw_ipc_payload(decoded: &RawScan) -> Result<Vec<u8>, String> {
     let mut bytes = encode_raw_header(decoded)?;
     append_raw_samples(&mut bytes, &decoded.data);
     Ok(bytes)
@@ -190,7 +172,7 @@ fn append_raw_samples(bytes: &mut Vec<u8>, data: &[u16]) {
 async fn run_raw_decode<T: Send + 'static>(
     path: String,
     classic: bool,
-    finish: impl FnOnce(DecodedRaw) -> Result<T, String> + Send + 'static,
+    finish: impl FnOnce(RawScan) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     // Developing a RAW takes seconds; keep it off the main (UI) thread.
     tauri::async_runtime::spawn_blocking(move || {
@@ -201,9 +183,6 @@ async fn run_raw_decode<T: Send + 'static>(
     .map_err(|error| error.to_string())?
 }
 
-// `classic` gives the pixels DarkSlide 1.3 worked from. Edits saved by 1.3 are
-// analysed on them, as a small change can make its film base finder choose
-// another area.
 /// Runs a file task off the interface thread, with what the user has allowed.
 async fn with_file_access<T: Send + 'static>(
     app: tauri::AppHandle,
@@ -227,7 +206,7 @@ async fn warm_scan(app: tauri::AppHandle, path: String) -> Result<(), String> {
         if cache.get(&path).is_some() || !cache.has_room_for_neighbour() { return Ok(()); }
         let decoded = decode_raw_pixels(path.to_str().ok_or("Unsupported path.")?, false)?;
         let header = encode_raw_header(&decoded)?;
-        cache.keep(&path, Arc::new(decoded.into_scan()), header);
+        cache.keep(&path, Arc::new(into_scan(decoded)), header);
         Ok(())
     }).await.map_err(|error| error.to_string())?
 }
@@ -262,150 +241,13 @@ async fn decode_raw_binary(app: tauri::AppHandle, path: String, classic: Option<
         cache.reserve_decode();
         let decoded = decode_raw_pixels(&path, classic)?;
         let bytes = if full { encode_raw_ipc_payload(&decoded)? } else { encode_raw_header(&decoded)? };
-        if !classic { cache.keep(Path::new(&path), Arc::new(decoded.into_scan()), bytes[..RAW_IPC_HEADER_BYTES].to_vec()); }
+        if !classic { cache.keep(Path::new(&path), Arc::new(into_scan(decoded)), bytes[..RAW_IPC_HEADER_BYTES].to_vec()); }
         Ok(bytes)
     }).await.map_err(|error| error.to_string())??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
-// sRGB primaries to XYZ (D65), as rawler uses for its own calibration.
-const SRGB_TO_XYZ_D65: [[f32; 3]; 3] = [
-    [0.4124564, 0.3575761, 0.1804375],
-    [0.2126729, 0.7151522, 0.0721750],
-    [0.0193339, 0.1191920, 0.9503041],
-];
-
-// Camera RGB -> sRGB for white-balanced camera data, built the way rawler's
-// calibration builds it: rows of (XYZ->camera x sRGB->XYZ) normalized so a
-// neutral stays neutral, then inverted. DarkSlide applies it to the inverted
-// positive, whose channels the film base has already balanced, so it can
-// restore colour separation without ever pushing a negative's channels below
-// zero.
-fn camera_to_srgb_matrix(raw_image: &rawler::RawImage) -> Option<[f32; 9]> {
-    use rawler::imgop::xyz::Illuminant;
-
-    let matrix = raw_image
-        .color_matrix
-        .get(&Illuminant::D65)
-        .or_else(|| raw_image.color_matrix.values().next())?;
-    camera_to_srgb_from_xyz_to_camera(matrix)
-}
-
-fn camera_to_srgb_from_xyz_to_camera(matrix: &[f32]) -> Option<[f32; 9]> {
-    if matrix.len() != 9 {
-        return None;
-    }
-    let mut rgb_to_camera = [[0.0f32; 3]; 3];
-    for (row, values) in rgb_to_camera.iter_mut().enumerate() {
-        for (column, value) in values.iter_mut().enumerate() {
-            *value = (0..3).map(|k| matrix[row * 3 + k] * SRGB_TO_XYZ_D65[k][column]).sum();
-        }
-        let sum: f32 = values.iter().sum();
-        if !sum.is_finite() || sum.abs() < 1e-6 {
-            return None;
-        }
-        values.iter_mut().for_each(|value| *value /= sum);
-    }
-    let [[a, b, c], [d, e, f], [g, h, i]] = rgb_to_camera;
-    let determinant = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
-    if !determinant.is_finite() || determinant.abs() < 1e-6 {
-        return None;
-    }
-    let inverse = [
-        (e * i - f * h) / determinant,
-        (c * h - b * i) / determinant,
-        (b * f - c * e) / determinant,
-        (f * g - d * i) / determinant,
-        (a * i - c * g) / determinant,
-        (c * d - a * f) / determinant,
-        (d * h - e * g) / determinant,
-        (b * g - a * h) / determinant,
-        (a * e - b * d) / determinant,
-    ];
-    inverse.iter().all(|value| value.is_finite()).then_some(inverse)
-}
-
-fn srgb_encode(value: f32) -> f32 {
-    let value = value.clamp(0.0, 1.0);
-    if value <= 0.003_130_8 {
-        value * 12.92
-    } else {
-        1.055 * value.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-fn camera_native_to_srgb_u16(pixels: &[[f32; 3]]) -> Vec<u16> {
-    let mut data = vec![0; pixels.len() * 3];
-    data.par_chunks_mut(3).zip(pixels.par_iter()).for_each(|(output, pixel)| {
-        for (sample, value) in output.iter_mut().zip(pixel) {
-            *sample = (srgb_encode(*value) * 65535.0).round() as u16;
-        }
-    });
-    data
-}
-
-fn develop_calibrated_rgb16(raw_image: &rawler::RawImage) -> Result<(u32, u32, Vec<u16>), String> {
-    let developed = RawDevelop {
-        steps: vec![
-            ProcessingStep::Rescale,
-            ProcessingStep::Demosaic,
-            ProcessingStep::CropActiveArea,
-            ProcessingStep::Calibrate,
-            ProcessingStep::CropDefault,
-            ProcessingStep::SRgb,
-        ],
-    }
-        .develop_intermediate(raw_image)
-        .and_then(|intermediate| {
-            intermediate
-                .to_dynamic_image()
-                .ok_or_else(|| rawler::RawlerError::DecoderFailed("Failed to convert developed RAW image to a dynamic image".to_string()))
-        })
-        .map_err(|error| error.to_string())?;
-    let rgb = developed.to_rgb16();
-    Ok((rgb.width(), rgb.height(), rgb.into_raw()))
-}
-
-/// Bayer sensors, with the demosaic made for film.
-fn develop_film_bayer(raw_image: &rawler::RawImage) -> Option<(u32, u32, Vec<u16>)> {
-    let RawPhotometricInterpretation::Cfa(config) = &raw_image.photometric else { return None };
-    let cfa = &config.cfa;
-    if raw_image.cpp != 1 || raw_image.fuji_rotation_width.is_some() || config.sensor != SensorType::Bayer
-        || !cfa.is_rgb() || (cfa.width, cfa.height) != (2, 2) {
-        return None;
-    }
-    let Intermediate::Monochrome(sensor) = (RawDevelop { steps: vec![ProcessingStep::Rescale] })
-        .develop_intermediate(raw_image).ok()? else { return None };
-    let active = raw_image.active_area.unwrap_or(sensor.rect());
-    let pattern = [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(y, x)| cfa.color_at(active.p.y + y, active.p.x + x));
-    let mosaic = sensor.crop(active);
-    let (width, height) = (mosaic.width, mosaic.height);
-    let pixels = film_demosaic::demosaic(&mosaic.data, width, height, pattern)?;
-    let picture = Color2D::<f32, 3>::new_with(pixels, width, height);
-    let picture = match raw_image.crop_area.map(|crop| crop.adapt(&active)) {
-        Some(crop) if crop.d != picture.dim() => picture.crop(crop),
-        _ => picture,
-    };
-    Some((picture.width as u32, picture.height as u32, camera_native_to_srgb_u16(&picture.data)))
-}
-
-/// Any other three-colour sensor, with rawler's own demosaic.
-fn develop_native(raw_image: &rawler::RawImage) -> Option<(u32, u32, Vec<u16>)> {
-    let developed = RawDevelop {
-        steps: vec![
-            ProcessingStep::Rescale,
-            ProcessingStep::Demosaic,
-            ProcessingStep::CropActiveArea,
-            ProcessingStep::CropDefault,
-        ],
-    }.develop_intermediate(raw_image).ok()?;
-    match developed {
-        Intermediate::ThreeColor(pixels) => Some((pixels.width as u32, pixels.height as u32, camera_native_to_srgb_u16(&pixels.data))),
-        _ => None,
-    }
-}
-
-fn decode_raw_pixels(path: &str, classic: bool) -> Result<DecodedRaw, String> {
+fn decode_raw_pixels(path: &str, classic: bool) -> Result<RawScan, String> {
     decode_raw_pixels_timed(path, classic, &mut RawDecodeTimings::default())
 }
 
@@ -445,63 +287,18 @@ pub fn benchmark_raw(path: &str, output: Option<&str>, classic: bool) -> Result<
         orientation: decoded.orientation, payload_bytes: bytes.len(), timings })
 }
 
-fn raw_decode_message(message: String) -> String {
-    // rawler currently spells both HE variants "HighEfficency" in its error.
-    if message.contains("NEF compression")
-        && (message.contains("HighEfficency") || message.contains("HighEfficiency"))
-    {
-        return "DarkSlide cannot read Nikon High Efficiency or High Efficiency★ NEFs. For future scans, choose Lossless compressed RAW in the camera.".into();
-    }
-    message
-}
-
-fn decode_raw_pixels_timed(path: &str, classic: bool, timings: &mut RawDecodeTimings) -> Result<DecodedRaw, String> {
-    let start = std::time::Instant::now();
-    let raw_source = RawSource::new(Path::new(path)).map_err(|error| error.to_string())?;
-    let decoder = rawler::get_decoder(&raw_source).map_err(|error| error.to_string())?;
-    timings.source_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let params = RawDecodeParams::default();
-    let start = std::time::Instant::now();
-    let raw_image = decoder.raw_image(&raw_source, &params, false).map_err(|error| raw_decode_message(error.to_string()))?;
-    timings.decode_ms = start.elapsed().as_secs_f64() * 1000.0;
-    // Reuse the parser and mapped source. analyze_metadata also decodes a
-    // dummy image and hashes the whole file, neither needed for orientation.
-    let start = std::time::Instant::now();
-    let orientation = decoder.raw_metadata(&raw_source, &params).ok()
-        .and_then(|metadata| metadata.exif.orientation);
-    timings.metadata_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let start = std::time::Instant::now();
-
-    // Film is inverted in the sensor's own RGB. The camera colour matrix is
-    // built for white-balanced scene light, not for light through a film
-    // base: applied to an orange mask without white balance it subtracts a
-    // large share of the bright green from the dim blue, drives the blue of
-    // yellow-dense areas below zero and rawler clips it to black. Those pixels
-    // then read as maximum blue density and invert to flat, saturated blue.
-    // No gains either: any per-channel gain cancels against the film base in
-    // the density inversion (and in slide base normalization), while unity
-    // keeps every sample below sensor clipping whatever the scan exposure,
-    // light source or camera. Camera white balance is never applied: it is
-    // tuned for the photographed scene, not for film.
-    let film = if classic { None } else { develop_film_bayer(&raw_image) };
-    let native = film.or_else(|| develop_native(&raw_image));
-    // Monochrome and four-colour sensors keep the calibrated development.
-    let (width, height, data, camera_to_srgb) = match native {
-        Some((width, height, data)) => (width, height, data, camera_to_srgb_matrix(&raw_image)),
-        None => {
-            let (width, height, data) = develop_calibrated_rgb16(&raw_image)?;
-            (width, height, data, None)
+fn decode_raw_pixels_timed(path: &str, classic: bool, timings: &mut RawDecodeTimings) -> Result<RawScan, String> {
+    let mut start = std::time::Instant::now();
+    darkslide_raw::read_with(Source::Path(Path::new(path)), ReadOptions { classic }, &mut |step| {
+        let took = start.elapsed().as_secs_f64() * 1000.0;
+        start = std::time::Instant::now();
+        match step {
+            Step::Opened => timings.source_ms = took,
+            Step::Decoded => timings.decode_ms = took,
+            Step::MetadataRead => timings.metadata_ms = took,
+            Step::Developed => timings.develop_ms = took,
         }
-    };
-
-    timings.develop_ms = start.elapsed().as_secs_f64() * 1000.0;
-    Ok(DecodedRaw {
-        width,
-        height,
-        data,
-        orientation,
-        camera_to_srgb,
-    })
+    }).map_err(|error| error.to_string())
 }
 
 /// Runs one export job on raw 16-bit samples, for `npm run bench:export`.
@@ -656,7 +453,7 @@ async fn scan_of(app: &tauri::AppHandle, path: &Path, report: &(dyn Fn(&str, f64
     app.state::<export::ScanCache>().reserve_decode();
     let (scan, header) = run_raw_decode(path.to_string_lossy().into_owned(), false, |decoded| {
         let header = encode_raw_header(&decoded)?;
-        Ok((Arc::new(decoded.into_scan()), header))
+        Ok((Arc::new(into_scan(decoded)), header))
     }).await?;
     app.state::<export::ScanCache>().keep(path, Arc::clone(&scan), header);
     Ok(scan)
@@ -1354,43 +1151,9 @@ mod tests {
         assert!(super::file_identity(&path).is_none());
     }
 
-    #[test]
-    fn only_nikon_he_errors_suggest_lossless_compression() {
-        for mode in ["HighEfficency", "HighEfficencyStar", "HighEfficiency"] {
-            let error = format!("NEF compression Some({mode}) is not supported");
-            assert!(super::raw_decode_message(error).contains("Lossless compressed"));
-        }
-        assert_eq!(super::raw_decode_message("Truncated NEF".into()), "Truncated NEF");
-    }
-
-    #[test]
-    fn camera_matrix_keeps_neutrals_neutral() {
-        // Nikon Z 6 D65 matrix from rawler's camera data.
-        let matrix = [0.9943, -0.3269, -0.0839, -0.5323, 1.3269, 0.2259, -0.1198, 0.2083, 0.7557];
-        let m = camera_to_srgb_from_xyz_to_camera(&matrix).expect("matrix");
-        for row in 0..3 {
-            let sum: f32 = m[row * 3..row * 3 + 3].iter().sum();
-            assert!((sum - 1.0).abs() < 1e-4, "row {row} sums to {sum}");
-        }
-        assert!((m[0] - 1.597).abs() < 1e-2 && (m[8] - 1.392).abs() < 1e-2);
-        assert!(camera_to_srgb_from_xyz_to_camera(&matrix[..6]).is_none());
-    }
-
-    #[test]
-    fn camera_native_pixels_are_encoded_without_gains_or_negatives() {
-        let data = camera_native_to_srgb_u16(&[[0.0, 0.25, 1.0], [-0.1, 0.001, 2.0]]);
-        assert_eq!(data[0], 0);
-        assert_eq!(data[1], (srgb_encode(0.25) * 65535.0).round() as u16);
-        assert_eq!(data[2], 65535);
-        assert_eq!(data[3], 0);
-        assert_eq!(data[4], (0.001 * 12.92 * 65535.0f32).round() as u16);
-        assert_eq!(data[5], 65535);
-    }
-
     use super::{
-        camera_native_to_srgb_u16, camera_to_srgb_from_xyz_to_camera, candidate_filename, encode_raw_ipc_payload,
-        next_available_file_path, save_blob_to_directory_inner,
-        srgb_encode, DecodeLimiter, DecodedRaw, RAW_IPC_HEADER_BYTES,
+        candidate_filename, encode_raw_ipc_payload, next_available_file_path, save_blob_to_directory_inner,
+        DecodeLimiter, RawScan, RAW_IPC_HEADER_BYTES,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1399,7 +1162,7 @@ mod tests {
 
     #[test]
     fn encodes_raw_pixels_with_a_versioned_little_endian_header() {
-        let decoded = DecodedRaw {
+        let decoded = RawScan {
             width: 2,
             height: 1,
             data: vec![0, 1, 0xABCD, 65535, 256, 2],
@@ -1428,7 +1191,7 @@ mod tests {
 
     #[test]
     fn rejects_raw_payloads_whose_sample_count_does_not_match() {
-        let decoded = DecodedRaw { width: 2, height: 2, data: vec![0; 5], orientation: None, camera_to_srgb: None };
+        let decoded = RawScan { width: 2, height: 2, data: vec![0; 5], orientation: None, camera_to_srgb: None };
         assert!(encode_raw_ipc_payload(&decoded).is_err());
     }
 

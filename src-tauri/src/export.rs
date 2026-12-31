@@ -599,7 +599,7 @@ mod tests {
     #[test]
     fn cache_promotes_reads_before_evicting() {
         let cache = ScanCache::default();
-        let paths = [file!(), "Cargo.toml"].map(Path::new);
+        let paths = ["build.rs", "Cargo.toml"].map(Path::new);
         let bytes = scan().data.capacity() * 2;
         for path in paths { cache.keep(path, Arc::new(scan()), vec![1]); }
         assert!(cache.get(paths[0]).is_some());

@@ -1,0 +1,12 @@
+[package]
+name = "darkslide-raw"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "MIT"
+publish = false
+
+# rawler is LGPL-2.1. It is used here and nowhere else.
+[dependencies]
+rawler = "0.8"
+rayon = "1.12"
