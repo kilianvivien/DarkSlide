@@ -3,6 +3,8 @@
 import UTIF from 'utif';
 import { createDefaultSettings, DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS, FILM_PROFILES } from '../../src/constants';
 import { readBlobBytes } from '../../src/utils/binaryEncoding';
+import type { DecodedImage } from '../../src/types';
+import { addFlatFieldReference, getFlatFieldState } from '../../src/utils/flatFieldStore';
 import { ImageWorkerClient } from '../../src/utils/imageWorkerClient';
 import { decodeRawHeader, decodeRawIpcPayload } from '../../src/utils/rawImport';
 import { readRawFile } from '../../src/utils/rawReader';
@@ -128,6 +130,45 @@ const bench = {
     const sheetAsleep = await sheet();
     const stayedAsleep = client.isAsleep('frame-0');
     const result = { asleepBefore, stayedAsleep, sameSheet: sheetAsleep === awake[1], sameExport: await exported() === awake[0] };
+    client.terminate();
+    return result;
+  },
+  /**
+   * A flat field put on an open frame must give what opening it with that
+   * flat field gives, awake and after sleeping. True when nothing differs.
+   */
+  async flatField() {
+    const file = input.files![0];
+    const { setup, width, height } = (await decodeRaw({ documentId: 'x', fileName: file.name, size: file.size, file })).capture;
+    // Darker towards the edges, more so in blue.
+    const gains = Array.from({ length: 64 * 43 * 3 }, (_, i) => {
+      const cell = Math.floor(i / 3);
+      return 1 + (0.4 + (i % 3) * 0.1) * ((((cell % 64) - 31.5) / 32) ** 2 + ((Math.floor(cell / 64) - 21) / 21.5) ** 2) / 2;
+    });
+    addFlatFieldReference({ version: 1, name: 'bench', width, height, gridWidth: 64, gridHeight: 43, gains, maxCorrectionStops: 0.6, createdAt: 1 }, setup);
+    const [reference] = getFlatFieldState().references;
+    const client = new ImageWorkerClient();
+    client.trimResidentDocuments(null, null);
+    const digest = async (id: string) => {
+      const { blob } = await client.export({ documentId: id, settings: createDefaultSettings(structuredClone(profile.defaultSettings)), isColor: true, profileId: profile.id, filmType: 'negative',
+        options: { ...DEFAULT_EXPORT_OPTIONS, format: 'image/tiff', bitDepth: 16, filenameBase: 'x' } });
+      return new Uint8Array(await crypto.subtle.digest('SHA-256', await readBlobBytes(blob as Blob))).join();
+    };
+    const measured = ({ estimatedFilmBase, estimatedDensityBalance, startupTone }: DecodedImage) => JSON.stringify([estimatedFilmBase, estimatedDensityBalance, startupTone]);
+    const open = (documentId: string, flatField?: null) => openRaw(client, { documentId, fileName: file.name, size: file.size, file, flatField });
+    const matched = await open('matched');
+    const plain = await open('plain', null);
+    const [withField, without] = [await digest('matched'), await digest('plain')];
+    const changed = await client.changeFlatField('plain', reference.profile);
+    const result = {
+      matchedByItself: matched.flatField.match?.kind === 'match', changesThePicture: withField !== without,
+      sameMeasurements: measured(changed) === measured(matched.decoded), sameExport: await digest('plain') === withField,
+      sameAfterSleep: false, backToNone: false,
+    };
+    client.trimResidentDocuments(1, 'matched');
+    result.sameAfterSleep = client.isAsleep('plain') && await digest('plain') === withField;
+    const back = await client.changeFlatField('plain', null);
+    result.backToNone = measured(back) === measured(plain.decoded) && await digest('plain') === without;
     client.terminate();
     return result;
   },

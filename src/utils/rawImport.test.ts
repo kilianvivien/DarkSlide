@@ -100,12 +100,13 @@ function meanInnerChannels(imageData: ImageData, margin = 8) {
 
 describe('rawImport', () => {
   it('reads the lens from the header, and scans saved before it was there', () => {
-    const current = rawIpcPayload({ width: 1, height: 1, data: [1, 2, 3], optics: { lens: 'Micro 60 mm', focalLength: 60 } });
+    const current = rawIpcPayload({ width: 1, height: 1, data: [1, 2, 3], optics: { lens: 'Micro 60 mm', focalLength: 60 }, camera: 'Nikon Z f' });
+    expect(decodeRawIpcPayload(current).camera).toBe('Nikon Z f');
     expect(decodeRawIpcPayload(current).optics).toEqual({ lens: 'Micro 60 mm', focalLength: 60, aperture: null });
 
     const old = new Uint8Array(68 + 6);
     old.set(new Uint8Array(current, 0, 68));
-    old.set(new Uint8Array(current, 140), 68);
+    old.set(new Uint8Array(current, 204), 68);
     old[8] = 2;
     expect(decodeRawIpcPayload(old)).toMatchObject({ optics: null, data: decodeRawIpcPayload(current).data });
     expect(() => decodeRawIpcPayload(current.slice(0, 100))).toThrow(/truncated/);
@@ -129,7 +130,7 @@ describe('rawImport', () => {
     const raw = decodeRawIpcPayload(payload);
     const request = createWorkerDecodeRequestFromRaw('owned', 'scan.nef', payload.byteLength, raw, true);
     expect(request.highDepthRawBuffer).toBe((raw.data as Uint16Array).buffer);
-    expect(request.highDepthRawByteOffset).toBe(140);
+    expect(request.highDepthRawByteOffset).toBe(204);
     expect(Array.from(new Uint16Array(request.highDepthRawBuffer!, request.highDepthRawByteOffset, 6))).toEqual(Array.from(raw.data));
     const copied = createWorkerDecodeRequestFromRaw('copied', 'scan.nef', payload.byteLength, raw);
     expect(copied.highDepthRawBuffer).not.toBe((raw.data as Uint16Array).buffer);

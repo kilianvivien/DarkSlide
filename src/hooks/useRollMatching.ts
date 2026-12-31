@@ -164,6 +164,15 @@ export function useRollMatching({
     }
   }, [getRollById, matchFrames, tabsRef]);
 
+  /** For frames that were matched and then measured again. Edited ones too. */
+  const rematchFrames = useCallback(async (ids: string[]) => {
+    const again = tabsRef.current.filter((tab) => ids.includes(tab.id));
+    for (const rollId of new Set(again.map((tab) => tab.rollId))) {
+      const group = rollId ? tabsRef.current.filter((tab) => tab.rollId === rollId) : again.filter((tab) => !tab.rollId);
+      await matchFrames(group.map((tab) => tab.document), (document) => ids.includes(document.id), rollId);
+    }
+  }, [matchFrames, tabsRef]);
+
   /** Asked for by the user, so edited frames take part too. */
   const matchRoll = useCallback(async (rollId: string) => {
     updateRoll(rollId, { keepFramesSeparate: false });
@@ -207,5 +216,5 @@ export function useRollMatching({
     if (used) picturedWith.current.set(document.id, used);
   }, [applyToFrame, getRollById, pictureFrame, tabsRef, toFrame]);
 
-  return { matchOpenedFrames, matchRoll, setRollReference, undoRollMatch, pictureOpenedFrame };
+  return { matchOpenedFrames, rematchFrames, matchRoll, setRollReference, undoRollMatch, pictureOpenedFrame };
 }

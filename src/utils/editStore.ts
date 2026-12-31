@@ -18,8 +18,6 @@ export interface SavedScanEdit {
   modifiedMs: number | null;
   savedAt: number;
   edit: SavedEdit;
-  /** For the flat field chosen per setup. */
-  flatField: { id: string; revision: number } | null;
 }
 
 /** What is known of each record without reading it. */
@@ -36,7 +34,7 @@ export function captureScanEdit(document: WorkspaceDocument): SavedScanEdit | nu
   if (!nativePath) return null;
   return {
     version: 1, key: getEditKey(nativePath), path: nativePath, frame: 'main', size, modifiedMs: modifiedMs ?? null,
-    savedAt: Date.now(), edit: captureEdit(document), flatField: null,
+    savedAt: Date.now(), edit: captureEdit(document),
   };
 }
 

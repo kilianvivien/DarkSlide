@@ -13,7 +13,7 @@ if (process.argv.includes('--refresh')) {
   const samples = [];
   for (const name of files) {
     const raw = readFileSync(new URL(name, cache));
-    const header = raw.readUInt16LE(8) < 3 ? 68 : 140;
+    const header = ({ 2: 68, 3: 140, 4: 204 })[raw.readUInt16LE(8)];
     const pixels = (raw.length - header) / 6;
     for (let i = 0; i < 256; i++) {
       const offset = header + Math.floor(((i * 0.61803398875 + 0.5) % 1) * pixels) * 6;

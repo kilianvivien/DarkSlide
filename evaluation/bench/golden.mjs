@@ -20,7 +20,7 @@ function hashAsRecorded(scan) {
   const version = scan.readUInt16LE(8);
   const header = Buffer.from(scan.subarray(0, 68));
   header.writeUInt16LE(2, 8);
-  return createHash('sha256').update(header).update(scan.subarray(version < 3 ? 68 : 140)).digest('hex');
+  return createHash('sha256').update(header).update(scan.subarray(version < 3 ? 68 : version < 4 ? 140 : 204)).digest('hex');
 }
 
 const REFERENCE = 'v1.4.0';

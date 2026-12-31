@@ -16,7 +16,8 @@
 //!  68..72   focal length in mm (f32, 0 = unknown)
 //!  72..76   aperture as an f-number (f32, 0 = unknown)
 //!  76..140  lens name (UTF-8, filled up with zeros)
-//! 140..     RGB samples (u16 little-endian)
+//! 140..204  camera maker and model (UTF-8, filled up with zeros)
+//! 204..     RGB samples (u16 little-endian)
 //! ```
 
 use std::borrow::Cow;
@@ -24,9 +25,9 @@ use std::borrow::Cow;
 use crate::RawScan;
 
 const MAGIC: &[u8; 8] = b"DSRIPC01";
-const VERSION: u16 = 3;
-const LENS_BYTES: usize = 64;
-pub const HEADER_BYTES: usize = 76 + LENS_BYTES;
+const VERSION: u16 = 4;
+const NAME_BYTES: usize = 64;
+pub const HEADER_BYTES: usize = 76 + 2 * NAME_BYTES;
 
 pub fn header(scan: &RawScan) -> Result<Vec<u8>, String> {
     let expected = u64::from(scan.width).checked_mul(u64::from(scan.height)).and_then(|value| value.checked_mul(3))
@@ -48,12 +49,15 @@ pub fn header(scan: &RawScan) -> Result<Vec<u8>, String> {
     for value in scan.camera_to_srgb.unwrap_or([0.0; 9]).into_iter().chain(optics) {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
-    // Never cut in the middle of a letter.
-    for letter in scan.optics.lens.as_deref().unwrap_or("").chars() {
-        if bytes.len() + letter.len_utf8() > HEADER_BYTES { break; }
-        bytes.extend_from_slice(letter.encode_utf8(&mut [0; 4]).as_bytes());
+    for name in [scan.optics.lens.as_deref().unwrap_or(""), &scan.camera] {
+        let end = bytes.len() + NAME_BYTES;
+        // Never cut in the middle of a letter.
+        for letter in name.chars() {
+            if bytes.len() + letter.len_utf8() > end { break; }
+            bytes.extend_from_slice(letter.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+        bytes.resize(end, 0);
     }
-    bytes.resize(HEADER_BYTES, 0);
     Ok(bytes)
 }
 
@@ -84,6 +88,7 @@ mod tests {
             orientation: Some(6),
             camera_to_srgb: Some([1.5, -0.25, -0.25, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
             optics: Optics { lens: Some("Micro 60 mm".into()), focal_length: Some(60.0), aperture: Some(8.0) },
+            camera: "Nikon Z f".into(),
         }
     }
 
@@ -94,7 +99,7 @@ mod tests {
         let float = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
 
         assert_eq!(&bytes[0..8], b"DSRIPC01");
-        assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 3);
+        assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 4);
         assert_eq!(u16::from_le_bytes([bytes[10], bytes[11]]), 16);
         assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 2);
         assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 1);
@@ -103,6 +108,7 @@ mod tests {
         assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), 6);
         assert_eq!([float(32), float(36), float(68), float(72)], [1.5, -0.25, 60.0, 8.0]);
         assert_eq!(&bytes[76..88], b"Micro 60 mm\0");
+        assert_eq!(&bytes[140..150], b"Nikon Z f\0");
         assert_eq!(bytes.len(), HEADER_BYTES + 12);
         let samples: Vec<u16> = bytes[HEADER_BYTES..].chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
         assert_eq!(samples, scan.data);
@@ -113,7 +119,7 @@ mod tests {
         let mut scan = scan();
         scan.optics.lens = Some("é".repeat(40));
         let bytes = header(&scan).unwrap();
-        assert_eq!(std::str::from_utf8(&bytes[76..]).unwrap(), "é".repeat(LENS_BYTES / 2));
+        assert_eq!(std::str::from_utf8(&bytes[76..140]).unwrap(), "é".repeat(NAME_BYTES / 2));
         scan.optics.lens = Some(format!("a{}", "é".repeat(40)));
         let bytes = header(&scan).unwrap();
         assert_eq!((bytes.len(), bytes[139]), (HEADER_BYTES, 0));

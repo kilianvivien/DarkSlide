@@ -7,6 +7,7 @@ import { getExtensionFromFormat, getFileExtension, sanitizeFilenameBase } from '
 import { usesColorChannelPipeline } from './pipelineIntent';
 import { isRawExtension } from './rawImport';
 import { decodeRaw } from './rawSource';
+import { noticeFlatField } from './flatFieldNotices';
 import { getAutoFrameCrop } from './frameDetection';
 import { saveExportBlob, saveToDirectory } from './fileBridge';
 import { refitTone } from './presetRecipe';
@@ -93,7 +94,7 @@ async function decodeBatchFile(workerClient: ImageWorkerClient, entry: BatchJobE
   const isRaw = isRawExtension(extension);
 
   if (isRaw) {
-    const { decodeRequest, readAgain } = await decodeRaw({
+    const { decodeRequest, readAgain, capture, flatField } = await decodeRaw({
       documentId,
       fileName: entry.filename,
       path: entry.nativePath,
@@ -102,6 +103,7 @@ async function decodeBatchFile(workerClient: ImageWorkerClient, entry: BatchJobE
       size: entry.size,
     });
 
+    noticeFlatField(entry.filename, capture, flatField.match);
     return workerClient.decode(decodeRequest, undefined, readAgain);
   } else {
     if (!entry.file) {

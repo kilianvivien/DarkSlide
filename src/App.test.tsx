@@ -117,6 +117,7 @@ const fileBridgeState = vi.hoisted(() => ({
   confirmReplacePresetLibrary: vi.fn(),
   confirmRestoreSidecar: vi.fn(),
   confirmRestoreEdit: vi.fn(),
+  confirmOtherFlatField: vi.fn(async () => true),
   readFileIdentity: vi.fn(async (_path: string): Promise<{ size: number; modifiedMs: number | null }> => ({ size: 12, modifiedMs: 1_000 })),
   readSidecars: vi.fn(async (): Promise<string[]> => []),
   saveToDirectory: vi.fn(),
@@ -601,6 +602,7 @@ vi.mock('./utils/fileBridge', () => ({
   confirmReplacePresetLibrary: fileBridgeState.confirmReplacePresetLibrary,
   confirmRestoreSidecar: fileBridgeState.confirmRestoreSidecar,
   confirmRestoreEdit: fileBridgeState.confirmRestoreEdit,
+  confirmOtherFlatField: fileBridgeState.confirmOtherFlatField,
   readFileIdentity: fileBridgeState.readFileIdentity,
   readSidecars: fileBridgeState.readSidecars,
   saveToDirectory: fileBridgeState.saveToDirectory,
@@ -625,6 +627,7 @@ import App from './App';
 import { _clearToastsForTesting } from './utils/toastStore';
 import { createMemoryIndexedDb, type MemoryIndexedDb } from './test/memoryIndexedDb';
 import { rawIpcPayload } from './test/rawIpcPayload';
+import { addFlatFieldReference, getFlatFieldState, removeFlatFieldReference, resetFlatFieldStoreForTests, setFlatFieldEnabled } from './utils/flatFieldStore';
 
 function deferred<T>(): Deferred<T> {
   let resolve!: (value: T) => void;
@@ -1276,6 +1279,41 @@ describe('App import and preview pipeline', () => {
       expect(lastRender().settings.temperature).toBe(temperature);
       await click(other);
       expect(lastRender().settings.temperature).toBe(otherTemperature);
+    });
+
+    it('opens an edited RAW with the flat field it was made with, and says when that is gone', async () => {
+      const profile = { version: 1 as const, name: 'flat', width: 2, height: 1, gridWidth: 2, gridHeight: 2, gains: new Array(12).fill(1), maxCorrectionStops: 0, createdAt: 1 };
+      const setup = { camera: 'Nikon Z f', lens: null, focalMm: 50, aperture: 8 };
+      resetFlatFieldStoreForTests();
+      addFlatFieldReference(profile, setup);
+      const [first] = getFlatFieldState().references;
+      coreState.invoke.mockImplementation(async () => rawIpcPayload({ width: 2, height: 1, data: [10, 20, 30, 40, 50, 60], camera: 'Nikon Z f', optics: { focalLength: 50, aperture: 8 } }));
+      const usedFlatField = () => (workerState.decode.mock.calls.at(-1) as unknown as [{ rawFlatField: { name: string } | null }])[0].rawFlatField?.name ?? null;
+      render(<App />);
+      await settle();
+      await open('a.nef');
+      expect(usedFlatField()).toBe('flat');
+      await click('Set Manual WB');
+      await close();
+
+      // Another active reference, and the switch off: the edit keeps its own.
+      addFlatFieldReference({ ...profile, name: 'newer' }, setup);
+      setFlatFieldEnabled(false);
+      await open('a.nef');
+      expect(usedFlatField()).toBe('flat');
+      expect(fileBridgeState.confirmOtherFlatField).not.toHaveBeenCalled();
+      await close();
+      await open('b.nef');
+      expect(usedFlatField()).toBeNull();
+
+      setFlatFieldEnabled(true);
+      removeFlatFieldReference(first.id);
+      fileBridgeState.confirmOtherFlatField.mockResolvedValue(true);
+      await open('a.nef');
+      expect(fileBridgeState.confirmOtherFlatField).toHaveBeenCalledTimes(1);
+      expect(usedFlatField()).toBe('newer');
+      expect(lastRender().settings.temperature).toBe(41);
+      resetFlatFieldStoreForTests();
     });
 
     it('asks when the date of the file is unknown', async () => {

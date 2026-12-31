@@ -1,6 +1,6 @@
 import { admitRaw, type AwakeFrame } from './rawAdmission';
 import { beginExportActivity } from './exportActivity';
-import { normalizeRawIpcBuffer } from './rawImport';
+import { decodeRawHeader, normalizeRawIpcBuffer } from './rawImport';
 import {
   AutoAnalyzeRequest,
   AutoAnalyzeResult,
@@ -60,7 +60,7 @@ import { finalizeExportBlob } from './imageMetadata';
 import { isDesktopShell } from './fileBridge';
 import { readBlobBytes } from './binaryEncoding';
 import type { NativeDustPlan } from './nativeAnalysis';
-import { answerNativeRead, findDustNatively, invokeWithProgress, readOverviewNatively } from './nativeEngine';
+import { answerNativeRead, findDustNatively, invokeWithProgress, measureFilmBaseNatively, readOverviewNatively } from './nativeEngine';
 import { NativeExportFile, type NativeExportPlan, packNativeExport } from './nativeExport';
 import { partOf, type ProgressReport, withActivity } from './activityStore';
 import { ContactSheetCellRequest, ContactSheetCellResult, WorkerMessage, WorkerProgress, WorkerRequest, WorkerResponse } from './workerProtocol';
@@ -721,14 +721,19 @@ export class ImageWorkerClient {
     this.scheduleDecodeCacheEviction(documentId);
   }
 
-  private async readSourceAgain(cached: CachedDecodeRequest): Promise<DecodeRequest> {
+  /** `measure` also measures the film base and makes every picture, as for a new import. */
+  private async readSourceAgain(cached: CachedDecodeRequest, measure = false): Promise<DecodeRequest> {
     const payload = this.cloneDecodeRequest(cached.payload, cached.readAgain);
     if (!this.canReadAgain(cached)) return payload;
     try {
       if (payload.nativeRawPath) {
         const { invoke } = await import('@tauri-apps/api/core');
         payload.buffer = normalizeRawIpcBuffer(await invoke<unknown>('decode_raw_binary', { path: payload.nativeRawPath, recover: true }));
-        payload.rawOverview = await readOverviewNatively(payload.nativeRawPath, payload.buffer, payload.rawFlatField ?? null, 2048);
+        if (measure) {
+          const { width, height } = decodeRawHeader(payload.buffer);
+          payload.rawFilmBase = await measureFilmBaseNatively(payload.nativeRawPath, width, height, payload.rawFlatField ?? null);
+        }
+        payload.rawOverview = await readOverviewNatively(payload.nativeRawPath, payload.buffer, payload.rawFlatField ?? null, measure ? Infinity : 2048);
       } else {
         payload.buffer = await cached.readAgain!();
       }
@@ -769,6 +774,29 @@ export class ImageWorkerClient {
       });
     }
     this.storeRecoveredDocument(documentId, cached);
+  }
+
+  /**
+   * Corrects an open RAW with another flat field, or none, and measures it
+   * again. The desktop engine still holds the uncorrected scan.
+   */
+  changeFlatField(documentId: string, flatField: DecodeRequest['rawFlatField'], onProgress?: ProgressReport): Promise<DecodedImage> {
+    const change = this.wakeQueue.then(async () => {
+      const cached = this.decodeCache.get(documentId);
+      if (!cached || !this.canReadAgain(cached)) throw new Error(MISSING_DOCUMENT_MESSAGE);
+      const release = await this.reserveRaw(documentId);
+      try {
+        // The film base was measured on the pixels as they were.
+        const payload = await this.readSourceAgain({ ...cached, payload: { ...cached.payload, rawFlatField: flatField, rawFilmBase: undefined } }, true);
+        if (this.decodeCache.get(documentId) !== cached) throw new Error(MISSING_DOCUMENT_MESSAGE);
+        this.lastConversionAnalysis.delete(documentId);
+        return await this.decode(payload, onProgress, cached.readAgain);
+      } finally {
+        release();
+      }
+    });
+    this.wakeQueue = change.catch(() => undefined);
+    return change;
   }
 
   private recoverDocument(documentId: string, onProgress?: ProgressReport): Promise<void> {

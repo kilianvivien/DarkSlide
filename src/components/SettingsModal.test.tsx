@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS, DEFAULT_NOTIFICATION_SETTINGS } from '../constants';
 import { SettingsModal } from './SettingsModal';
-import { getActiveFlatFieldProfile, resetFlatFieldStoreForTests } from '../utils/flatFieldStore';
+import { getFlatFieldState, resetFlatFieldStoreForTests } from '../utils/flatFieldStore';
 
 vi.mock('motion/react', async () => {
   const ReactModule = await import('react');
@@ -23,15 +23,15 @@ vi.mock('motion/react', async () => {
 });
 
 const pickRawFilePath = vi.fn(async (): Promise<string | null> => '/scans/flat.nef');
-const buildFlatFieldFromRawPath = vi.fn();
+const measureFlatField = vi.fn();
 
 vi.mock('../utils/fileBridge', () => ({
   isDesktopShell: () => true,
   pickRawFilePath: () => pickRawFilePath(),
 }));
 
-vi.mock('../utils/desktopRaw', () => ({
-  buildFlatFieldFromRawPath: (path: string, name: string) => buildFlatFieldFromRawPath(path, name),
+vi.mock('../utils/flatFieldReference', () => ({
+  measureFlatField: (source: unknown, name: string) => measureFlatField(source, name),
 }));
 
 describe('SettingsModal', () => {
@@ -216,8 +216,9 @@ describe('SettingsModal', () => {
   it('measures a flat-field reference and lets the user turn it off', async () => {
     window.localStorage.clear();
     resetFlatFieldStoreForTests();
-    buildFlatFieldFromRawPath.mockResolvedValueOnce({
+    measureFlatField.mockResolvedValueOnce({
       ok: true,
+      setup: { camera: 'Nikon Z f', lens: null, focalMm: 50, aperture: 1.8 },
       profile: {
         version: 1, name: 'flat.nef', width: 6048, height: 4032, gridWidth: 2, gridHeight: 2,
         gains: new Array(12).fill(1.2), maxCorrectionStops: 0.26, createdAt: 1,
@@ -226,27 +227,29 @@ describe('SettingsModal', () => {
     render(<SettingsModal {...createProps()} />);
     fireEvent.click(screen.getByRole('button', { name: 'Calibration' }));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Choose Reference RAW…' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add Reference RAW…' }));
 
-    await waitFor(() => expect(screen.getByText(/flat\.nef · 6048×4032/)).toBeInTheDocument());
-    expect(buildFlatFieldFromRawPath).toHaveBeenCalledWith('/scans/flat.nef', 'flat.nef');
-    expect(getActiveFlatFieldProfile()?.name).toBe('flat.nef');
+    await waitFor(() => expect(screen.getByText('Nikon Z f · no lens name · 50 mm · f/1.8')).toBeInTheDocument());
+    expect(measureFlatField).toHaveBeenCalledWith({ path: '/scans/flat.nef' }, 'flat.nef');
+    expect(getFlatFieldState()).toMatchObject({ enabled: true, references: [{ profile: { name: 'flat.nef' } }] });
 
     fireEvent.click(screen.getByRole('switch', { name: 'Apply flat-field correction' }));
-    expect(getActiveFlatFieldProfile()).toBeNull();
+    expect(getFlatFieldState().enabled).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Remove flat.nef' }));
+    expect(getFlatFieldState().references).toEqual([]);
   });
 
   it('explains why a flat-field reference was refused', async () => {
     window.localStorage.clear();
     resetFlatFieldStoreForTests();
-    buildFlatFieldFromRawPath.mockResolvedValueOnce({ ok: false, reason: 'not-uniform' });
+    measureFlatField.mockResolvedValueOnce({ ok: false, reason: 'not-uniform' });
     render(<SettingsModal {...createProps()} />);
     fireEvent.click(screen.getByRole('button', { name: 'Calibration' }));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Choose Reference RAW…' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add Reference RAW…' }));
 
     await waitFor(() => expect(screen.getByText(/Shoot the bare light source/)).toBeInTheDocument());
-    expect(getActiveFlatFieldProfile()).toBeNull();
+    expect(getFlatFieldState().references).toEqual([]);
   });
 
   it('lets the user choose an auto-apply import preset', () => {

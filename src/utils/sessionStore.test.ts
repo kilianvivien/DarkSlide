@@ -56,7 +56,7 @@ describe('edits remembered per scan', () => {
   it('stores what was decided for a frame, without its pixels', async () => {
     await saveScanEdit(makeRecord('/a.nef'));
     const stored = await loadScanEdit('/a.nef');
-    expect(stored).toMatchObject({ version: 1, key: '/a.nef#main', size: 10, modifiedMs: 7, flatField: null, edit: { settings: { exposure: 12 }, dirty: true } });
+    expect(stored).toMatchObject({ version: 1, key: '/a.nef#main', size: 10, modifiedMs: 7, edit: { settings: { exposure: 12 }, dirty: true } });
     expect(stored!.edit).not.toHaveProperty('previewLevels');
     expect(await loadScanEdit('/b.nef')).toBeNull();
     await deleteScanEdit('/a.nef');

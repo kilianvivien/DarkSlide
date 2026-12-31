@@ -1,9 +1,10 @@
-import type { DecodeRequest } from '../types';
+import type { DecodeRequest, FlatFieldChoice } from '../types';
 import type { ImageWorkerClient } from './imageWorkerClient';
 import type { ProgressReport } from './activityStore';
 import { decodeDesktopRawForWorker } from './desktopRaw';
 import { isDesktopShell } from './fileBridge';
-import { getActiveFlatFieldProfile } from './flatFieldStore';
+import { decideFlatField } from './flatFieldStore';
+import { getCaptureSetup } from './matchFlatField';
 import { decodeRawHeader } from './rawImport';
 import { readRawFile } from './rawReader';
 
@@ -17,6 +18,8 @@ export interface RawSource {
   file?: File | null;
   /** Files exported without opening a tab only use the analysis levels. */
   analysisOnly?: boolean;
+  /** From an earlier edit. Missing when the matching reference is wanted. */
+  flatField?: FlatFieldChoice | null;
 }
 
 /**
@@ -32,12 +35,14 @@ export async function decodeRaw({ path, file, ...source }: RawSource) {
   const startedAt = performance.now();
   const { buffer, digest } = await readRawFile(file);
   const rawResult = decodeRawHeader(buffer);
+  const capture = { width: rawResult.width, height: rawResult.height, setup: getCaptureSetup(rawResult) };
+  const flatField = decideFlatField(capture, source.flatField);
   return {
-    rawResult,
+    rawResult, capture, flatField,
     decodeRequest: {
       documentId: source.documentId, fileName: source.fileName, size: source.size,
       buffer, mime: 'image/x-raw-ipc', rawNativeMs: performance.now() - startedAt,
-      rawFlatField: getActiveFlatFieldProfile(), cameraColorMatrix: rawResult.cameraColorMatrix,
+      rawFlatField: flatField.reference?.profile ?? null, cameraColorMatrix: rawResult.cameraColorMatrix,
     } satisfies DecodeRequest as DecodeRequest,
     readAgain: async () => (await readRawFile(file, digest)).buffer,
   };
@@ -51,9 +56,9 @@ export async function openRaw(
 ) {
   const release = await worker.reserveRaw(source.documentId);
   try {
-    const { rawResult, decodeRequest, readAgain } = await decodeRaw(source);
+    const { rawResult, capture, flatField, decodeRequest, readAgain } = await decodeRaw(source);
     const request = displayScaleFactor === undefined ? decodeRequest : { ...decodeRequest, displayScaleFactor };
-    return { rawResult, decoded: await worker.decode(request, onProgress, readAgain) };
+    return { rawResult, capture, flatField, decoded: await worker.decode(request, onProgress, readAgain) };
   } finally {
     release();
   }

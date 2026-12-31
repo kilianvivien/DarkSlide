@@ -52,6 +52,7 @@ import {
   Roll,
   EditorTool,
 } from '../types';
+import type { FlatFieldMatch } from '../utils/matchFlatField';
 import { buildSidecarFile, serializeSidecar } from '../utils/sidecarSettings';
 import { sanitizeFilenameBase } from '../utils/fileNames';
 import { normalizeExportOptions } from '../utils/exportOptions';
@@ -215,6 +216,8 @@ type UseWorkspaceCommandsOptions = {
   onFramesOpened: (documentIds: string[]) => Promise<void>;
   /** Draws the frame again when only its analysis changed. */
   invalidatePreview: () => void;
+  /** Says what the flat field of a scan that just opened is, or asks. */
+  announceFlatField: (document: WorkspaceDocument, match: FlatFieldMatch | null) => void;
   /** Remembers the edit of a frame that is about to close. */
   keepEdit: (document: WorkspaceDocument) => Promise<boolean>;
   /** Browser only: asks what to do with edits that nothing else keeps. */
@@ -252,6 +255,7 @@ function describeEdits(
     } : undefined,
     lightSourceProfileId: document.lightSourceId ?? null,
     labStyleId: document.labStyleId ?? null,
+    flatField: document.flatField,
     analysis: document.estimatedFilmBase ? {
       filmBase: document.estimatedFilmBase,
       densityBalance: document.estimatedDensityBalance ?? null,
@@ -356,6 +360,7 @@ export function useWorkspaceCommands({
   pictureFrame,
   onFramesOpened,
   invalidatePreview,
+  announceFlatField,
   keepEdit,
   askBeforeClosing,
   maxOpenRaws,
@@ -467,6 +472,7 @@ export function useWorkspaceCommands({
     getRollById,
     pictureFrame,
     invalidatePreview,
+    announceFlatField,
   });
 
   const handleSettingsChange = useCallback((newSettings: Partial<ConversionSettings>) => {

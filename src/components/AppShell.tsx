@@ -40,6 +40,7 @@ import {
   ConversionSettings,
   CropTab,
   DocumentTab,
+  FlatFieldChoice,
   FilmProfile,
   LabStyleProfile,
   LightSourceProfile,
@@ -256,6 +257,7 @@ type AppShellProps = {
   onSetActivePointPicker: (mode: PointPickerMode | null) => void;
   onOpenSettingsModal: () => void;
   onLightSourceChange: (lightSourceId: string | null) => void;
+  onFlatFieldChange: (documentId: string, choice: FlatFieldChoice | null) => void;
   onLabStyleChange: (labStyleId: string | null) => void;
   onAutoAdjust: () => void;
   onAutoWhiteBalance: () => void;
@@ -489,6 +491,7 @@ export function AppShell({
   onSetActivePointPicker,
   onOpenSettingsModal,
   onLightSourceChange,
+  onFlatFieldChange,
   onLabStyleChange,
   onAutoAdjust,
   onAutoWhiteBalance,
@@ -744,6 +747,8 @@ export function AppShell({
                     activePointPicker={activePointPicker}
                     onSetPointPicker={onSetActivePointPicker}
                     onLightSourceChange={onLightSourceChange}
+                    flatField={documentState?.flatField}
+                    onFlatFieldChange={(choice) => { if (documentState) onFlatFieldChange(documentState.id, choice); }}
                     onLabStyleChange={onLabStyleChange}
                     onAutoAdjust={onAutoAdjust}
                     onAutoWhiteBalance={onAutoWhiteBalance}

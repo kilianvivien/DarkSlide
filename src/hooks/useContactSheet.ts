@@ -17,6 +17,7 @@ import { ImageWorkerClient } from '../utils/imageWorkerClient';
 import { refitTone, resolveDocumentProfile } from '../utils/presetRecipe';
 import { isRawExtension } from '../utils/rawImport';
 import { openRaw } from '../utils/rawSource';
+import { noticeFlatField } from '../utils/flatFieldNotices';
 
 export type ContactSheetSource = 'frames' | 'files';
 export type ContactSheetScope = 'selected' | 'all';
@@ -102,13 +103,15 @@ async function decodeFileEntry(worker: ImageWorkerClient, entry: BatchJobEntry, 
   }
   const isRaw = isRawExtension(getFileExtension(entry.filename));
   if (isRaw) {
-    return (await openRaw(worker, {
+    const { decoded, capture, flatField } = await openRaw(worker, {
       documentId,
       fileName: entry.filename,
       path: entry.nativePath,
       file: entry.file,
       size: entry.size,
-    })).decoded;
+    });
+    noticeFlatField(entry.filename, capture, flatField.match);
+    return decoded;
   }
   if (!entry.nativePath && entry.size > MAX_FILE_SIZE_BYTES) {
     throw new Error(`"${entry.filename}" exceeds the supported file size limit.`);

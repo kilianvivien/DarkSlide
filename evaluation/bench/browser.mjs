@@ -69,6 +69,9 @@ try {
       console.log(`  A sleeping frame: ${JSON.stringify(slept)}`);
       check('what a frame loses by sleeping', Object.values(slept).every(Boolean));
       await page.setInputFiles('input', chosen.map((scan) => `${bench}/scans/${scan.file}`));
+      const corrected = await page.evaluate(() => globalThis.bench.flatField());
+      console.log(`  A flat field on an open frame: ${JSON.stringify(corrected)}`);
+      check('what a flat field does', Object.values(corrected).every(Boolean));
       const reader = []; const total = [];
       for (let i = 0; i < CYCLES; i += 1) {
         reader.push(Math.round(await page.evaluate(() => globalThis.bench.cycle(0))));

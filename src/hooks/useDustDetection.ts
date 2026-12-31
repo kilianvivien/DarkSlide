@@ -21,7 +21,8 @@ const settingsOf = (document: WorkspaceDocument) => resolveDustRemovalSettings(d
 
 function autoKey(document: WorkspaceDocument) {
   const { autoDetectMode, autoSensitivity, autoMaxRadius } = settingsOf(document);
-  return [autoDetectMode, autoSensitivity, autoMaxRadius].join(':');
+  // Another flat field changes the pixels that are searched.
+  return [autoDetectMode, autoSensitivity, autoMaxRadius, document.flatField?.id, document.flatField?.revision].join(':');
 }
 
 const hasAutoMarks = (document: Pick<WorkspaceDocument, 'settings'>) => (

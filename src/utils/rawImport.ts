@@ -84,8 +84,8 @@ export function rgb16ToRgba8(rgb: ArrayLike<number>, width: number, height: numb
 
 // Binary RAW transport; keep in sync with crates/darkslide-raw/src/payload.rs.
 const RAW_IPC_MAGIC = 'DSRIPC01';
-// Version 2 had no lens. The bench keeps scans saved that way.
-const RAW_IPC_HEADER_BYTES: Record<number, number> = { 2: 68, 3: 140 };
+// Version 2 had no lens and version 3 no camera. The bench keeps scans saved that way.
+const RAW_IPC_HEADER_BYTES: Record<number, number> = { 2: 68, 3: 140, 4: 204 };
 const RAW_IPC_COLOR_SPACE_SRGB = 0;
 const RAW_IPC_COLOR_SPACE_CAMERA = 1;
 // Refuse to allocate for anything larger than any real sensor produces.
@@ -106,15 +106,19 @@ export function normalizeRawIpcBuffer(payload: unknown): ArrayBuffer {
   return bytes.slice().buffer;
 }
 
+function readName(bytes: Uint8Array, start: number): string | null {
+  const name = bytes.subarray(start, start + 64);
+  const end = name.indexOf(0);
+  return new TextDecoder().decode(end < 0 ? name : name.subarray(0, end)) || null;
+}
+
 /** What the camera noted about its lens. Null for what it did not say. */
 function readOptics(bytes: Uint8Array, view: DataView): RawOptics {
   const known = (value: number) => (Number.isFinite(value) && value > 0 ? value : null);
-  const name = bytes.subarray(76, 140);
-  const end = name.indexOf(0);
   return {
     focalLength: known(view.getFloat32(68, true)),
     aperture: known(view.getFloat32(72, true)),
-    lens: new TextDecoder().decode(end < 0 ? name : name.subarray(0, end)) || null,
+    lens: readName(bytes, 76),
   };
 }
 
@@ -176,6 +180,7 @@ export function decodeRawHeader(payload: unknown) {
     width, height, color_space: 'sRGB', bitDepth: 16 as const, transfer: 'srgb' as const,
     orientation: orientation === 0 ? null : orientation, cameraColorMatrix,
     optics: version < 3 ? null : readOptics(bytes, view),
+    camera: version < 4 ? null : readName(bytes, 140),
     headerBytes, headerOnly: bytes.byteLength === headerBytes,
   };
 }

@@ -20,8 +20,9 @@ import {
   Wand2,
   Zap,
 } from 'lucide-react';
-import { ColorManagementSettings, ColorProfileId, ConversionSettings, CropTab, Curves, EditorTool, ExportFormat, ExportOptions, FilmBaseEstimate, FilmProfile, HistogramData, LabStyleProfile, LightSourceProfile, PointPickerMode, QuickExportPreset, SourceMetadata } from '../types';
+import { ColorManagementSettings, ColorProfileId, ConversionSettings, CropTab, Curves, EditorTool, ExportFormat, ExportOptions, FilmBaseEstimate, FilmProfile, FlatFieldChoice, HistogramData, LabStyleProfile, LightSourceProfile, PointPickerMode, QuickExportPreset, SourceMetadata } from '../types';
 import { CropPane } from './CropPane';
+import { FlatFieldSelect } from './FlatFieldSelect';
 import { CurvesControl } from './CurvesControl';
 import { Histogram } from './Histogram';
 import { Slider } from './Slider';
@@ -189,6 +190,8 @@ interface SidebarProps {
   activePointPicker: PointPickerMode | null;
   onSetPointPicker: (mode: PointPickerMode | null) => void;
   onLightSourceChange?: (lightSourceId: string | null) => void;
+  flatField?: FlatFieldChoice | null;
+  onFlatFieldChange?: (choice: FlatFieldChoice | null) => void;
   onLabStyleChange?: (labStyleId: string | null) => void;
   onAutoAdjust?: () => void;
   onAutoWhiteBalance?: () => void;
@@ -247,6 +250,8 @@ export const Sidebar = memo(function Sidebar({
   activePointPicker,
   onSetPointPicker,
   onLightSourceChange,
+  flatField,
+  onFlatFieldChange,
   onLabStyleChange,
   onAutoAdjust,
   onAutoWhiteBalance,
@@ -271,7 +276,6 @@ export const Sidebar = memo(function Sidebar({
   // On a negative the film base already cancels the color of the light.
   const showLightSource = activeProfile?.filmType === 'slide';
   const contentRef = useRef<HTMLDivElement>(null);
-  void sourceMetadata;
   void estimatedFlare;
   const filmBaseInstruction = isPickingFilmBase
     ? 'Click a clear film-base area…'
@@ -573,7 +577,7 @@ export const Sidebar = memo(function Sidebar({
                   <h2 className={SECTION_TITLE}>
                     <Settings2 size={12} /> Scanning Corrections
                     <button
-                      data-tip="A lab style adds the look of a lab scanner. Flare correction removes the haze a lens or light adds. Slides also have a light source setting."
+                      data-tip="A lab style adds the look of a lab scanner. Flare correction removes the haze a lens or light adds. Slides also have a light source setting. A flat field evens out the falloff of the scanning lens."
                       aria-label="Scanning corrections help"
                       className="ml-1 text-zinc-700 hover:text-zinc-500 transition-colors"
                       tabIndex={-1}
@@ -597,6 +601,7 @@ export const Sidebar = memo(function Sidebar({
                         </select>
                       </>
                     )}
+                    <FlatFieldSelect source={sourceMetadata} flatField={flatField} onChange={onFlatFieldChange} />
                     <label htmlFor="develop-lab-style" className={FIELD_LABEL}>Lab Style</label>
                     <select
                       id="develop-lab-style"

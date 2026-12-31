@@ -807,6 +807,18 @@ export async function confirmRestoreEdit(filename: string, unknown: 'scan-date' 
   return window.confirm(message);
 }
 
+/** An edit was made with a flat field that is no longer there. True to use the reference that matches now. */
+export async function confirmOtherFlatField(filename: string): Promise<boolean> {
+  const message = `The edit of "${filename}" was made with a flat-field reference that has been removed or replaced, so the picture will look a little different. Use the reference that matches now, or no flat field? The answer counts for all scans with that reference until you close DarkSlide.`;
+
+  if (isDesktopShell()) {
+    const { ask } = await import('@tauri-apps/plugin-dialog');
+    return ask(message, { title: 'Flat Field Missing', kind: 'warning', okLabel: 'Use Matching', cancelLabel: 'No Flat Field' });
+  }
+
+  return window.confirm(message);
+}
+
 export async function confirmDuplicateImport(filename: string): Promise<boolean> {
   const message = `Import another copy of ${filename}?`;
 

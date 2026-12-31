@@ -383,7 +383,7 @@ describe('ImageWorkerClient', () => {
     it('sends the stored calibration with a native overview after sleep', async () => {
       const { rawIpcPayload } = await import('../test/rawIpcPayload');
       const { getOverviewBytes } = await import('./rawOverview');
-      const header = rawIpcPayload({ width: 10, height: 10, data: new Array(300).fill(0) }).slice(0, 140);
+      const header = rawIpcPayload({ width: 10, height: 10, data: new Array(300).fill(0) }).slice(0, 204);
       nativeState.invoke.mockImplementation(async (command: string) => command === 'decode_raw_binary'
         ? header : new ArrayBuffer(getOverviewBytes(10, 10, [])));
       const { client } = await openRoll(1, ['a', 'b']);
@@ -393,6 +393,34 @@ describe('ImageWorkerClient', () => {
           documentId: 'a', rawCalibration: { estimatedFilmBase: base, estimatedDensityBalance: balance },
         }) }), expect.any(Array),
       );
+      client.terminate();
+    });
+
+    it('corrects an open frame differently, and wakes it with that correction', async () => {
+      const { rawIpcPayload } = await import('../test/rawIpcPayload');
+      const { getOverviewBytes } = await import('./rawOverview');
+      const header = rawIpcPayload({ width: 10, height: 10, data: new Array(300).fill(0) }).slice(0, 204);
+      nativeState.invoke.mockImplementation(async (command: string) => {
+        if (command === 'decode_raw_binary') return header.slice(0);
+        return command === 'measure_film_base' ? null : new ArrayBuffer(getOverviewBytes(10, 10, []));
+      });
+      const { client } = await openRoll(1, ['a', 'b']);
+      const profile = { version: 1 as const, name: 'flat', width: 10, height: 10, gridWidth: 3, gridHeight: 3, gains: new Array(27).fill(1), maxCorrectionStops: 0, createdAt: 1 };
+      const decodes = () => vi.mocked(MockWorker.instances[0].postMessage).mock.calls
+        .map(([message]) => message as unknown as { type: string; payload: Record<string, unknown> })
+        .filter(({ type, payload }) => type === 'decode' && payload.documentId === 'a').map(({ payload }) => payload);
+      await client.changeFlatField('a', profile);
+      // Measured anew, so nothing of the earlier measurement goes along.
+      expect(decodes().at(-1)).toMatchObject({ rawFlatField: profile, rawFilmBase: null });
+      expect(decodes().at(-1)!.rawCalibration).toBeUndefined();
+      await client.detectFrame('b');
+      await flushAsyncWork(10);
+      expect(client.isAsleep('a')).toBe(true);
+      await client.detectFrame('a');
+      expect(decodes()).toHaveLength(3);
+      expect(decodes().at(-1)).toMatchObject({ rawFlatField: profile });
+      await client.changeFlatField('a', null);
+      expect(decodes().at(-1)).toMatchObject({ rawFlatField: null });
       client.terminate();
     });
 

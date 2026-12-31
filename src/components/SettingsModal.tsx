@@ -1,19 +1,19 @@
-import { buildFlatFieldFromRawPath } from '../utils/desktopRaw';
-import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X, Copy, Check, ExternalLink, FolderOpen, Settings2, Bell, Palette, Paintbrush, Keyboard, Activity, Download, RefreshCw, Grid3x3, Trash2, Upload } from 'lucide-react';
 import { ACCENT_COLORS, useAccentColor } from '../utils/accentColor';
 import { ColorManagementSettings, ColorProfileId, ExportOptions, FilmProfile, LabStyleProfile, LightSourceProfile, NotificationSettings, RenderBackendDiagnostics, SourceMetadata } from '../types';
 import { APP_VERSION_LABEL } from '../appVersion';
 import { getColorProfileDescription, getInputProfileLabel } from '../utils/colorProfiles';
-import { isDesktopShell, pickRawFilePath } from '../utils/fileBridge';
+import { isDesktopShell } from '../utils/fileBridge';
 import { countScanEdits, MAX_EDITS } from '../utils/editStore';
-import { clearFlatField, getFlatFieldState, setFlatFieldEnabled, setFlatFieldProfile, subscribeFlatField } from '../utils/flatFieldStore';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useModalA11y } from '../hooks/useModalA11y';
 import { SHORTCUTS } from '../utils/shortcutHelp';
 import { MAX_RESIDENT_DOC_OPTIONS, MaxResidentDocs } from '../utils/residentDocsStore';
 import { AUTO_APPLY_NONE_PRESET_ID } from '../utils/preferenceStore';
+import { FlatFieldCard } from './FlatFieldCard';
+import { Toggle } from './Toggle';
 import { PRIMARY_BUTTON } from './ui';
 
 const COLOR_PROFILE_IDS: ColorProfileId[] = ['srgb', 'display-p3', 'adobe-rgb', 'linear'];
@@ -100,89 +100,6 @@ const TABS = [
   { id: 'diagnostics' as const, label: 'Diagnostics', icon: Activity, disabled: false },
   { id: 'update' as const, label: 'Update', icon: RefreshCw, disabled: false },
 ];
-
-const FLAT_FIELD_ERRORS = {
-  'too-dark': 'The reference is too dark. Shoot the light source a little brighter.',
-  clipped: 'The reference is clipped. Lower its exposure so no part reaches pure white.',
-  'not-uniform': 'The reference has detail in it. Shoot the bare light source, with no film or holder in front.',
-  'too-small': 'The reference is too small to measure.',
-} as const;
-
-function FlatFieldCard() {
-  const flatField = useSyncExternalStore(subscribeFlatField, getFlatFieldState, getFlatFieldState);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const { profile } = flatField;
-
-  const chooseReference = async () => {
-    setError(null);
-    const path = await pickRawFilePath('Choose Flat-Field Reference');
-    if (!path) return;
-    setBusy(true);
-    try {
-      const name = path.split(/[\\/]/).pop() ?? path;
-      const result = await buildFlatFieldFromRawPath(path, name);
-      if (result.ok) {
-        setFlatFieldProfile(result.profile);
-      } else {
-        setError(FLAT_FIELD_ERRORS[result.reason]);
-      }
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <p className="text-[13px] font-semibold text-zinc-100">Flat-Field Correction</p>
-          <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">
-            Evens out lens vignetting and an unevenly lit light source on RAW scans. Shoot one frame of the bare light source with the same camera, lens, aperture and light as your scans, then choose it here. Applies to RAW files opened afterwards.
-          </p>
-        </div>
-        {profile && (
-          <Toggle checked={flatField.enabled} onChange={setFlatFieldEnabled} label="Apply flat-field correction" />
-        )}
-      </div>
-
-      {profile && (
-        <p className="text-[12px] text-zinc-400">
-          {profile.name} · {profile.width}×{profile.height} · corrects up to {profile.maxCorrectionStops.toFixed(2)} stops
-        </p>
-      )}
-      {error && <p className="text-[12px] text-amber-400">{error}</p>}
-
-      {isDesktopShell() ? (
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void chooseReference()}
-            disabled={busy}
-            className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13px] text-zinc-200 hover:bg-zinc-900 transition-all disabled:opacity-50"
-          >
-            <FolderOpen size={13} className="text-zinc-500" />
-            {busy ? 'Measuring…' : (profile ? 'Replace Reference…' : 'Choose Reference RAW…')}
-          </button>
-          {profile && (
-            <button
-              type="button"
-              onClick={() => { setError(null); clearFlatField(); }}
-              aria-label="Remove flat-field reference"
-              className="p-1.5 text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 rounded-lg transition-all"
-            >
-              <Trash2 size={14} />
-            </button>
-          )}
-        </div>
-      ) : (
-        <p className="text-[12px] text-zinc-500">Available in the desktop app.</p>
-      )}
-    </div>
-  );
-}
 
 function RememberedEditsCard({ onForget }: { onForget: () => Promise<void> }) {
   const [count, setCount] = useState<number | null>(null);
@@ -310,38 +227,6 @@ function getJobDurationColor(ms: number | null): string {
   if (ms < 100) return 'text-emerald-400';
   if (ms < 300) return 'text-amber-400';
   return 'text-red-400';
-}
-
-function Toggle({
-  checked,
-  onChange,
-  label,
-  disabled = false,
-}: {
-  checked: boolean;
-  onChange: (v: boolean) => void;
-  label: string;
-  disabled?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-label={label}
-      aria-checked={checked}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={`relative h-6 w-10 shrink-0 overflow-hidden rounded-full transition-colors disabled:opacity-40 ${
-        checked ? 'bg-accent-400' : 'bg-zinc-700'
-      }`}
-    >
-      <span
-        className={`absolute top-[3px] h-[18px] w-[18px] rounded-full transition-all ${
-          checked ? 'left-[19px] bg-zinc-950' : 'left-[3px] bg-zinc-300'
-        }`}
-      />
-    </button>
-  );
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({

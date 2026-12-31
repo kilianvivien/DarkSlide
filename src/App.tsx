@@ -20,6 +20,7 @@ import { useCustomLightSources } from './hooks/useCustomLightSources';
 import { useViewportZoom, WheelZoomOptions } from './hooks/useViewportZoom';
 import { useRollMatching } from './hooks/useRollMatching';
 import { useRolls } from './hooks/useRolls';
+import { useFlatFields } from './hooks/useFlatFields';
 import { useSavedEdits } from './hooks/useSavedEdits';
 import { useSessionRecovery } from './hooks/useSessionRecovery';
 import { CloseEditedModal, type CloseEditedChoice } from './components/CloseEditedModal';
@@ -1921,8 +1922,12 @@ export default function App() {
   }, [getDocumentLook, keepFramePicture]);
 
   const invalidatePreview = useCallback(() => { lastCompletedSettledRenderKeyRef.current = null; }, []);
-  const { matchOpenedFrames, matchRoll, setRollReference, undoRollMatch, pictureOpenedFrame } = useRollMatching({
+  const { matchOpenedFrames, rematchFrames, matchRoll, setRollReference, undoRollMatch, pictureOpenedFrame } = useRollMatching({
     tabsRef, workerClientRef, profilesById, fallbackProfile, updateTabById, getRollById, updateRoll, pictureFrame, invalidatePreview,
+  });
+
+  const { announceFlatField, chooseFlatField } = useFlatFields({
+    tabsRef, workerClientRef, profilesById, fallbackProfile, updateTabById, rematchFrames, pictureFrame, invalidatePreview, formatError: formatFullError,
   });
 
   const { keepEdit, flush: flushEdits, forgetEdits } = useSavedEdits({ tabs, formatError: formatFullError });
@@ -2073,6 +2078,7 @@ export default function App() {
     resolveRollId,
     getRollById,
     pictureFrame: pictureOpenedFrame,
+    announceFlatField,
     onFramesOpened: matchOpenedFrames,
     invalidatePreview,
     keepEdit,
@@ -3300,6 +3306,7 @@ export default function App() {
       onSetActivePointPicker={handleSetActivePointPicker}
       onOpenSettingsModal={handleOpenSettingsModal}
       onLightSourceChange={handleLightSourceChange}
+      onFlatFieldChange={(id, choice) => void chooseFlatField(id, choice)}
       onLabStyleChange={handleLabStyleChange}
       onAutoAdjust={() => { void handleAutoAdjust(); }}
       onAutoWhiteBalance={() => { void handleAutoWhiteBalance(); }}

@@ -7,7 +7,7 @@ import { type LocalDatabase, withDatabase } from './localDatabase';
 const EDIT_KEYS = [
   'settings', 'colorManagement', 'estimatedFlare', 'estimatedFilmBaseSample', 'estimatedFilmBase',
   'estimatedDensityBalance', 'startupTone', 'toneRange', 'rollMatch', 'conversionUpdate', 'lightSourceId', 'cropSource',
-  'rawImportProfile', 'profileId', 'labStyleId', 'rollId', 'exportOptions', 'dirty',
+  'rawImportProfile', 'profileId', 'labStyleId', 'rollId', 'exportOptions', 'dirty', 'flatField',
 ] as const satisfies ReadonlyArray<keyof WorkspaceDocument>;
 
 export type SavedEdit = Pick<WorkspaceDocument, typeof EDIT_KEYS[number]>;
@@ -66,6 +66,8 @@ export function applySavedEdit(document: WorkspaceDocument, edit: SavedEdit): Wo
     exportOptions: normalizeExportOptions(saved.exportOptions),
     // The roll may have been deleted, so the import decides which one applies.
     rollId: document.rollId,
+    // The import decides this too, as the reference may be gone.
+    flatField: document.flatField,
   };
 }
 

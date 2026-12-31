@@ -99,7 +99,7 @@ describe('worker conversion analysis consistency', () => {
     expect(decoded.startupTone).toEqual(measureTone(sampleGrid(reference.data, size, size, 3, 65535), prepared.precomputedFilmBase ?? null).startupTone);
     const sampled = await request<FilmBaseSample>({ type: 'sample-film-base', payload: { documentId: 'binary', settings: createDefaultSettings(), targetMaxDimension: 1024, x: 0.5, y: 0.5 } });
     expect(sampled.r).toBe(Math.round(reference.data[0] / 257));
-    expect(buffer.byteLength).toBe(140 + size * size * 6);
+    expect(buffer.byteLength).toBe(204 + size * size * 6);
   });
 
   it('exports a 16-bit TIFF at 16 bits, with dust repair', async () => {

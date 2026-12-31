@@ -43,6 +43,8 @@ pub struct RawScan {
     /// Set when `data` is camera-native RGB: the matrix that maps it to sRGB.
     pub camera_to_srgb: Option<[f32; 9]>,
     pub optics: Optics,
+    /// Maker and model.
+    pub camera: String,
 }
 
 /// What the camera noted about its lens. A manual lens says nothing.
@@ -147,7 +149,7 @@ pub fn read_with(source: Source<'_>, options: ReadOptions, done: &mut dyn FnMut(
         }
     };
     done(Step::Developed);
-    Ok(RawScan { width, height, data, orientation, camera_to_srgb, optics })
+    Ok(RawScan { width, height, data, orientation, camera_to_srgb, optics, camera: camera_name(&raw_image) })
 }
 
 /// Looks at a file without decoding it. Also finds what cannot be read.
@@ -156,8 +158,11 @@ pub fn probe(source: Source<'_>) -> Result<Probe, RawError> {
     let decoder = rawler::get_decoder(&raw_source).map_err(open_error)?;
     let raw_image = decoder.raw_image(&raw_source, &RawDecodeParams::default(), true).map_err(decode_error)?;
     let size = raw_image.crop_area.or(raw_image.active_area).map_or(raw_image.dim(), |area| area.d);
-    let camera = format!("{} {}", raw_image.camera.clean_make, raw_image.camera.clean_model);
-    Ok(Probe { camera: camera.trim().to_string(), width: size.w as u32, height: size.h as u32 })
+    Ok(Probe { camera: camera_name(&raw_image), width: size.w as u32, height: size.h as u32 })
+}
+
+fn camera_name(image: &rawler::RawImage) -> String {
+    format!("{} {}", image.camera.clean_make, image.camera.clean_model).trim().to_string()
 }
 
 fn open(source: Source<'_>) -> Result<RawSource, RawError> {
