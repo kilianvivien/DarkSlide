@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use darkslide_raw::{RawScan, ReadOptions, Source, Step};
+use darkslide_raw::{payload, RawScan, ReadOptions, Source, Step};
 use serde::{Deserialize, Serialize};
 use file_access::{FileAccess, IMAGE_EXTENSIONS, RAW_EXTENSIONS, TEXT_EXTENSIONS};
 use tauri::menu::{AboutMetadataBuilder, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
@@ -28,27 +28,8 @@ static ALLOCATOR: large_buffers::ReturnLargeBuffers = large_buffers::ReturnLarge
 
 const GITHUB_REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
-// Binary RAW transport. JSON-encoding every 16-bit sample made a 24 MP RAW
-// cost ~72 million numbers to serialize and parse; this layout carries the
-// same samples as little-endian bytes. Keep in sync with src/utils/rawImport.ts.
-//
-//  0..8   magic "DSRIPC01"
-//  8..10  version (u16)
-// 10..12  bits per sample (u16, always 16)
-// 12..16  width (u32)
-// 16..20  height (u32)
-// 20..22  EXIF orientation (u16, 0 = none)
-// 22      transfer (u8, 0 = sRGB)
-// 23      colour space (u8, 0 = sRGB, 1 = camera-native RGB, sRGB-encoded)
-// 24..32  sample count (u64, width * height * 3)
-// 32..68  camera RGB -> linear sRGB matrix (9 x f32, row-major; zero when
-//         the samples are already sRGB), applied after inversion
-// 68..    RGB samples (u16 little-endian)
-const RAW_IPC_MAGIC: &[u8; 8] = b"DSRIPC01";
-const RAW_IPC_VERSION: u16 = 2;
-const RAW_IPC_HEADER_BYTES: usize = 68;
-// Developing a RAW takes about 1 GB and already uses every core, so a second
-// one at the same time costs memory without saving time.
+// A second RAW at the same time costs memory without saving time: one already
+// uses every core.
 const RAW_DECODE_CONCURRENCY: usize = 1;
 
 #[derive(Serialize)]
@@ -123,52 +104,6 @@ fn raw_decode_limiter() -> &'static DecodeLimiter {
     LIMITER.get_or_init(|| DecodeLimiter::new(RAW_DECODE_CONCURRENCY))
 }
 
-fn encode_raw_header(decoded: &RawScan) -> Result<Vec<u8>, String> {
-    let expected_samples = u64::from(decoded.width)
-        .checked_mul(u64::from(decoded.height))
-        .and_then(|value| value.checked_mul(3))
-        .ok_or_else(|| "RAW dimensions overflowed.".to_string())?;
-    if decoded.data.len() as u64 != expected_samples {
-        return Err(format!(
-            "RAW decode produced {} samples for a {}x{} image.",
-            decoded.data.len(),
-            decoded.width,
-            decoded.height,
-        ));
-    }
-
-    let mut bytes = Vec::with_capacity(RAW_IPC_HEADER_BYTES);
-    bytes.extend_from_slice(RAW_IPC_MAGIC);
-    bytes.extend_from_slice(&RAW_IPC_VERSION.to_le_bytes());
-    bytes.extend_from_slice(&16_u16.to_le_bytes());
-    bytes.extend_from_slice(&decoded.width.to_le_bytes());
-    bytes.extend_from_slice(&decoded.height.to_le_bytes());
-    bytes.extend_from_slice(&decoded.orientation.unwrap_or(0).to_le_bytes());
-    bytes.push(0);
-    bytes.push(u8::from(decoded.camera_to_srgb.is_some()));
-    bytes.extend_from_slice(&expected_samples.to_le_bytes());
-    for value in decoded.camera_to_srgb.unwrap_or([0.0; 9]) {
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
-    debug_assert_eq!(bytes.len(), RAW_IPC_HEADER_BYTES);
-    Ok(bytes)
-}
-
-fn encode_raw_ipc_payload(decoded: &RawScan) -> Result<Vec<u8>, String> {
-    let mut bytes = encode_raw_header(decoded)?;
-    append_raw_samples(&mut bytes, &decoded.data);
-    Ok(bytes)
-}
-
-fn append_raw_samples(bytes: &mut Vec<u8>, data: &[u16]) {
-    #[cfg(target_endian = "little")]
-    bytes.extend_from_slice(bytemuck::cast_slice(data));
-    #[cfg(target_endian = "big")]
-    for sample in data {
-        bytes.extend_from_slice(&sample.to_le_bytes());
-    }
-}
-
 async fn run_raw_decode<T: Send + 'static>(
     path: String,
     classic: bool,
@@ -205,7 +140,7 @@ async fn warm_scan(app: tauri::AppHandle, path: String) -> Result<(), String> {
         let Some(_permit) = raw_decode_limiter().try_acquire() else { return Ok(()) };
         if cache.get(&path).is_some() || !cache.has_room_for_neighbour() { return Ok(()); }
         let decoded = decode_raw_pixels(path.to_str().ok_or("Unsupported path.")?, false)?;
-        let header = encode_raw_header(&decoded)?;
+        let header = payload::header(&decoded)?;
         cache.keep(&path, Arc::new(into_scan(decoded)), header);
         Ok(())
     }).await.map_err(|error| error.to_string())?
@@ -225,7 +160,7 @@ async fn decode_raw_binary(app: tauri::AppHandle, path: String, classic: Option<
         if let Some((scan, mut header)) = app.state::<export::ScanCache>().lookup(Path::new(&path)) {
             if full {
                 header = tauri::async_runtime::spawn_blocking(move || {
-                    append_raw_samples(&mut header, &scan.data);
+                    header.extend_from_slice(bytemuck::cast_slice(&scan.data));
                     header
                 }).await.map_err(|error| error.to_string())?;
             }
@@ -240,8 +175,8 @@ async fn decode_raw_binary(app: tauri::AppHandle, path: String, classic: Option<
         }
         cache.reserve_decode();
         let decoded = decode_raw_pixels(&path, classic)?;
-        let bytes = if full { encode_raw_ipc_payload(&decoded)? } else { encode_raw_header(&decoded)? };
-        if !classic { cache.keep(Path::new(&path), Arc::new(into_scan(decoded)), bytes[..RAW_IPC_HEADER_BYTES].to_vec()); }
+        let bytes = if full { payload::encode(&decoded)? } else { payload::header(&decoded)? };
+        if !classic { cache.keep(Path::new(&path), Arc::new(into_scan(decoded)), bytes[..payload::HEADER_BYTES].to_vec()); }
         Ok(bytes)
     }).await.map_err(|error| error.to_string())??;
     Ok(tauri::ipc::Response::new(bytes))
@@ -279,7 +214,7 @@ pub fn benchmark_raw(path: &str, output: Option<&str>, classic: bool) -> Result<
     let mut timings = RawDecodeTimings::default();
     let decoded = decode_raw_pixels_timed(path, classic, &mut timings)?;
     let pack = std::time::Instant::now();
-    let bytes = encode_raw_ipc_payload(&decoded)?;
+    let bytes = payload::encode(&decoded)?;
     timings.pack_ms = pack.elapsed().as_secs_f64() * 1000.0;
     timings.total_ms = start.elapsed().as_secs_f64() * 1000.0;
     if let Some(output) = output { fs::write(output, &bytes).map_err(|error| error.to_string())?; }
@@ -452,7 +387,7 @@ async fn scan_of(app: &tauri::AppHandle, path: &Path, report: &(dyn Fn(&str, f64
     report("Reading the scan", 0.0);
     app.state::<export::ScanCache>().reserve_decode();
     let (scan, header) = run_raw_decode(path.to_string_lossy().into_owned(), false, |decoded| {
-        let header = encode_raw_header(&decoded)?;
+        let header = payload::header(&decoded)?;
         Ok((Arc::new(into_scan(decoded)), header))
     }).await?;
     app.state::<export::ScanCache>().keep(path, Arc::clone(&scan), header);
@@ -1152,48 +1087,13 @@ mod tests {
     }
 
     use super::{
-        candidate_filename, encode_raw_ipc_payload, next_available_file_path, save_blob_to_directory_inner,
-        DecodeLimiter, RawScan, RAW_IPC_HEADER_BYTES,
+        candidate_filename, next_available_file_path, save_blob_to_directory_inner,
+        DecodeLimiter,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
     use std::time::Duration;
-
-    #[test]
-    fn encodes_raw_pixels_with_a_versioned_little_endian_header() {
-        let decoded = RawScan {
-            width: 2,
-            height: 1,
-            data: vec![0, 1, 0xABCD, 65535, 256, 2],
-            orientation: Some(6),
-            camera_to_srgb: Some([1.5, -0.25, -0.25, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
-        };
-        let bytes = encode_raw_ipc_payload(&decoded).expect("payload");
-
-        assert_eq!(&bytes[0..8], b"DSRIPC01");
-        assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 2);
-        assert_eq!(u16::from_le_bytes([bytes[10], bytes[11]]), 16);
-        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 2);
-        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 1);
-        assert_eq!(u16::from_le_bytes([bytes[20], bytes[21]]), 6);
-        assert_eq!(bytes[23], 1);
-        assert_eq!(u64::from_le_bytes(bytes[24..32].try_into().unwrap()), 6);
-        assert_eq!(f32::from_le_bytes(bytes[32..36].try_into().unwrap()), 1.5);
-        assert_eq!(f32::from_le_bytes(bytes[36..40].try_into().unwrap()), -0.25);
-        assert_eq!(bytes.len(), RAW_IPC_HEADER_BYTES + 12);
-        let samples: Vec<u16> = bytes[RAW_IPC_HEADER_BYTES..]
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        assert_eq!(samples, decoded.data);
-    }
-
-    #[test]
-    fn rejects_raw_payloads_whose_sample_count_does_not_match() {
-        let decoded = RawScan { width: 2, height: 2, data: vec![0; 5], orientation: None, camera_to_srgb: None };
-        assert!(encode_raw_ipc_payload(&decoded).is_err());
-    }
 
     #[test]
     fn prefetch_skips_a_busy_decoder() {

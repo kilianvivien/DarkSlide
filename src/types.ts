@@ -535,6 +535,15 @@ export interface RawDecodeResult {
   // Set when `data` is camera-native RGB: camera -> sRGB, applied after
   // inversion (see decode_raw_pixels in src-tauri/src/lib.rs).
   cameraColorMatrix?: ColorMatrix | null;
+  optics?: RawOptics | null;
+}
+
+export interface RawOptics {
+  lens: string | null;
+  /** In millimetres. */
+  focalLength: number | null;
+  /** As an f-number. */
+  aperture: number | null;
 }
 
 export interface WorkspaceDocument {

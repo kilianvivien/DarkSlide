@@ -2,17 +2,21 @@
 //! formats come from rawler (LGPL-2.1); the demosaic for film is our own.
 
 mod film_demosaic;
+pub mod payload;
 
+use film_demosaic::{demosaic, Mosaic, Window};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use rawler::decoders::RawDecodeParams;
+use rawler::decoders::{RawDecodeParams, RawMetadata};
+use rawler::formats::tiff::Rational;
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
 use rawler::imgop::sensor::SensorType;
-use rawler::pixarray::Color2D;
-use rawler::rawimage::RawPhotometricInterpretation;
+use rawler::imgop::{Dim2, Point, Rect};
+use rawler::rawimage::{RawImageData, RawPhotometricInterpretation};
 use rawler::rawsource::RawSource;
+use rawler::RawlerError;
 use rayon::prelude::*;
 
 pub enum Source<'a> {
@@ -38,12 +42,33 @@ pub struct RawScan {
     pub orientation: Option<u16>,
     /// Set when `data` is camera-native RGB: the matrix that maps it to sRGB.
     pub camera_to_srgb: Option<[f32; 9]>,
+    pub optics: Optics,
+}
+
+/// What the camera noted about its lens. A manual lens says nothing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Optics {
+    pub lens: Option<String>,
+    /// In millimetres.
+    pub focal_length: Option<f32>,
+    /// As an f-number.
+    pub aperture: Option<f32>,
+}
+
+/// What a file is, without decoding its pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    pub camera: String,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RawError {
     /// The file cannot be read, or is not a RAW of a known camera.
     Open(String),
+    /// A RAW, from a camera that rawler does not know.
+    UnknownCamera(String),
     NikonHighEfficiency,
     Decode(String),
     Develop(String),
@@ -52,13 +77,27 @@ pub enum RawError {
 impl fmt::Display for RawError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Open(message) | Self::Decode(message) | Self::Develop(message) => f.write_str(message),
+            Self::Open(message) | Self::Develop(message) => f.write_str(message),
+            Self::Decode(message) => write!(f, "This RAW file is damaged or incomplete. ({message})"),
+            Self::UnknownCamera(camera) => write!(f, "DarkSlide cannot read RAW files from this camera yet ({camera}). Convert the file to DNG or TIFF."),
             Self::NikonHighEfficiency => f.write_str("DarkSlide cannot read Nikon High Efficiency or High Efficiency★ NEFs. For future scans, choose Lossless compressed RAW in the camera."),
         }
     }
 }
 
 impl std::error::Error for RawError {}
+
+impl RawError {
+    /// A name that does not change with the wording.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Open(_) => "RAW_UNREADABLE",
+            Self::UnknownCamera(_) => "RAW_UNKNOWN_CAMERA",
+            Self::NikonHighEfficiency => "RAW_HIGH_EFFICIENCY",
+            Self::Decode(_) | Self::Develop(_) => "RAW_DAMAGED",
+        }
+    }
+}
 
 /// What has just been done, in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,20 +109,21 @@ pub fn read(source: Source<'_>, options: ReadOptions) -> Result<RawScan, RawErro
 
 /// The same, telling the caller after each step.
 pub fn read_with(source: Source<'_>, options: ReadOptions, done: &mut dyn FnMut(Step)) -> Result<RawScan, RawError> {
-    let raw_source = match source {
-        Source::Path(path) => RawSource::new(path).map_err(|error| RawError::Open(error.to_string()))?,
-        Source::Bytes(bytes) => RawSource::new_from_shared_vec(bytes),
-    };
-    let decoder = rawler::get_decoder(&raw_source).map_err(|error| RawError::Open(error.to_string()))?;
+    let raw_source = open(source)?;
+    let decoder = rawler::get_decoder(&raw_source).map_err(open_error)?;
     done(Step::Opened);
     let params = RawDecodeParams::default();
-    let raw_image = decoder.raw_image(&raw_source, &params, false).map_err(|error| decode_error(error.to_string()))?;
+    let raw_image = decoder.raw_image(&raw_source, &params, false).map_err(decode_error)?;
     done(Step::Decoded);
     // Reuse the parser and mapped source. analyze_metadata also decodes a
     // dummy image and hashes the whole file, neither needed for orientation.
-    let orientation = decoder.raw_metadata(&raw_source, &params).ok()
-        .and_then(|metadata| metadata.exif.orientation);
+    let metadata = decoder.raw_metadata(&raw_source, &params).ok();
+    let orientation = metadata.as_ref().and_then(|metadata| metadata.exif.orientation);
+    let optics = metadata.map(optics).unwrap_or_default();
     done(Step::MetadataRead);
+    // Without a file system the whole file is in memory. It is no longer needed.
+    drop(decoder);
+    drop(raw_source);
 
     // Film is inverted in the sensor's own RGB. The camera colour matrix is
     // built for white-balanced scene light, not for light through a film
@@ -107,10 +147,51 @@ pub fn read_with(source: Source<'_>, options: ReadOptions, done: &mut dyn FnMut(
         }
     };
     done(Step::Developed);
-    Ok(RawScan { width, height, data, orientation, camera_to_srgb })
+    Ok(RawScan { width, height, data, orientation, camera_to_srgb, optics })
 }
 
-fn decode_error(message: String) -> RawError {
+/// Looks at a file without decoding it. Also finds what cannot be read.
+pub fn probe(source: Source<'_>) -> Result<Probe, RawError> {
+    let raw_source = open(source)?;
+    let decoder = rawler::get_decoder(&raw_source).map_err(open_error)?;
+    let raw_image = decoder.raw_image(&raw_source, &RawDecodeParams::default(), true).map_err(decode_error)?;
+    let size = raw_image.crop_area.or(raw_image.active_area).map_or(raw_image.dim(), |area| area.d);
+    let camera = format!("{} {}", raw_image.camera.clean_make, raw_image.camera.clean_model);
+    Ok(Probe { camera: camera.trim().to_string(), width: size.w as u32, height: size.h as u32 })
+}
+
+fn open(source: Source<'_>) -> Result<RawSource, RawError> {
+    match source {
+        Source::Path(path) => RawSource::new(path).map_err(|error| RawError::Open(error.to_string())),
+        Source::Bytes(bytes) => Ok(RawSource::new_from_shared_vec(bytes)),
+    }
+}
+
+fn optics(metadata: RawMetadata) -> Optics {
+    let positive = |value: Option<Rational>| value.map(|value| value.n as f32 / value.d as f32).filter(|value| value.is_finite() && *value > 0.0);
+    let lens = metadata.lens.map(|lens| lens.lens_name).or(metadata.exif.lens_model);
+    Optics {
+        lens: lens.map(|name| name.trim_matches(|c: char| c.is_whitespace() || c == '\0').to_string()).filter(|name| !name.is_empty()),
+        focal_length: positive(metadata.exif.focal_length),
+        aperture: positive(metadata.exif.fnumber),
+    }
+}
+
+fn open_error(error: RawlerError) -> RawError {
+    match error {
+        RawlerError::Unsupported { make, model, .. } if !make.is_empty() || !model.is_empty() => {
+            // Some makers repeat their name in the model.
+            let camera = if model.starts_with(&make) { model } else { format!("{make} {model}") };
+            RawError::UnknownCamera(camera.trim().to_string())
+        }
+        RawlerError::Unsupported { .. } => RawError::Open("This is not a RAW file that DarkSlide can read, or it is damaged.".into()),
+        RawlerError::DecoderFailed(_) => RawError::Open(error.to_string()),
+    }
+}
+
+fn decode_error(error: RawlerError) -> RawError {
+    if matches!(error, RawlerError::Unsupported { .. }) { return open_error(error); }
+    let message = error.to_string();
     // rawler currently spells both HE variants "HighEfficency" in its error.
     if message.contains("NEF compression")
         && (message.contains("HighEfficency") || message.contains("HighEfficiency"))
@@ -186,11 +267,43 @@ fn srgb_encode(value: f32) -> f32 {
     }
 }
 
+/// `srgb_encode` as a 16-bit code.
+fn srgb_code(value: f32) -> u16 {
+    #[cfg(target_arch = "wasm32")]
+    return srgb_curve::code(value);
+    #[cfg(not(target_arch = "wasm32"))]
+    return (srgb_encode(value) * 65535.0).round() as u16;
+}
+
+/// The same from a table, at most one code away. WebAssembly has no `powf` of
+/// its own, and the replacement took almost half of the time to read a RAW.
+#[cfg(any(test, target_arch = "wasm32"))]
+mod srgb_curve {
+    use std::sync::LazyLock;
+
+    /// A step is 1/1024 of the way from one power of two to the next.
+    const SHIFT: u32 = 13;
+    const FIRST: u32 = 0x3B00_0000; // 2^-9, just below where the curve bends
+    const ONE: u32 = 0x3F80_0000;
+    static TABLE: LazyLock<Vec<f32>> = LazyLock::new(|| {
+        (FIRST >> SHIFT..=(ONE >> SHIFT) + 1).map(|step| super::srgb_encode(f32::from_bits(step << SHIFT)) * 65535.0).collect()
+    });
+
+    pub fn code(value: f32) -> u16 {
+        if value.is_nan() || value <= 0.003_130_8 { return (value.max(0.0) * 12.92 * 65535.0 + 0.5) as u16; }
+        let bits = value.min(1.0).to_bits();
+        let step = ((bits - FIRST) >> SHIFT) as usize;
+        let part = (bits & ((1 << SHIFT) - 1)) as f32 / (1 << SHIFT) as f32;
+        let table = &**TABLE;
+        (table[step] + (table[step + 1] - table[step]) * part + 0.5) as u16
+    }
+}
+
 fn camera_native_to_srgb_u16(pixels: &[[f32; 3]]) -> Vec<u16> {
     let mut data = vec![0; pixels.len() * 3];
     data.par_chunks_mut(3).zip(pixels.par_iter()).for_each(|(output, pixel)| {
         for (sample, value) in output.iter_mut().zip(pixel) {
-            *sample = (srgb_encode(*value) * 65535.0).round() as u16;
+            *sample = srgb_code(*value);
         }
     });
     data
@@ -226,19 +339,44 @@ fn develop_film_bayer(raw_image: &rawler::RawImage) -> Option<(u32, u32, Vec<u16
         || !cfa.is_rgb() || (cfa.width, cfa.height) != (2, 2) {
         return None;
     }
-    let Intermediate::Monochrome(sensor) = (RawDevelop { steps: vec![ProcessingStep::Rescale] })
-        .develop_intermediate(raw_image).ok()? else { return None };
-    let active = raw_image.active_area.unwrap_or(sensor.rect());
-    let pattern = [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(y, x)| cfa.color_at(active.p.y + y, active.p.x + x));
-    let mosaic = sensor.crop(active);
-    let (width, height) = (mosaic.width, mosaic.height);
-    let pixels = film_demosaic::demosaic(&mosaic.data, width, height, pattern)?;
-    let picture = Color2D::<f32, 3>::new_with(pixels, width, height);
-    let picture = match raw_image.crop_area.map(|crop| crop.adapt(&active)) {
-        Some(crop) if crop.d != picture.dim() => picture.crop(crop),
-        _ => picture,
+    let sensor = Rect::new(Point::zero(), Dim2::new(raw_image.width, raw_image.height));
+    let active = raw_image.active_area.unwrap_or(sensor);
+    let window = match raw_image.crop_area.map(|crop| crop.adapt(&active)) {
+        Some(crop) if crop.d != active.d => Window { x: crop.p.x, y: crop.p.y, width: crop.d.w, height: crop.d.h },
+        _ => Window { x: 0, y: 0, width: active.d.w, height: active.d.h },
     };
-    Some((picture.width as u32, picture.height as u32, camera_native_to_srgb_u16(&picture.data)))
+    let samples = match &raw_image.data { RawImageData::Integer(data) => data.len(), RawImageData::Float(data) => data.len() };
+    if samples != sensor.d.w * sensor.d.h || active.p.x + active.d.w > sensor.d.w || active.p.y + active.d.h > sensor.d.h {
+        return None;
+    }
+    let read = scaled_rows(raw_image, active.p.x, active.p.y);
+    let cfa = [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(y, x)| cfa.color_at(active.p.y + y, active.p.x + x));
+    let mosaic = Mosaic { width: active.d.w, height: active.d.h, cfa, read };
+    let data = demosaic(&mosaic, window, srgb_code)?;
+    Some((window.width as u32, window.height as u32, data))
+}
+
+/// Reads rows from (left, top) on, between black and white level, exactly as
+/// rawler's `apply_scaling` would, but without a second copy of the sensor. Like
+/// there, the last row or column of an odd size stays as it is.
+fn scaled_rows(raw_image: &rawler::RawImage, left: usize, top: usize) -> impl Fn(usize, &mut [f32]) + Sync + '_ {
+    let (black, white) = (raw_image.blacklevel.as_bayer_array(), raw_image.whitelevel.as_bayer_array());
+    let range: [f32; 4] = std::array::from_fn(|i| white[i] - black[i]);
+    let (width, even_width, even_height) = (raw_image.width, raw_image.width & !1, raw_image.height & !1);
+    move |row, output| {
+        let y = top + row;
+        let start = y * width + left;
+        match &raw_image.data {
+            RawImageData::Integer(data) => output.iter_mut().zip(&data[start..]).for_each(|(to, from)| *to = f32::from(*from)),
+            RawImageData::Float(data) => output.copy_from_slice(&data[start..][..output.len()]),
+        }
+        if y >= even_height { return; }
+        for (x, value) in (left..even_width).zip(output) {
+            let i = (y & 1) * 2 + (x & 1);
+            let above = *value - black[i];
+            *value = if above.is_sign_negative() { 0.0 } else { above } / range[i];
+        }
+    }
 }
 
 /// Any other three-colour sensor, with rawler's own demosaic.
@@ -265,9 +403,17 @@ mod tests {
     fn only_nikon_he_errors_suggest_lossless_compression() {
         for mode in ["HighEfficency", "HighEfficencyStar", "HighEfficiency"] {
             let error = format!("NEF compression Some({mode}) is not supported");
-            assert!(decode_error(error).to_string().contains("Lossless compressed"));
+            assert!(decode_error(RawlerError::DecoderFailed(error)).to_string().contains("Lossless compressed"));
         }
-        assert_eq!(decode_error("Truncated NEF".into()).to_string(), "Truncated NEF");
+        assert!(matches!(decode_error(RawlerError::DecoderFailed("Truncated NEF".into())), RawError::Decode(message) if message.contains("Truncated NEF")));
+    }
+
+    #[test]
+    fn an_unknown_camera_is_named_once() {
+        let error = |make: &str, model: &str| open_error(RawlerError::Unsupported { what: "Unknown camera".into(), make: make.into(), model: model.into(), mode: String::new() });
+        assert_eq!(error("NIKON", "NIKON Z 99"), RawError::UnknownCamera("NIKON Z 99".into()));
+        assert_eq!(error("SONY", "ILCE-99"), RawError::UnknownCamera("SONY ILCE-99".into()));
+        assert_eq!(error("", "").code(), "RAW_UNREADABLE");
     }
 
     #[test]
@@ -295,10 +441,43 @@ mod tests {
     }
 
     #[test]
+    fn rows_are_scaled_as_rawler_does_it() {
+        use rawler::rawimage::{BlackLevel, WhiteLevel};
+        for (width, height) in [(6, 4), (7, 5)] {
+            let data: Vec<u16> = (0..width * height).map(|i| (i * 7919 % 4096) as u16).collect();
+            let mut raw_image = rawler::RawImage::new(Default::default(), rawler::pixarray::PixU16::new_with(data, width, height), 1, [1.0; 4],
+                RawPhotometricInterpretation::Cfa(rawler::rawimage::CFAConfig::new(&rawler::CFA::new("RGGB"), &Default::default())),
+                Some(BlackLevel::new(&[100u16, 200, 300, 400], 2, 2, 1)), Some(WhiteLevel::new(vec![4000, 3900, 3800, 3700])), false);
+            let mut rows = vec![0.0; width * height];
+            for (y, row) in rows.chunks_exact_mut(width).enumerate() { scaled_rows(&raw_image, 0, 0)(y, row); }
+            let mut inner = vec![0.0; width - 1];
+            scaled_rows(&raw_image, 1, 2)(1, &mut inner);
+            assert_eq!(inner, rows[3 * width + 1..4 * width]);
+            raw_image.apply_scaling().unwrap();
+            assert_eq!(rows, *raw_image.data.as_f32());
+        }
+    }
+
+    #[test]
+    fn the_table_for_browsers_is_at_most_one_code_away() {
+        let mut different = 0;
+        // Every 97th value a float can have from 0 to a little over 1.
+        for bits in (0..0x3F90_0000_u32).step_by(97) {
+            let value = f32::from_bits(bits);
+            let distance = srgb_curve::code(value).abs_diff(srgb_code(value));
+            assert!(distance <= 1, "{value}");
+            different += u32::from(distance);
+        }
+        assert!(different < 0x3F90_0000 / 97 / 500, "{different}");
+        for value in [-1.0, -0.0, f32::NEG_INFINITY, f32::INFINITY, 1.0, 2.0, f32::NAN] { assert_eq!(srgb_curve::code(value), srgb_code(value), "{value}"); }
+    }
+
+    #[test]
     fn what_is_not_a_raw_is_refused_from_bytes_and_from_disk() {
         for bytes in [vec![], vec![0; 64], b"II*\0\x08\0\0\0\0\0\0\0\0\0".to_vec()] {
             assert!(matches!(read(Source::Bytes(Arc::new(bytes)), ReadOptions::default()), Err(RawError::Open(_))));
         }
+        assert!(matches!(probe(Source::Bytes(Arc::new(vec![0; 64]))), Err(RawError::Open(_))));
         assert!(matches!(read(Source::Path(Path::new("/no/such/file.nef")), ReadOptions::default()), Err(RawError::Open(_))));
     }
 }

@@ -15,6 +15,14 @@ import { promisify } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { build } from 'vite';
 
+// 1.4.0 wrote a shorter header, without the lens. The hash is of that layout.
+function hashAsRecorded(scan) {
+  const version = scan.readUInt16LE(8);
+  const header = Buffer.from(scan.subarray(0, 68));
+  header.writeUInt16LE(2, 8);
+  return createHash('sha256').update(header).update(scan.subarray(version < 3 ? 68 : 140)).digest('hex');
+}
+
 const REFERENCE = 'v1.4.0';
 const PARALLEL = 6; // about 1.5 GB per scan
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -142,7 +150,7 @@ try {
         // Edits from 1.3 are still decoded the old way.
         await develop(item, scan, 'classic');
         const steps = JSON.parse(readFileSync(output, 'utf8'));
-        writeFileSync(output, JSON.stringify({ ...steps, 'decoded as in 1.3': createHash('sha256').update(readFileSync(scan)).digest('hex') }));
+        writeFileSync(output, JSON.stringify({ ...steps, 'decoded as in 1.3': hashAsRecorded(readFileSync(scan)) }));
       } else if (!refresh && !item.roll && existsSync(`${golden}/${item.id}.json`)) {
         const known = JSON.parse(readFileSync(`${golden}/${item.id}.json`, 'utf8'))['decoded as in 1.3'];
         writeFileSync(output, JSON.stringify({ ...JSON.parse(readFileSync(output, 'utf8')), 'decoded as in 1.3': known }));

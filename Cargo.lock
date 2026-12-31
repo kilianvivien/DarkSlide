@@ -756,8 +756,19 @@ dependencies = [
 name = "darkslide-raw"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "rawler",
  "rayon",
+]
+
+[[package]]
+name = "darkslide-raw-wasm"
+version = "0.1.0"
+dependencies = [
+ "darkslide-raw",
+ "js-sys",
+ "uuid",
+ "wasm-bindgen",
 ]
 
 [[package]]

@@ -1,5 +1,5 @@
 import { createDefaultSettings, DENSITY_TO_POSITIVE_GAMMA, FILM_BASE_CONFIDENCE, MAX_HIGH_DEPTH_RAW_PIXELS, RAW_EXTENSIONS } from '../constants';
-import { ColorMatrix, ConversionSettings, DecodeRequest, FilmBaseEstimate, FilmBaseSample, FilmProfile, InputProfileSpec, RawDecodeResult, StartupTone, ToneRange } from '../types';
+import { ColorMatrix, ConversionSettings, DecodeRequest, FilmBaseEstimate, FilmBaseSample, FilmProfile, InputProfileSpec, RawDecodeResult, RawOptics, StartupTone, ToneRange } from '../types';
 import { IS_LITTLE_ENDIAN } from './binaryEncoding';
 import { decodeProfileChannel, encodeProfileChannel, getColorProfileIdFromName } from './colorProfiles';
 import { applyFlatField, type FlatFieldProfile } from './flatField';
@@ -83,10 +83,10 @@ export function rgb16ToRgba8(rgb: ArrayLike<number>, width: number, height: numb
   return rgba;
 }
 
-// Binary RAW transport; keep in sync with decode_raw_binary in src-tauri/src/lib.rs.
+// Binary RAW transport; keep in sync with crates/darkslide-raw/src/payload.rs.
 const RAW_IPC_MAGIC = 'DSRIPC01';
-const RAW_IPC_VERSION = 2;
-const RAW_IPC_HEADER_BYTES = 68;
+// Version 2 had no lens. The bench keeps scans saved that way.
+const RAW_IPC_HEADER_BYTES: Record<number, number> = { 2: 68, 3: 140 };
 const RAW_IPC_COLOR_SPACE_SRGB = 0;
 const RAW_IPC_COLOR_SPACE_CAMERA = 1;
 // Refuse to allocate for anything larger than any real sensor produces.
@@ -107,13 +107,25 @@ export function normalizeRawIpcBuffer(payload: unknown): ArrayBuffer {
   return bytes.slice().buffer;
 }
 
+/** What the camera noted about its lens. Null for what it did not say. */
+function readOptics(bytes: Uint8Array, view: DataView): RawOptics {
+  const known = (value: number) => (Number.isFinite(value) && value > 0 ? value : null);
+  const name = bytes.subarray(76, 140);
+  const end = name.indexOf(0);
+  return {
+    focalLength: known(view.getFloat32(68, true)),
+    aperture: known(view.getFloat32(72, true)),
+    lens: new TextDecoder().decode(end < 0 ? name : name.subarray(0, end)) || null,
+  };
+}
+
 /**
  * Validates and unpacks a binary RAW payload. Every field is checked before
  * any allocation so a truncated or corrupted payload fails cleanly.
  */
 export function decodeRawHeader(payload: unknown) {
   const bytes = toRawIpcBytes(payload);
-  if (bytes.byteLength < RAW_IPC_HEADER_BYTES) {
+  if (bytes.byteLength < RAW_IPC_HEADER_BYTES[2]) {
     throw new Error('RAW decode payload is truncated.');
   }
   const magic = String.fromCharCode(...bytes.subarray(0, 8));
@@ -123,8 +135,12 @@ export function decodeRawHeader(payload: unknown) {
 
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const version = view.getUint16(8, true);
-  if (version !== RAW_IPC_VERSION) {
+  const headerBytes = RAW_IPC_HEADER_BYTES[version];
+  if (!headerBytes) {
     throw new Error(`RAW decode payload version ${version} is not supported by this build.`);
+  }
+  if (bytes.byteLength < headerBytes) {
+    throw new Error('RAW decode payload is truncated.');
   }
   const bitDepth = view.getUint16(10, true);
   const width = view.getUint32(12, true);
@@ -144,7 +160,7 @@ export function decodeRawHeader(payload: unknown) {
   if (sampleCount !== width * height * 3) {
     throw new Error(`RAW decode payload has ${sampleCount} samples for a ${width}x${height} image.`);
   }
-  if (bytes.byteLength !== RAW_IPC_HEADER_BYTES && bytes.byteLength !== RAW_IPC_HEADER_BYTES + sampleCount * 2) {
+  if (bytes.byteLength !== headerBytes && bytes.byteLength !== headerBytes + sampleCount * 2) {
     throw new Error('RAW decode payload length does not match its header.');
   }
 
@@ -160,24 +176,25 @@ export function decodeRawHeader(payload: unknown) {
   return {
     width, height, color_space: 'sRGB', bitDepth: 16 as const, transfer: 'srgb' as const,
     orientation: orientation === 0 ? null : orientation, cameraColorMatrix,
-    headerOnly: bytes.byteLength === RAW_IPC_HEADER_BYTES,
+    optics: version < 3 ? null : readOptics(bytes, view),
+    headerBytes, headerOnly: bytes.byteLength === headerBytes,
   };
 }
 
 export function decodeRawIpcPayload(payload: unknown): RawDecodeResult {
-  const { headerOnly, ...header } = decodeRawHeader(payload);
+  const { headerOnly, headerBytes, ...header } = decodeRawHeader(payload);
   if (headerOnly) throw new Error('RAW decode payload length does not match its header.');
   const bytes = toRawIpcBytes(payload);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const sampleCount = header.width * header.height * 3;
-  const dataOffset = bytes.byteOffset + RAW_IPC_HEADER_BYTES;
+  const dataOffset = bytes.byteOffset + headerBytes;
   let data: Uint16Array;
   if (IS_LITTLE_ENDIAN && dataOffset % 2 === 0) {
     data = new Uint16Array(bytes.buffer, dataOffset, sampleCount);
   } else {
     data = new Uint16Array(sampleCount);
     for (let index = 0; index < sampleCount; index += 1) {
-      data[index] = view.getUint16(RAW_IPC_HEADER_BYTES + index * 2, true);
+      data[index] = view.getUint16(headerBytes + index * 2, true);
     }
   }
 

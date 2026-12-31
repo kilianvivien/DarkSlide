@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/darkslide-core", "crates/darkslide-raw", "crates/darkslide-wasm", "src-tauri"]
+members = ["crates/darkslide-core", "crates/darkslide-raw", "crates/darkslide-raw-wasm", "crates/darkslide-wasm", "src-tauri"]
 
 # The browser module. The desktop app keeps the ordinary release profile: a
 # panic in one of its tasks must become an error, not end the app.

@@ -10,7 +10,8 @@
 //! 3. On that picture, fit the linear filters that best predict the missing
 //!    colours from a 7x7 neighbourhood, and use them on the full mosaic.
 //!
-//! Measured samples pass through unchanged.
+//! Measured samples pass through unchanged. The mosaic is read row by row and
+//! the picture made in bands, so neither is ever held as floats in full.
 use rayon::prelude::*;
 
 type Rgb = [f32; 3];
@@ -23,6 +24,8 @@ const PAD: usize = 4;
 // Keeps the logarithm calm in the noise below the darkest film.
 const NOISE_FLOOR: f32 = 5e-4;
 const CLIPPED: f32 = 0.98;
+/// Rows made at a time. Each band also reads the few rows around it.
+const BAND: usize = 64;
 const MAX_TRAINING_SAMPLES: usize = 700_000;
 const MIN_TRAINING_SAMPLES: usize = 4_000;
 const RIDGE: f64 = 1e-3;
@@ -52,40 +55,100 @@ fn missing(color: usize) -> [usize; 2] {
     }
 }
 
-/// `cfa` holds the colours (0 red, 1 green, 2 blue) at (0,0) (0,1) (1,0) (1,1).
+/// What the sensor recorded, one row at a time.
+pub struct Mosaic<R> {
+    pub width: usize,
+    pub height: usize,
+    /// The colours (0 red, 1 green, 2 blue) at (0,0) (0,1) (1,0) (1,1).
+    pub cfa: [usize; 4],
+    /// Fills a row with its samples, 1 being the brightest.
+    pub read: R,
+}
+
+/// The part of the picture to return.
+#[derive(Clone, Copy)]
+pub struct Window { pub x: usize, pub y: usize, pub width: usize, pub height: usize }
+
+/// Red, green and blue of each pixel in the window, each put through `finish`.
 /// Returns nothing when the scan is too small or uniform to learn from.
-pub fn demosaic(mosaic: &[f32], width: usize, height: usize, cfa: [usize; 4]) -> Option<Vec<Rgb>> {
-    if width < 64 || height < 64 || mosaic.len() != width * height {
+pub fn demosaic<R, T>(mosaic: &Mosaic<R>, window: Window, finish: impl Fn(f32) -> T + Sync) -> Option<Vec<T>>
+where R: Fn(usize, &mut [f32]) + Sync, T: Copy + Default + Send {
+    let Mosaic { width, height, cfa, .. } = *mosaic;
+    let fits = |start: usize, size: usize, limit: usize| size > 0 && start.checked_add(size).is_some_and(|end| end <= limit);
+    if width < 64 || height < 64 || !fits(window.x, window.width, width) || !fits(window.y, window.height, height) {
         return None;
     }
     if [0, 1, 2].map(|color| cfa.iter().filter(|c| **c == color).count()) != [1, 2, 1] {
         return None;
     }
-    let (reference, half_width, half_height) = half_size(mosaic, width, &cfa, height);
+    let (reference, half_width, half_height) = half_size(mosaic);
     let scales = fit_scales(&reference)?;
-    let filters = learn(&reference, half_width, half_height, &cfa, &scales)?;
+    let filters = learn(reference, half_width, half_height, &cfa, &scales)?;
 
-    let density: Vec<f32> = mosaic.par_iter().enumerate()
-        .map(|(i, value)| scales[cfa[((i / width) & 1) * 2 + ((i % width) & 1)]].forward(*value)).collect();
-    let (padded, stride) = pad(&density, width, height);
-    let mut output = vec![[0.0f32; 3]; width * height];
-    output.par_chunks_mut(width).enumerate().for_each_init(|| RowFilter::new(stride), |work, (y, row)| {
-        work.load(&padded[(y + PAD - RADIUS) * stride..][..SIZE * stride], stride);
-        for first in 0..2 {
-            let phase = (y & 1) * 2 + first;
-            let color = cfa[phase];
-            for (filter, target) in filters[phase].iter().zip(missing(color)) {
-                let sums = work.apply(filter, first, (width - first).div_ceil(2));
-                for (pixel, (x, sum)) in row[first..].iter_mut().step_by(2).zip((first..).step_by(2).zip(sums)) {
-                    pixel[target] = scales[target].back(keep_in_range(*sum, &padded, stride, (y + PAD) * stride + x + PAD, phase, target, &cfa));
+    let stride = width + 2 * PAD;
+    let mut output = vec![T::default(); window.width * window.height * 3];
+    output.par_chunks_mut(window.width * 3 * BAND).enumerate().for_each_init(|| Band::new(width), |band, (index, rows)| {
+        let first_row = window.y + index * BAND;
+        band.load(mosaic, &scales, first_row, rows.len() / (window.width * 3));
+        let Band { measured, padded, line, filter: work } = band;
+        for (row, output) in rows.chunks_exact_mut(window.width * 3).enumerate() {
+            let y = first_row + row;
+            work.load(&padded[row * stride..][..SIZE * stride], stride);
+            for first in 0..2 {
+                let phase = (y & 1) * 2 + first;
+                let color = cfa[phase];
+                for (filter, target) in filters[phase].iter().zip(missing(color)) {
+                    let sums = work.apply(filter, first, (width - first).div_ceil(2));
+                    for (pixel, (x, sum)) in line[first..].iter_mut().step_by(2).zip((first..).step_by(2).zip(sums)) {
+                        pixel[target] = scales[target].back(keep_in_range(*sum, padded, stride, (row + RADIUS) * stride + x + PAD, phase, target, &cfa));
+                    }
+                }
+                for (pixel, value) in line[first..].iter_mut().step_by(2).zip(measured[row * width + first..].iter().step_by(2)) {
+                    pixel[color] = value.max(0.0);
                 }
             }
-            for (pixel, value) in row[first..].iter_mut().step_by(2).zip(mosaic[y * width + first..].iter().step_by(2)) {
-                pixel[color] = value.max(0.0);
+            for (output, value) in output.iter_mut().zip(line[window.x..][..window.width].iter().flatten()) {
+                *output = finish(*value);
             }
         }
     });
     Some(output)
+}
+
+/// A few rows of the mosaic, as measured and as density. The density reaches
+/// past the rows and the borders, where it is mirrored.
+struct Band {
+    measured: Vec<f32>,
+    padded: Vec<f32>,
+    line: Vec<Rgb>,
+    filter: RowFilter,
+}
+
+impl Band {
+    fn new(width: usize) -> Self {
+        let stride = width + 2 * PAD;
+        Band { measured: vec![0.0; BAND * width], padded: vec![0.0; (BAND + 2 * RADIUS) * stride], line: vec![[0.0; 3]; width], filter: RowFilter::new(stride) }
+    }
+
+    fn load<R: Fn(usize, &mut [f32]) + Sync>(&mut self, mosaic: &Mosaic<R>, scales: &[Scale; 3], first: usize, count: usize) {
+        let Mosaic { width, height, cfa, ref read } = *mosaic;
+        let reflect = |i: isize, n: usize| (if i < 0 { -i } else if i >= n as isize { 2 * (n as isize - 1) - i } else { i }) as usize;
+        let stride = width + 2 * PAD;
+        for (index, row) in self.padded.chunks_exact_mut(stride).take(count + 2 * RADIUS).enumerate() {
+            let y = reflect((first + index) as isize - RADIUS as isize, height);
+            let line = &mut row[PAD..PAD + width];
+            read(y, line);
+            if (RADIUS..RADIUS + count).contains(&index) {
+                self.measured[(index - RADIUS) * width..][..width].copy_from_slice(line);
+            }
+            for (x, value) in line.iter_mut().enumerate() {
+                *value = scales[cfa[(y & 1) * 2 + (x & 1)]].forward(*value);
+            }
+            for x in (0..PAD).chain(PAD + width..stride) {
+                row[x] = row[PAD + reflect(x as isize - PAD as isize, width)];
+            }
+        }
+    }
 }
 
 /// Runs a filter along one row at every other pixel. Splitting the lines into
@@ -146,36 +209,21 @@ fn keep_in_range(value: f32, density: &[f32], stride: usize, center: usize, phas
     value.clamp(low - margin, high + margin)
 }
 
-fn pad(source: &[f32], width: usize, height: usize) -> (Vec<f32>, usize) {
-    let reflect = |i: usize, n: usize| {
-        let i = i as isize - PAD as isize;
-        (if i < 0 { -i } else if i >= n as isize { 2 * (n as isize - 1) - i } else { i }) as usize
-    };
-    let stride = width + 2 * PAD;
-    let mut padded = vec![0.0; stride * (height + 2 * PAD)];
-    padded.par_chunks_mut(stride).enumerate().for_each(|(y, row)| {
-        let line = &source[reflect(y, height) * width..][..width];
-        row[PAD..PAD + width].copy_from_slice(line);
-        for x in (0..PAD).chain(PAD + width..stride) {
-            row[x] = line[reflect(x, width)];
-        }
-    });
-    (padded, stride)
-}
-
 /// Half-size colour picture. The 1-3-3-1 weights give every colour the same
 /// centre, whatever its place in the mosaic.
-fn half_size(mosaic: &[f32], width: usize, cfa: &[usize; 4], height: usize) -> (Vec<Rgb>, usize, usize) {
+fn half_size<R: Fn(usize, &mut [f32]) + Sync>(mosaic: &Mosaic<R>) -> (Vec<Rgb>, usize, usize) {
     const WEIGHTS: [f32; 4] = [1.0, 3.0, 3.0, 1.0];
+    let Mosaic { width, height, cfa, ref read } = *mosaic;
     let (half_width, half_height) = (width / 2 - 1, height / 2 - 1);
     let mut picture = vec![[0.0; 3]; half_width * half_height];
-    picture.par_chunks_mut(half_width).enumerate().for_each(|(row, line)| {
+    picture.par_chunks_mut(half_width).enumerate().for_each_init(|| vec![0.0; width * 4], |samples, (row, line)| {
+        samples.chunks_exact_mut(width).enumerate().for_each(|(dy, samples)| read(row * 2 + dy, samples));
         for (column, pixel) in line.iter_mut().enumerate() {
             let mut total = [0.0; 3];
             for (dy, wy) in WEIGHTS.iter().enumerate() {
                 for (dx, wx) in WEIGHTS.iter().enumerate() {
                     let color = cfa[(dy & 1) * 2 + (dx & 1)];
-                    pixel[color] += wy * wx * mosaic[(row * 2 + dy) * width + column * 2 + dx];
+                    pixel[color] += wy * wx * samples[dy * width + column * 2 + dx];
                     total[color] += wy * wx;
                 }
             }
@@ -256,8 +304,10 @@ fn local_means(phase: usize, cfa: &[usize; 4]) -> ([usize; TAPS], Filter) {
     (colors, weights)
 }
 
-fn learn(reference: &[Rgb], width: usize, height: usize, cfa: &[usize; 4], scales: &[Scale; 3]) -> Option<[[Filter; 2]; 4]> {
-    let truth: Vec<Rgb> = reference.par_iter().map(|p| [0, 1, 2].map(|c| scales[c].forward(p[c]))).collect();
+fn learn(reference: Vec<Rgb>, width: usize, height: usize, cfa: &[usize; 4], scales: &[Scale; 3]) -> Option<[[Filter; 2]; 4]> {
+    let trusted: Vec<bool> = reference.par_iter().map(usable).collect();
+    let mut truth = reference;
+    truth.par_iter_mut().for_each(|p| *p = [0, 1, 2].map(|c| scales[c].forward(p[c])));
     // Odd, so that every row still visits both colours of the mosaic.
     let step = (width * height).div_ceil(MAX_TRAINING_SAMPLES) | 1;
     let windows = [0, 1, 2, 3].map(|phase| local_means(phase, cfa));
@@ -267,7 +317,7 @@ fn learn(reference: &[Rgb], width: usize, height: usize, cfa: &[usize; 4], scale
         let mut sums = [Sums::new(), Sums::new(), Sums::new(), Sums::new()];
         for &y in rows {
             for x in (RADIUS + (y * 7) % step..width - RADIUS).step_by(step) {
-                if !usable(&reference[y * width + x]) {
+                if !trusted[y * width + x] {
                     continue;
                 }
                 let phase = (y & 1) * 2 + (x & 1);
@@ -359,6 +409,15 @@ fn solve(products: &[f64], target: &[f64]) -> Option<Vec<f64>> {
 mod tests {
     use super::*;
 
+    /// The whole picture as floats, from a mosaic held in memory.
+    fn demosaic(samples: &[f32], width: usize, height: usize, cfa: [usize; 4]) -> Option<Vec<Rgb>> {
+        part(samples, width, height, cfa, Window { x: 0, y: 0, width, height })
+    }
+    fn part(samples: &[f32], width: usize, height: usize, cfa: [usize; 4], window: Window) -> Option<Vec<Rgb>> {
+        let mosaic = Mosaic { width, height, cfa, read: |y: usize, row: &mut [f32]| row.copy_from_slice(&samples[y * width..][..width]) };
+        super::demosaic(&mosaic, window, |value| value).map(|flat| flat.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect())
+    }
+
     const RGGB: [usize; 4] = [0, 1, 1, 2];
 
     // Waves of every size, the finer the fainter, as in a photograph, with the
@@ -394,6 +453,20 @@ mod tests {
                 assert_eq!(result[i][cfa[((i / width) & 1) * 2 + ((i % width) & 1)]], *sample);
             }
             assert_eq!(result, demosaic(&samples, width, height, cfa).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_part_is_cut_from_the_same_picture() {
+        let (width, height) = (321, 243);
+        let samples = mosaic(&film(width, height), width, RGGB);
+        let whole = demosaic(&samples, width, height, RGGB).expect("result");
+        for window in [Window { x: 7, y: 5, width: 200, height: 131 }, Window { x: 0, y: 63, width: 1, height: 2 }, Window { x: 320, y: 242, width: 1, height: 1 }] {
+            let cut: Vec<Rgb> = (window.y..window.y + window.height).flat_map(|y| whole[y * width + window.x..][..window.width].to_vec()).collect();
+            assert_eq!(part(&samples, width, height, RGGB, window).unwrap(), cut);
+        }
+        for window in [Window { x: 0, y: 0, width: 322, height: 1 }, Window { x: usize::MAX, y: 0, width: 2, height: 1 }, Window { x: 0, y: 0, width: 0, height: 1 }] {
+            assert!(part(&samples, width, height, RGGB, window).is_none());
         }
     }
 
