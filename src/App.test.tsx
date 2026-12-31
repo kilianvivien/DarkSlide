@@ -575,6 +575,9 @@ vi.mock('./utils/imageWorkerClient', () => ({
   },
 }));
 
+const rawReaderState = vi.hoisted(() => ({ readRawFile: vi.fn() }));
+vi.mock('./utils/rawReader', () => rawReaderState);
+
 vi.mock('./utils/fileBridge', () => ({
   isDesktopShell: fileBridgeState.isDesktopShell,
   openImageFile: fileBridgeState.openImageFile,
@@ -1406,13 +1409,26 @@ describe('App import and preview pipeline', () => {
     }
   });
 
-  it('shows the desktop-only RAW error in the browser build', async () => {
+  it('reads a RAW in the browser and can read it again', async () => {
+    rawReaderState.readRawFile.mockResolvedValue({ buffer: rawIpcPayload({ width: 2, height: 1, data: [10, 20, 30, 40, 50, 60] }), digest: 'abc' });
     render(<App />);
+    const file = createFile('scan.dng', 'application/octet-stream');
+    await uploadFile(file);
 
-    await uploadFile(createFile('scan.dng', 'application/octet-stream'));
+    const [request, , readAgain] = workerState.decode.mock.calls[0] as unknown as [{ mime: string; nativeRawPath?: string }, unknown, () => Promise<ArrayBuffer>];
+    expect(request).toMatchObject({ mime: 'image/x-raw-ipc' });
+    expect(request.nativeRawPath).toBeUndefined();
+    await readAgain();
+    expect(rawReaderState.readRawFile).toHaveBeenLastCalledWith(file, 'abc');
+  });
+
+  it('says why the browser cannot read a RAW', async () => {
+    rawReaderState.readRawFile.mockRejectedValue(new Error('DarkSlide cannot read RAW files from this camera yet (SONY ILCE-99).'));
+    render(<App />);
+    await uploadFile(createFile('scan.arw', 'application/octet-stream'));
 
     expect(workerState.decode).not.toHaveBeenCalled();
-    expect(screen.getByText(/RAW files \(.dng, .cr3, .nef, .arw, .raf, .rw2\) require the DarkSlide desktop app\./)).toBeInTheDocument();
+    expect(screen.getAllByText(/from this camera yet \(SONY ILCE-99\)/)).not.toHaveLength(0);
   });
 
   it('rejects oversized raster files before reading them into an ArrayBuffer', async () => {
@@ -1471,7 +1487,7 @@ describe('App import and preview pipeline', () => {
     expect(workerState.decode).toHaveBeenCalledWith(expect.objectContaining({
       fileName: 'scan.dng', mime: 'image/x-raw-ipc',
       nativeRawPath: '/Users/tester/Desktop/scan.dng', size: 12_345_678,
-    }), expect.any(Function));
+    }), expect.any(Function), undefined);
     const request = workerState.decode.mock.calls[0]?.[0] as { buffer: ArrayBuffer };
     expect(decodeRawIpcPayload(request.buffer).data).toEqual(new Uint16Array([2570, 5140, 7710, 10280, 12850, 15420]));
     expect(screen.getByText(/2 × 1 px/)).toBeInTheDocument();

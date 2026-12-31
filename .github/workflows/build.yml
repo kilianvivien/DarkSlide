@@ -142,6 +142,10 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      # The version in Cargo.lock; the build refuses any other.
+      - name: Install wasm-bindgen
+        run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+
       - name: Build and verify image kernels
         run: |
           npm run build:kernels

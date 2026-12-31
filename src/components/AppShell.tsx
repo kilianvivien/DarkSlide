@@ -25,7 +25,7 @@ import { RecentFilesList } from './RecentFilesList';
 import type { SavedSession } from '../utils/sessionStore';
 import { ErrorBoundary } from './ErrorBoundary';
 import { ToastHost } from './ToastHost';
-import { DEFAULT_COLOR_MANAGEMENT } from '../constants';
+import { BROWSER_FILE_TYPES, DEFAULT_COLOR_MANAGEMENT } from '../constants';
 
 const SettingsModal = lazy(() => import('./SettingsModal').then((module) => ({ default: module.SettingsModal })));
 const BatchModal = lazy(() => import('./BatchModal').then((module) => ({ default: module.BatchModal })));
@@ -855,7 +855,7 @@ export function AppShell({
                     multiple
                     ref={fileInputRef}
                     onChange={(event) => { void onFileChange(event); }}
-                    accept="image/png,image/jpeg,image/webp,image/tiff,.tif,.tiff"
+                    accept={BROWSER_FILE_TYPES}
                     className="hidden"
                   />
                   <input

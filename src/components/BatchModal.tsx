@@ -3,7 +3,7 @@ import { ProgressBar } from './ProgressBar';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { AlertCircle, Check, CheckCircle2, ChevronDown, Download, FileImage, Files, FolderOpen, Layers, Loader2, Plus, Trash2, Upload, X } from 'lucide-react';
-import { DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS, FILM_PROFILES, MAX_FILE_SIZE_BYTES, RAW_EXTENSIONS, resolveLabStyle } from '../constants';
+import { BROWSER_FILE_TYPES, DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS, FILM_PROFILES, MAX_FILE_SIZE_BYTES, resolveLabStyle } from '../constants';
 import { ColorManagementSettings, ColorProfileId, ConversionSettings, DocumentTab, ExportOptions, FilmProfile, LabStyleProfile, LightSourceProfile, NotificationSettings } from '../types';
 import { getDesktopDownloadsDirectory, isDesktopShell, openDirectory, openDroppedFiles, openImageFolder, readDroppedFiles, openMultipleImageFiles } from '../utils/fileBridge';
 import { BatchJobEntry, BatchRollState, runBatch } from '../utils/batchProcessor';
@@ -60,8 +60,7 @@ const STATUS_STYLE: Record<BatchJobEntry['status'], { label: string; text: strin
 const isRejected = (entry: BatchJobEntry) => Boolean(entry.errorMessage) && entry.status !== 'error';
 
 function getRefusal(file: File, size: number, nativePath?: string) {
-  if (isRawFile(file)) return nativePath ? undefined : 'RAW files need the desktop app.';
-  if (!isSupportedFile(file)) return 'This file type is not supported.';
+  if (!isSupportedFile(file) && !isRawFile(file)) return 'This file type is not supported.';
   return !nativePath && size > MAX_FILE_SIZE_BYTES
     ? `File exceeds ${Math.round(MAX_FILE_SIZE_BYTES / (1024 * 1024))} MB.`
     : undefined;
@@ -601,7 +600,7 @@ export function BatchModal({
                     ref={fileInputRef}
                     type="file"
                     multiple
-                    accept={`image/png,image/jpeg,image/webp,image/tiff,.tif,.tiff,${RAW_EXTENSIONS.join(',')}`}
+                    accept={BROWSER_FILE_TYPES}
                     className="hidden"
                     onChange={(event) => {
                       const files = Array.from(event.target.files ?? []) as File[];

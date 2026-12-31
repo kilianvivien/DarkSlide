@@ -1,5 +1,4 @@
 import { partOf, startActivity } from '../utils/activityStore';
-import { decodeDesktopRawForWorker } from '../utils/desktopRaw';
 import { MutableRefObject, useCallback, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import {
@@ -40,6 +39,7 @@ import {
   type FlatFieldDecodeStatus,
   rotationFromExifOrientation,
 } from '../utils/rawImport';
+import { decodeRaw } from '../utils/rawSource';
 import { ImageWorkerClient } from '../utils/imageWorkerClient';
 import { loadScanEdit } from '../utils/editStore';
 import { resolveSavedEdit } from '../utils/resolveSavedEdit';
@@ -259,22 +259,12 @@ export function useFileImport({
     const sourceFileSize = nativeFileSize ?? file.size;
     const rawImport = isRawFile(file);
 
-    if (rawImport) {
-      if (!isDesktopShell()) {
-        const message = 'RAW files (.dng, .cr3, .nef, .arw, .raf, .rw2) require the DarkSlide desktop app. Convert to TIFF for browser use, or download DarkSlide for desktop.';
-        setError(message);
-        setImportError(message);
-        appendDiagnostic({ level: 'error', code: 'RAW_UNSUPPORTED', message: file.name, context: { extension: getFileExtension(file.name) } });
-        return null;
-      }
-
-      if (!nativePath) {
-        const message = 'RAW import requires a file path. Please use File > Open.';
-        setError(message);
-        setImportError(message);
-        appendDiagnostic({ level: 'error', code: 'RAW_PATH_REQUIRED', message: file.name, context: { extension: getFileExtension(file.name) } });
-        return null;
-      }
+    if (rawImport && isDesktopShell() && !nativePath) {
+      const message = 'RAW import requires a file path. Please use File > Open.';
+      setError(message);
+      setImportError(message);
+      appendDiagnostic({ level: 'error', code: 'RAW_PATH_REQUIRED', message: file.name, context: { extension: getFileExtension(file.name) } });
+      return null;
     }
 
     if (!isSupportedFile(file) && !rawImport) {
@@ -285,7 +275,7 @@ export function useFileImport({
       return null;
     }
 
-    if (!rawImport && sourceFileSize > MAX_FILE_SIZE_BYTES) {
+    if (!(rawImport && isDesktopShell()) && sourceFileSize > MAX_FILE_SIZE_BYTES) {
       const message = `File is too large (${Math.round(sourceFileSize / 1024 / 1024)} MB). Maximum supported size is ${Math.round(MAX_FILE_SIZE_BYTES / 1024 / 1024)} MB.`;
       setError(message);
       setImportError(message);
@@ -445,13 +435,14 @@ export function useFileImport({
 
       if (rawImport) {
         try {
-          const { rawResult, decodeRequest } = await decodeDesktopRawForWorker({
+          const { rawResult, decodeRequest, readAgain } = await decodeRaw({
             documentId,
             fileName: file.name,
-            path: nativePath!,
+            path: nativePath,
+            file,
             size: sourceFileSize,
           });
-          decoded = await worker.decode({ ...decodeRequest, displayScaleFactor }, report);
+          decoded = await worker.decode({ ...decodeRequest, displayScaleFactor }, report, readAgain);
           report('Preparing the first preview', 0.95);
           const estimatedFilmBaseEstimate = decoded.rawImport?.filmBase ?? decoded.estimatedFilmBase ?? null;
           notifyRawCaptureIssues(file.name, decoded.rawImport?.flatField ?? 'off', estimatedFilmBaseEstimate);
@@ -509,7 +500,7 @@ export function useFileImport({
           appendDiagnostic({
             level: 'info',
             code: 'RAW_DECODED',
-            message: `RAW decoded via Tauri: ${file.name} (${rawResult.width}×${rawResult.height}, ${rawResult.color_space})`,
+            message: `RAW decoded in the ${isDesktopShell() ? 'desktop engine' : 'browser'}: ${file.name} (${rawResult.width}×${rawResult.height}, ${rawResult.color_space})`,
             context: {
               colorSpace: rawResult.color_space,
               ...(decoded.rawImport?.timings ? {

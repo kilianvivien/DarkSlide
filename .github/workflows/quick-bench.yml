@@ -27,6 +27,8 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - run: npm ci
+      # The version in Cargo.lock; the build refuses any other.
+      - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
       - run: npm run build:kernels
       # On one core, as in the browser, then shared between cores.
       - run: cargo test --locked -p darkslide-core

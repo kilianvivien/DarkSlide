@@ -1,0 +1,42 @@
+import type { DecodeRequest } from '../types';
+import { decodeDesktopRawForWorker } from './desktopRaw';
+import { isDesktopShell } from './fileBridge';
+import { getActiveFlatFieldProfile } from './flatFieldStore';
+import { decodeRawHeader } from './rawImport';
+import { readRawFile } from './rawReader';
+
+export interface RawSource {
+  documentId: string;
+  fileName: string;
+  size: number;
+  /** Where the desktop app finds the file. */
+  path?: string | null;
+  /** What the browser reads. */
+  file?: File | null;
+  /** Files exported without opening a tab only use the analysis levels. */
+  analysisOnly?: boolean;
+}
+
+/**
+ * Reads a RAW, in the desktop engine or in the browser. Pass `readAgain` on to
+ * the worker client, so that the frame can sleep.
+ */
+export async function decodeRaw({ path, file, ...source }: RawSource) {
+  if (isDesktopShell()) {
+    if (!path) throw new Error(`"${source.fileName}" has no file path. Open it with File > Open.`);
+    return { ...await decodeDesktopRawForWorker({ ...source, path }), readAgain: undefined };
+  }
+  if (!file) throw new Error(`"${source.fileName}" is no longer available. Add the file again.`);
+  const startedAt = performance.now();
+  const { buffer, digest } = await readRawFile(file);
+  const rawResult = decodeRawHeader(buffer);
+  return {
+    rawResult,
+    decodeRequest: {
+      documentId: source.documentId, fileName: source.fileName, size: source.size,
+      buffer, mime: 'image/x-raw-ipc', rawNativeMs: performance.now() - startedAt,
+      rawFlatField: getActiveFlatFieldProfile(), cameraColorMatrix: rawResult.cameraColorMatrix,
+    } satisfies DecodeRequest as DecodeRequest,
+    readAgain: async () => (await readRawFile(file, digest)).buffer,
+  };
+}

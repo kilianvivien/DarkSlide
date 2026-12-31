@@ -13,6 +13,8 @@ export default tseslint.config(
       'eslint.config.js',
       'node_modules/**',
       'target/**',
+      // Written by wasm-bindgen.
+      'src/utils/wasm/**',
     ],
   },
   js.configs.recommended,

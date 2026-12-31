@@ -163,6 +163,7 @@ After changing the Rust kernels, rebuild and run parity tests:
 
 ```sh
 rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
 npm run build:kernels
 npm run test -- src/utils/imageKernels.test.ts
 cargo test --locked -p darkslide-core
@@ -170,9 +171,9 @@ cargo test --locked -p darkslide-core --all-features
 ```
 
 CI rebuilds the kernels before type checking and JavaScript tests so source and
-binary cannot silently drift. The module has no third-party Rust dependencies.
+binary cannot silently drift. The kernels have no third-party Rust dependencies.
 Rust is one workspace: `darkslide-core` (pixels), `darkslide-raw` (camera files),
-`darkslide-wasm` (the browser module) and `src-tauri` (the desktop app). All are
+`darkslide-wasm` (the browser module), `darkslide-raw-wasm` (the browser's RAW reader) and `src-tauri` (the desktop app). All are
 built into `target/` at the root.
 
 To measure native RAW stages and save the exact worker payload:
@@ -353,3 +354,27 @@ Before tagging a release, run `npm run bench:release` from the project root on t
 Commit the generated `evaluation/bench/release-check.json` with the tested sources. Run `node evaluation/bench/release.mjs --verify` to check the record without access to the private files. The release workflow checks the version, scan count and source digest before creating or updating a release. This guards against a stale run. CI relies on the local report because the private scans stay on the test machine. Keep the negatives, full reports and rendered images private.
 
 The desktop roll test remains separate. Run it on an otherwise idle machine. File batches with automatic spot detection read three additional files before the first export to establish the four-frame reference for stationary dust. Only the small traces are kept after each file closes. A batch with fewer than four files or only scratch detection skips this extra work.
+
+## A RAW in the browser
+
+Measured on 31 December 2026 on an M4 Pro with 24 MP lossless NEFs.
+
+The demosaic now reads the sensor row by row and makes the picture in bands. The
+output is the same bit for bit on 24 scans. On the desktop, developing went from
+about 230 to 145 ms, and peak memory from 1005 to 321 MB.
+
+The browser runs the same reader as WebAssembly, on one core:
+
+| | Chromium 161 | Firefox 157 | WebKit 27.2 |
+| --- | --- | --- | --- |
+| Read the file | 2.2 s | 2.3 s | 2.0 s |
+| First preview (1024 px) | 2.9 s | 3.0 s | 2.6 s |
+| Reader's WebAssembly memory | 358 MB | 358 MB | 358 MB |
+
+- On all 24 scans (run in Node) samples are at most 1 of 65,535 away from the
+  desktop's; memory was 349 to 363 MB.
+- For one scan, in each engine, the exported 16-bit TIFF is at most 17 of 65,535
+  away, and no 256 px tile differs on average.
+- The browser needs a table for the sRGB curve: WebAssembly has no power
+  function, and the replacement took almost half the time.
+- Each file is read in a worker that is then ended, so its memory comes back.

@@ -228,6 +228,8 @@ export function createDefaultSettings(overrides: Partial<ConversionSettings> = {
 
 export const SUPPORTED_EXTENSIONS = ['.tif', '.tiff', '.png', '.jpg', '.jpeg', '.webp'] as const;
 export const RAW_EXTENSIONS = ['.dng', '.cr3', '.nef', '.arw', '.raf', '.rw2'] as const;
+/** For the file inputs of the browser version. */
+export const BROWSER_FILE_TYPES = `image/png,image/jpeg,image/webp,image/tiff,.tif,.tiff,${RAW_EXTENSIONS.join(',')}`;
 export const MAX_IMAGE_PIXELS = 120_000_000;
 export const MAX_IMAGE_DIMENSION = 18_000;
 export const MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024;

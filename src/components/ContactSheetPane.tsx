@@ -1,5 +1,6 @@
 import { memo, useRef } from 'react';
 import { Download, FileImage, FolderOpen, LayoutGrid, Loader2, Minus, Palette, Plus, Settings2, X } from 'lucide-react';
+import { BROWSER_FILE_TYPES } from '../constants';
 import { ContactSheetController } from '../hooks/useContactSheet';
 import { getColorProfileDescription } from '../utils/colorProfiles';
 import { CONTACT_SHEET_MAX_COLUMNS, ContactSheetCellSize } from '../utils/contactSheetLayout';
@@ -129,7 +130,7 @@ export const ContactSheetPane = memo(function ContactSheetPane({ sheet }: Contac
                     ref={fileInputRef}
                     type="file"
                     multiple
-                    accept="image/png,image/jpeg,image/webp,image/tiff,.tif,.tiff"
+                    accept={BROWSER_FILE_TYPES}
                     className="hidden"
                     onChange={(event) => {
                       sheet.addBrowserFiles(Array.from(event.target.files ?? []));

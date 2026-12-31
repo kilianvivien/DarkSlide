@@ -167,6 +167,12 @@ The evaluator, schema, and much of this procedure were contributed by [tdurieux]
 mirrored, flat-field-corrected region on all cached scans. `npm run bench:export`
 checks four 16-bit export recipes per scan.
 
+`npm run bench:browser` reads real RAWs in Chromium, Firefox and WebKit, compares
+the pixels and a 16-bit TIFF with the desktop engine's, reads one file ten times
+to watch memory, and tries two broken files. Add engine names or scan names to
+choose. The browsers must be those of the installed `playwright-core`; otherwise
+set `BENCH_FIREFOX` or `BENCH_WEBKIT` to another copy.
+
 `npm run bench:golden` compares the current sources with results recorded from
 version 1.4.0, step by step, and names the first step that differs. It covers
 film base, balance, flare, tone, dust, and about 25 conversion recipes. Add

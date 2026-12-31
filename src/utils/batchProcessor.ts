@@ -1,14 +1,14 @@
 import { beginExportActivity } from './exportActivity';
 import type { ExportFile } from './nativeExport';
-import { decodeDesktopRawForWorker } from './desktopRaw';
 import { BatchProgressEvent, ColorManagementSettings, ConversionSettings, ExportOptions, FilmProfile, HistogramData, InputProfileSpec, LabStyleProfile, SourceMetadata } from '../types';
 import { ImageWorkerClient } from './imageWorkerClient';
 import { computeHighlightDensity } from './imagePipeline';
 import { getExtensionFromFormat, getFileExtension, sanitizeFilenameBase } from './fileNames';
 import { usesColorChannelPipeline } from './pipelineIntent';
 import { isRawExtension } from './rawImport';
+import { decodeRaw } from './rawSource';
 import { getAutoFrameCrop } from './frameDetection';
-import { isDesktopShell, saveExportBlob, saveToDirectory } from './fileBridge';
+import { saveExportBlob, saveToDirectory } from './fileBridge';
 import { refitTone } from './presetRecipe';
 import type { AutoAnalyzeResult, StartupTone } from '../types';
 
@@ -93,19 +93,16 @@ async function decodeBatchFile(workerClient: ImageWorkerClient, entry: BatchJobE
   const isRaw = isRawExtension(extension);
 
   if (isRaw) {
-    if (!isDesktopShell() || !entry.nativePath) {
-      throw new Error(`RAW files require the desktop app. Missing native path for "${entry.filename}".`);
-    }
-
-    const { decodeRequest } = await decodeDesktopRawForWorker({
+    const { decodeRequest, readAgain } = await decodeRaw({
       documentId,
       fileName: entry.filename,
       path: entry.nativePath,
+      file: entry.file,
       analysisOnly: true,
       size: entry.size,
     });
 
-    return workerClient.decode(decodeRequest);
+    return workerClient.decode(decodeRequest, undefined, readAgain);
   } else {
     if (!entry.file) {
       throw new Error(`Missing file for batch entry "${entry.filename}".`);

@@ -1,5 +1,4 @@
 import { partOf, startActivity } from '../utils/activityStore';
-import { decodeDesktopRawForWorker } from '../utils/desktopRaw';
 import { MutableRefObject, useCallback, useEffect, useMemo, useState } from 'react';
 import { DEFAULT_COLOR_MANAGEMENT, MAX_FILE_SIZE_BYTES, resolveLabStyle } from '../constants';
 import { ContactSheetRequest, DecodedImage, DocumentTab, FilmProfile, LightSourceProfile, NotificationSettings } from '../types';
@@ -12,11 +11,12 @@ import {
   suggestContactSheetColumns,
 } from '../utils/contactSheetLayout';
 import { notifyExportFinished, primeExportNotificationsPermission } from '../utils/exportNotifications';
-import { isDesktopShell, openImageFolder, openMultipleImageFiles, saveExportBlob, saveToDirectory } from '../utils/fileBridge';
+import { openImageFolder, openMultipleImageFiles, saveExportBlob, saveToDirectory } from '../utils/fileBridge';
 import { getFileExtension } from '../utils/fileNames';
 import { ImageWorkerClient } from '../utils/imageWorkerClient';
 import { refitTone, resolveDocumentProfile } from '../utils/presetRecipe';
 import { isRawExtension } from '../utils/rawImport';
+import { decodeRaw } from '../utils/rawSource';
 
 export type ContactSheetSource = 'frames' | 'files';
 export type ContactSheetScope = 'selected' | 'all';
@@ -102,16 +102,14 @@ async function decodeFileEntry(worker: ImageWorkerClient, entry: BatchJobEntry, 
   }
   const isRaw = isRawExtension(getFileExtension(entry.filename));
   if (isRaw) {
-    if (!isDesktopShell() || !entry.nativePath) {
-      throw new Error(`RAW files need the desktop app ("${entry.filename}").`);
-    }
-    const { decodeRequest } = await decodeDesktopRawForWorker({
+    const { decodeRequest, readAgain } = await decodeRaw({
       documentId,
       fileName: entry.filename,
       path: entry.nativePath,
+      file: entry.file,
       size: entry.size,
     });
-    return worker.decode(decodeRequest);
+    return worker.decode(decodeRequest, undefined, readAgain);
   }
   if (!entry.nativePath && entry.size > MAX_FILE_SIZE_BYTES) {
     throw new Error(`"${entry.filename}" exceeds the supported file size limit.`);
