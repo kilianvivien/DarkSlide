@@ -1,6 +1,11 @@
 import '@testing-library/jest-dom/vitest';
+import { readFileSync } from 'node:fs';
 import { cleanup } from '@testing-library/react';
 import { afterEach, beforeEach, vi } from 'vitest';
+import { setImageModule } from './src/utils/imageKernels';
+
+// There is no server to load it from.
+setImageModule(new WebAssembly.Module(readFileSync(`${import.meta.dirname}/src/utils/wasm/darkslide_core.wasm`)));
 
 class MockResizeObserver {
   observe() {}

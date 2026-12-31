@@ -1,5 +1,4 @@
 import { partOf, startActivity } from '../utils/activityStore';
-import { decodeDesktopRawForWorker } from '../utils/desktopRaw';
 import { MutableRefObject, useCallback, useEffect, useMemo, useState } from 'react';
 import { DEFAULT_COLOR_MANAGEMENT, MAX_FILE_SIZE_BYTES, resolveLabStyle } from '../constants';
 import { ContactSheetRequest, DecodedImage, DocumentTab, FilmProfile, LightSourceProfile, NotificationSettings } from '../types';
@@ -7,16 +6,21 @@ import { BatchJobEntry } from '../utils/batchProcessor';
 import { getBatchEffectiveSettings } from '../utils/batchSettings';
 import {
   ContactSheetLayout,
+  ContactSheetPage,
   DEFAULT_CONTACT_SHEET_LAYOUT,
+  getContactSheetFilename,
+  getContactSheetPages,
   hexToRgb,
   suggestContactSheetColumns,
 } from '../utils/contactSheetLayout';
 import { notifyExportFinished, primeExportNotificationsPermission } from '../utils/exportNotifications';
-import { isDesktopShell, openImageFolder, openMultipleImageFiles, saveExportBlob, saveToDirectory } from '../utils/fileBridge';
-import { getFileExtension } from '../utils/imagePipeline';
+import { openImageFolder, openMultipleImageFiles, isDesktopShell, openDirectory, saveExportBlob, saveToDirectory } from '../utils/fileBridge';
+import { getFileExtension } from '../utils/fileNames';
 import { ImageWorkerClient } from '../utils/imageWorkerClient';
 import { refitTone, resolveDocumentProfile } from '../utils/presetRecipe';
 import { isRawExtension } from '../utils/rawImport';
+import { openRaw } from '../utils/rawSource';
+import { noticeFlatField } from '../utils/flatFieldNotices';
 
 export type ContactSheetSource = 'frames' | 'files';
 export type ContactSheetScope = 'selected' | 'all';
@@ -58,6 +62,7 @@ export interface ContactSheetController {
   removeFile: (id: string) => void;
   clearFiles: () => void;
   cells: ContactSheetCellPreview[];
+  pages: ContactSheetPage[];
   isGenerating: boolean;
   error: string | null;
   generate: () => Promise<void>;
@@ -102,16 +107,15 @@ async function decodeFileEntry(worker: ImageWorkerClient, entry: BatchJobEntry, 
   }
   const isRaw = isRawExtension(getFileExtension(entry.filename));
   if (isRaw) {
-    if (!isDesktopShell() || !entry.nativePath) {
-      throw new Error(`RAW files need the desktop app ("${entry.filename}").`);
-    }
-    const { decodeRequest } = await decodeDesktopRawForWorker({
+    const { decoded, capture, flatField } = await openRaw(worker, {
       documentId,
       fileName: entry.filename,
       path: entry.nativePath,
+      file: entry.file,
       size: entry.size,
     });
-    return worker.decode(decodeRequest);
+    noticeFlatField(entry.filename, capture, flatField.match);
+    return decoded;
   }
   if (!entry.nativePath && entry.size > MAX_FILE_SIZE_BYTES) {
     throw new Error(`"${entry.filename}" exceeds the supported file size limit.`);
@@ -178,6 +182,8 @@ export function useContactSheet({
       return tab ? [{ id, label: tab.document.source.name, thumbnailUrl: null }] : [];
     });
   }, [fileThumbnails, files, frameIds, source, tabs]);
+
+  const pages = useMemo(() => getContactSheetPages(layout, cells.length), [cells.length, layout]);
 
   // Until the user picks a column count, keep the grid roughly square.
   useEffect(() => {
@@ -332,75 +338,91 @@ export function useContactSheet({
         await primeExportNotificationsPermission();
       }
 
-      const sheetCells: ContactSheetRequest['cells'] = [];
-      const looks: FrameLook[] = [];
-      if (source === 'frames') {
-        for (const id of frameIds) {
-          const tab = tabsRef.current.find((candidate) => candidate.id === id);
-          if (!tab) continue;
-          sheetCells.push({ documentId: tab.id, label: tab.document.source.name });
-          looks.push(resolveFrameLook(tab, profilesById, fallbackProfile, lightSourceProfilesById));
+      // Several files go to one folder, asked for once and before the work.
+      const folder = outputPath ?? (pages.length > 1 && isDesktopShell() ? await openDirectory() : null);
+      if (pages.length > 1 && isDesktopShell() && !folder) return;
+
+      const base = layout.filenameBase.trim() || 'contact_sheet';
+      const openFrames = source === 'frames' ? frameIds.flatMap((id) => tabsRef.current.find((tab) => tab.id === id) ?? []) : [];
+      const written: string[] = [];
+      let first = 0;
+      for (const [pageIndex, page] of pages.entries()) {
+        const last = first + page.origins.length;
+        const report = partOf(activity.report, pageIndex / pages.length, (pageIndex + 1) / pages.length);
+        const onPage = (step: string) => (pages.length > 1 ? `Page ${pageIndex + 1} of ${pages.length}: ${step}` : step);
+        const sheetCells: ContactSheetRequest['cells'] = [];
+        const looks: FrameLook[] = [];
+        if (source === 'frames') {
+          for (const tab of openFrames.slice(first, last)) {
+            sheetCells.push({ documentId: tab.id, label: tab.document.source.name });
+            looks.push(resolveFrameLook(tab, profilesById, fallbackProfile, lightSourceProfilesById));
+          }
+        } else if (look) {
+          const pageFiles = files.slice(first, last);
+          for (const [index, entry] of pageFiles.entries()) {
+            report(onPage(`Opening ${entry.filename}, ${first + index + 1} of ${files.length}`), (index / pageFiles.length) * 0.7);
+            const documentId = `contact-sheet-${entry.id}`;
+            const decoded = await decodeFileEntry(worker, entry, documentId);
+            tempIds.push(documentId);
+            sheetCells.push({ documentId, label: entry.filename });
+            looks.push(resolveFileLook(look, decoded));
+          }
         }
-      } else if (look) {
-        for (const [index, entry] of files.entries()) {
-          activity.report(`Opening ${entry.filename}, ${index + 1} of ${files.length}`, (index / files.length) * 0.7);
-          const documentId = `contact-sheet-${entry.id}`;
-          const decoded = await decodeFileEntry(worker, entry, documentId);
-          tempIds.push(documentId);
-          sheetCells.push({ documentId, label: entry.filename });
-          looks.push(resolveFileLook(look, decoded));
+        first = last;
+        // A frame can be closed while the pages are made.
+        if (sheetCells.length === 0) continue;
+
+        const inPage = partOf(report, source === 'files' ? 0.7 : 0, 1);
+        const result = await worker.contactSheet({
+          cells: sheetCells,
+          page,
+          backgroundColor: hexToRgb(layout.background),
+          showCaptions: layout.showCaptions,
+          exportOptions: {
+            format: layout.format,
+            bitDepth: 8,
+            quality: layout.quality,
+            filenameBase: getContactSheetFilename(base, pageIndex, pages.length),
+            embedMetadata: layout.embedMetadata,
+            outputProfileId: layout.outputProfileId,
+            embedOutputProfile: layout.embedOutputProfile,
+            saveSidecar: false,
+            targetMaxDimension: null,
+          },
+          settingsPerCell: looks.map((cellLook) => structuredClone(cellLook.settings)),
+          profilePerCell: looks.map((cellLook) => cellLook.profile),
+          colorManagementPerCell: looks.map((cellLook) => ({
+            ...cellLook.colorManagement,
+            outputProfileId: layout.outputProfileId,
+            embedOutputProfile: layout.embedOutputProfile,
+          })),
+          labStyleToneCurvePerCell: looks.map((cellLook) => cellLook.labStyle?.toneCurve),
+          labStyleChannelCurvesPerCell: looks.map((cellLook) => cellLook.labStyle?.channelCurves),
+          labTonalCharacterOverridePerCell: looks.map((cellLook) => cellLook.labStyle?.tonalCharacterOverride),
+          labSaturationBiasPerCell: looks.map((cellLook) => cellLook.labStyle?.saturationBias ?? 0),
+          labTemperatureBiasPerCell: looks.map((cellLook) => cellLook.labStyle?.temperatureBias ?? 0),
+          flareFloorPerCell: looks.map((cellLook) => cellLook.flareFloor),
+          lightSourceBiasPerCell: looks.map((cellLook) => cellLook.lightSourceBias),
+        }, (step, progress) => inPage(onPage(step), progress));
+        // Only the frames of one page are open at a time.
+        await Promise.allSettled(tempIds.splice(0).map((id) => worker.disposeDocument(id)));
+        // The save dialog may follow, which is not work.
+        if (pageIndex === pages.length - 1) activity.finish();
+
+        if (folder) {
+          await saveToDirectory(result.blob, result.filename, folder);
+        } else if (await saveExportBlob(result.blob, result.filename, layout.format) !== 'saved') {
+          break;
         }
+        written.push(result.filename);
       }
 
-      const result = await worker.contactSheet({
-        cells: sheetCells,
-        columns: layout.columns,
-        cellMaxDimension: layout.cellMaxDimension,
-        margin: layout.margin,
-        backgroundColor: hexToRgb(layout.background),
-        showCaptions: layout.showCaptions,
-        captionFontSize: layout.captionFontSize,
-        exportOptions: {
-          format: layout.format,
-          bitDepth: 8,
-          quality: layout.quality,
-          filenameBase: layout.filenameBase.trim() || 'contact_sheet',
-          embedMetadata: layout.embedMetadata,
-          outputProfileId: layout.outputProfileId,
-          embedOutputProfile: layout.embedOutputProfile,
-          saveSidecar: false,
-          targetMaxDimension: null,
-        },
-        settingsPerCell: looks.map((cellLook) => structuredClone(cellLook.settings)),
-        profilePerCell: looks.map((cellLook) => cellLook.profile),
-        colorManagementPerCell: looks.map((cellLook) => ({
-          ...cellLook.colorManagement,
-          outputProfileId: layout.outputProfileId,
-          embedOutputProfile: layout.embedOutputProfile,
-        })),
-        labStyleToneCurvePerCell: looks.map((cellLook) => cellLook.labStyle?.toneCurve),
-        labStyleChannelCurvesPerCell: looks.map((cellLook) => cellLook.labStyle?.channelCurves),
-        labTonalCharacterOverridePerCell: looks.map((cellLook) => cellLook.labStyle?.tonalCharacterOverride),
-        labSaturationBiasPerCell: looks.map((cellLook) => cellLook.labStyle?.saturationBias ?? 0),
-        labTemperatureBiasPerCell: looks.map((cellLook) => cellLook.labStyle?.temperatureBias ?? 0),
-        flareFloorPerCell: looks.map((cellLook) => cellLook.flareFloor),
-        lightSourceBiasPerCell: looks.map((cellLook) => cellLook.lightSourceBias),
-      }, partOf(activity.report, source === 'files' ? 0.7 : 0, 1));
-      // The save dialog may follow, which is not work.
-      activity.finish();
-
-      let saved: 'saved' | 'cancelled';
-      if (outputPath) {
-        await saveToDirectory(result.blob, result.filename, outputPath);
-        saved = 'saved';
-      } else {
-        saved = await saveExportBlob(result.blob, result.filename, layout.format);
-      }
-      if (saved === 'saved') {
+      if (written.length > 0) {
         if (notificationSettings.enabled && notificationSettings.contactSheetComplete) {
-          await notifyExportFinished({ kind: 'contact-sheet', filename: result.filename });
+          await notifyExportFinished({ kind: 'contact-sheet', filename: written[0] });
         }
-        onSaved(`Saved ${result.filename}${outputPath ? ` to ${outputPath}` : ''}.`);
+        const names = written.length > 1 ? `${written.length} pages, ${written[0]} to ${written[written.length - 1]}` : written[0];
+        onSaved(`Saved ${names}${folder ? `${written.length > 1 ? ', in' : ' to'} ${folder}` : ''}.`);
       }
     } catch (generateError) {
       setError(generateError instanceof Error ? generateError.message : String(generateError));
@@ -422,6 +444,7 @@ export function useContactSheet({
     notificationSettings.enabled,
     onSaved,
     outputPath,
+    pages,
     profilesById,
     source,
     tabsRef,
@@ -444,6 +467,7 @@ export function useContactSheet({
     removeFile,
     clearFiles,
     cells,
+    pages,
     isGenerating,
     error,
     generate,

@@ -1,6 +1,7 @@
+import { useAutoLevel } from './hooks/useAutoLevel';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Analytics } from '@vercel/analytics/react';
-import { DEFAULT_DUST_REMOVAL, DEFAULT_EXPORT_OPTIONS, DEFAULT_NOTIFICATION_SETTINGS, FILM_PROFILES, getCurrentLabStyleId, LAB_STYLE_PROFILES, LIGHT_SOURCE_PROFILES, resolveLabStyle, resolveDustRemovalSettings } from './constants';
+import { DEFAULT_DUST_REMOVAL, DEFAULT_EXPORT_OPTIONS, DEFAULT_NOTIFICATION_SETTINGS, FILM_PROFILES, getCurrentLabStyleId, LAB_STYLE_PROFILES, LIGHT_SOURCE_PROFILES, resolveLabStyle, resolveDustRemovalSettings, resolveLightSourceIdForProfile } from './constants';
 import { DustAnswers, withAnswers, withMarks } from './utils/dustReview';
 import { useEvent } from './hooks/useEvent';
 import { AppShell } from './components/AppShell';
@@ -20,7 +21,10 @@ import { useCustomLightSources } from './hooks/useCustomLightSources';
 import { useViewportZoom, WheelZoomOptions } from './hooks/useViewportZoom';
 import { useRollMatching } from './hooks/useRollMatching';
 import { useRolls } from './hooks/useRolls';
+import { useFlatFields } from './hooks/useFlatFields';
+import { useSavedEdits } from './hooks/useSavedEdits';
 import { useSessionRecovery } from './hooks/useSessionRecovery';
+import { CloseEditedModal, type CloseEditedChoice } from './components/CloseEditedModal';
 import { MissingScansModal } from './components/MissingScansModal';
 import { isUpdateOffered, updateDownloadPercent, useAutoUpdate } from './hooks/useAutoUpdate';
 import { appendDiagnostic } from './utils/diagnostics';
@@ -28,7 +32,8 @@ import { confirmDeleteRoll, confirmFilmBaseReanalysis, confirmIncludeManualCrops
 import { AUTO_APPLY_NONE_PRESET_ID, loadPreferences, savePreferences, UserPreferences } from './utils/preferenceStore';
 import { ImageWorkerClient } from './utils/imageWorkerClient';
 import { cubeLutSignature } from './utils/cubeLut';
-import { computeHighlightDensity, getTransformedDimensions } from './utils/imagePipeline';
+import { computeHighlightDensity } from './utils/imagePipeline';
+import { getTransformedDimensions } from './utils/cropGeometry';
 import { applyStabilizedFrameToTab, planRollFrames, RollFrameMeasurement } from './utils/rollCropStabilization';
 import { captureFramePicture, captureThumbnail, getThumbnailKey, readFramePicture } from './utils/filmstripThumbnails';
 import { mergeSyncedSettings } from './utils/settingsSync';
@@ -38,9 +43,9 @@ import { createPresetBackupFile, validatePresetBackupFile } from './utils/preset
 import { computeViewportFitScale, CROP_OVERLAY_HANDLE_SAFE_PADDING, isFullFrameFreeCrop, resolveRenderTargetSelection } from './utils/previewLayout';
 import { syncRecentFilesToMenu } from './utils/recentFilesStore';
 import { BlockingOverlayState, createDocumentColorManagement, formatError, getCanvas2dContext, getErrorCode, getPresetTags, getResolvedInputProfileId, isIgnorableRenderError, isRawFile, isSupportedFile, normalizePreviewImageData, QueuedPreviewRender, SuggestionNoticeState, TransientNoticeState } from './utils/appHelpers';
-import { loadMaxResidentDocs, MaxResidentDocs } from './utils/residentDocsStore';
+import { loadMaxOpenRaws, loadMaxResidentDocs, MaxResidentDocs } from './utils/residentDocsStore';
 import { createFromCurrentSettings, loadQuickExportPresets, saveQuickExportPresets } from './utils/quickExportStore';
-import { usesColorChannelPipeline } from './utils/pipelineIntent';
+import { rendersMonochrome, usesColorChannelPipeline } from './utils/pipelineIntent';
 import { refitTone, resolveDocumentProfile, resolveProfileApplication, switchConversion } from './utils/presetRecipe';
 import { useFilmstrip } from './hooks/useFilmstrip';
 import { useDustDetection } from './hooks/useDustDetection';
@@ -150,6 +155,14 @@ export default function App() {
   const [quickExportPresets, setQuickExportPresets] = useState(() => loadQuickExportPresets());
   const [isAdjustingCrop, setIsAdjustingCrop] = useState(false);
   const [isRenderIndicatorVisible, setIsRenderIndicatorVisible] = useState(false);
+  const [maxOpenRaws] = useState(loadMaxOpenRaws);
+  const [closeQuestion, setCloseQuestion] = useState<{ name: string; answer: (choice: CloseEditedChoice) => void } | null>(null);
+  const askBeforeClosing = useCallback((name: string) => new Promise<CloseEditedChoice>((resolve) => {
+    setCloseQuestion((previous) => {
+      previous?.answer('cancel');
+      return { name, answer: resolve };
+    });
+  }), []);
   const [blockingOverlay, setBlockingOverlay] = useState<BlockingOverlayState | null>(null);
   const [suggestionNotice, setSuggestionNotice] = useState<SuggestionNoticeState | null>(null);
   const [transientNotice, setTransientNotice] = useState<TransientNoticeState | null>(null);
@@ -590,23 +603,20 @@ export default function App() {
       ? getPresetTags(documentState.settings, activeProfile.type, documentState.source.extension)
       : [activeProfile.type]
   ), [activeProfile.type, documentState]);
-  const cropImageSize = useMemo(() => {
-    if (!documentState) {
-      return { width: 1, height: 1 };
-    }
-
-    return getTransformedDimensions(
-      documentState.source.width,
-      documentState.source.height,
-      documentState.settings.rotation + documentState.settings.levelAngle,
-    );
-  }, [documentState]);
+  const { proposal: levelProposal, isFinding: isFindingLevel, find: findLevel, dismiss: dismissLevel, remember: rememberLevel } = useAutoLevel({
+    documentState, cropTab, isVisible: isCropOverlayVisible, workerClientRef,
+  });
+  const shownRotation = documentState ? documentState.settings.rotation + (levelProposal ?? documentState.settings).levelAngle : 0;
+  const cropImageSize = useMemo(() => (documentState
+    ? getTransformedDimensions(documentState.source.width, documentState.source.height, shownRotation)
+    : { width: 1, height: 1 }), [documentState, shownRotation]);
   const displaySettings = useMemo(() => {
     if (!documentState) return null;
     if (!isCropOverlayVisible) return documentState.settings;
 
     return {
       ...documentState.settings,
+      levelAngle: (levelProposal ?? documentState.settings).levelAngle,
       crop: {
         ...documentState.settings.crop,
         x: 0,
@@ -615,7 +625,7 @@ export default function App() {
         height: 1,
       },
     };
-  }, [documentState, isCropOverlayVisible]);
+  }, [documentState, isCropOverlayVisible, levelProposal]);
   const displayAngle = displaySettings ? displaySettings.rotation + displaySettings.levelAngle : 0;
   const {
     zoom, pan,
@@ -1910,13 +1920,20 @@ export default function App() {
   }, [getDocumentLook, keepFramePicture]);
 
   const invalidatePreview = useCallback(() => { lastCompletedSettledRenderKeyRef.current = null; }, []);
-  const { matchOpenedFrames, matchRoll, setRollReference, undoRollMatch, pictureOpenedFrame } = useRollMatching({
+  const { matchOpenedFrames, rematchFrames, matchRoll, setRollReference, undoRollMatch, pictureOpenedFrame } = useRollMatching({
     tabsRef, workerClientRef, profilesById, fallbackProfile, updateTabById, getRollById, updateRoll, pictureFrame, invalidatePreview,
   });
+
+  const { announceFlatField, chooseFlatField } = useFlatFields({
+    tabsRef, workerClientRef, profilesById, fallbackProfile, updateTabById, rematchFrames, pictureFrame, invalidatePreview, formatError: formatFullError,
+  });
+
+  const { keepEdit, flush: flushEdits, forgetEdits } = useSavedEdits({ tabs, formatError: formatFullError });
 
   const {
     importFile,
     importFiles,
+    importQueue,
     handleSettingsChange,
     handleLabStyleChange,
     handleSidebarTabChange,
@@ -1925,7 +1942,6 @@ export default function App() {
     handleOpenSettingsModal,
     handleCropTabChange,
     handleResetCrop,
-    handleCropOverlayChange,
     handleExportOptionsChange,
     handleColorManagementChange,
     handleNotificationSettingsChange,
@@ -2059,15 +2075,52 @@ export default function App() {
     resolveRollId,
     getRollById,
     pictureFrame: pictureOpenedFrame,
+    announceFlatField,
     onFramesOpened: matchOpenedFrames,
+    invalidatePreview,
+    keepEdit,
+    askBeforeClosing,
+    maxOpenRaws,
   });
 
   const sessionRecovery = useSessionRecovery({ tabs, activeTabId, setActiveTabId, importFile, formatError: formatFullError });
   const flushSession = sessionRecovery.flush;
 
+  // Any change to the crop or the level goes on from what is on screen, so it
+  // also accepts a proposed level.
+  const handleFramingChange = useCallback((changes: Partial<ConversionSettings>) => {
+    const isFraming = changes.crop !== undefined || changes.rotation !== undefined || changes.levelAngle !== undefined;
+    handleSettingsChange(levelProposal && isFraming
+      ? { levelAngle: levelProposal.levelAngle, crop: levelProposal.crop, ...changes }
+      : changes);
+  }, [handleSettingsChange, levelProposal]);
+
+  const handleShownCropChange = useCallback((crop: ConversionSettings['crop']) => handleFramingChange({ crop }), [handleFramingChange]);
+
   const handleOverlayLevelAngleChange = useCallback((levelAngle: number) => {
-    handleSettingsChange({ levelAngle });
-  }, [handleSettingsChange]);
+    handleFramingChange({ levelAngle });
+  }, [handleFramingChange]);
+
+  const handleApplyLevel = useCallback(() => {
+    if (!levelProposal) return;
+    rememberLevel();
+    handleSettingsChange({ levelAngle: levelProposal.levelAngle, crop: levelProposal.crop });
+  }, [handleSettingsChange, levelProposal, rememberLevel]);
+
+  const handleFindLevel = useCallback(async () => {
+    try {
+      const outcome = await findLevel();
+      if (outcome === 'level') showTransientNotice('This picture is level already.');
+      if (outcome === 'unclear') showTransientNotice('No clear horizon or straight edge found. Draw a line to level the picture.');
+    } catch (error) {
+      setError(formatError(error));
+    }
+  }, [findLevel, showTransientNotice]);
+
+  const handleCropToolsDone = useCallback(() => {
+    handleApplyLevel();
+    handleCropDone();
+  }, [handleApplyLevel, handleCropDone]);
 
   // Browser DataTransfer does not reliably expose native paths in Tauri v2,
   // while RAW decoding requires one. Listen to the desktop webview's native
@@ -2148,6 +2201,33 @@ export default function App() {
       showTransientNotice('Converted to black and white.', 'success');
     };
   }, [documentState, handleSettingsChange, showTransientNotice]);
+
+  // The other frames of the suggested one's roll that are still in colour.
+  const suggestedRollId = suggestionNotice?.documentId === documentState?.id ? documentState?.rollId : null;
+  const rollFramesInColor = suggestedRollId
+    ? tabs.filter(({ id, rollId, document }) => rollId === suggestedRollId && id !== documentState?.id
+      && !rendersMonochrome(resolveDocumentProfile(document, profilesById, fallbackProfile), document.settings))
+    : [];
+  const convertRollToBlackAndWhite = () => {
+    if (!documentState) return;
+    convertToBlackAndWhiteActionRef.current(documentState.id);
+    // Each frame keeps its other settings, and can take this back on its own.
+    for (const { id } of rollFramesInColor) {
+      monochromeSuggestionOfferedRef.current.add(id);
+      updateTabById(id, (tab) => appendDocumentHistory({
+        ...tab,
+        document: {
+          ...tab.document,
+          lightSourceId: resolveLightSourceIdForProfile(
+            resolveDocumentProfile(tab.document, profilesById, fallbackProfile), tab.document.lightSourceId, { blackAndWhiteEnabled: true },
+          ),
+          settings: { ...tab.document.settings, blackAndWhite: { ...tab.document.settings.blackAndWhite, enabled: true } },
+          dirty: true,
+        },
+      }));
+    }
+    showTransientNotice(`Converted ${rollFramesInColor.length + 1} frames to black and white.`, 'success');
+  };
 
   const handleSaveCustomLightSource = useCallback(async (draft: Parameters<typeof saveCustomLightSource>[0]) => {
     return saveCustomLightSource(draft);
@@ -2258,11 +2338,6 @@ export default function App() {
 
   const handleToggleComparison = useCallback(() => {
     setComparisonMode((current) => current === 'processed' ? 'original' : 'processed');
-  }, []);
-
-  const handleToggleCropOverlay = useCallback(() => {
-    setDustBrushActive(false);
-    setIsCropOverlayVisible((current) => !current);
   }, []);
 
   const handleStraightenActiveChange = useCallback((active: boolean) => {
@@ -2637,6 +2712,18 @@ export default function App() {
     handleSidebarTabChange(tool);
   }, [handleSidebarTabChange, handleToggleLeftPane, isLeftPaneOpen, sidebarTab]);
 
+  // The overlay and the crop tools open and close together.
+  const handleToggleCropOverlay = useCallback(() => {
+    setDustBrushActive(false);
+    if (isCropOverlayVisible) {
+      if (sidebarTab === 'crop') handleCropToolsDone();
+      else setIsCropOverlayVisible(false);
+      return;
+    }
+    if (!isLeftPaneOpen) handleToggleLeftPane();
+    handleSidebarTabChange('crop');
+  }, [handleCropToolsDone, handleSidebarTabChange, handleToggleLeftPane, isCropOverlayVisible, isLeftPaneOpen, sidebarTab]);
+
   const handleToggleProfilesTool = useCallback(() => {
     handleSelectTool('profiles');
   }, [handleSelectTool]);
@@ -3004,12 +3091,12 @@ export default function App() {
       return;
     }
     try {
-      await flushSession();
+      await Promise.all([flushSession(), flushEdits()]);
       await restartForUpdate();
     } catch (error) {
       showTransientNotice(`Could not restart: ${error instanceof Error ? error.message : String(error)}`);
     }
-  }, [flushSession, restartForUpdate, showTransientNotice, tabsRef]);
+  }, [flushEdits, flushSession, restartForUpdate, showTransientNotice, tabsRef]);
 
   const handleOpenFilesByPath = useCallback(async (paths: string[]) => {
     const openedIds: string[] = [];
@@ -3134,7 +3221,9 @@ export default function App() {
       isRenderIndicatorVisible={isRenderIndicatorVisible}
       overlayContent={overlayContent}
       error={error}
-      suggestionNotice={suggestionNotice}
+      suggestionNotice={suggestionNotice && rollFramesInColor.length > 0
+        ? { ...suggestionNotice, rollAction: { label: `Whole roll (${rollFramesInColor.length + 1})`, onAction: convertRollToBlackAndWhite } }
+        : suggestionNotice}
       transientNotice={transientNotice}
       isExporting={Boolean(isExporting)}
       gpuRenderingEnabled={gpuRenderingEnabled}
@@ -3156,6 +3245,7 @@ export default function App() {
       contactSheet={contactSheet}
       filmstripCollapsed={filmstripCollapsed}
       onToggleFilmstrip={handleToggleFilmstrip}
+      onForgetEdits={forgetEdits}
       customPresetCount={customPresets.length}
       presetFolderCount={presetFolders.length}
       quickExportPresets={quickExportPresets}
@@ -3176,7 +3266,7 @@ export default function App() {
       onSetIsPanDragging={setIsPanDragging}
       onSetIsDragActive={setIsDragActive}
       onSetComparisonMode={setComparisonMode}
-      onSetIsCropOverlayVisible={setIsCropOverlayVisible}
+      onToggleCropOverlay={handleToggleCropOverlay}
       onSetShowSettingsModal={setShowSettingsModal}
       onSetShowBatchModal={setShowBatchModal}
       onSetSuggestionNotice={setSuggestionNotice}
@@ -3192,6 +3282,7 @@ export default function App() {
       filmstripSelectedIds={filmstripSelection.ids}
       filmstripThumbnails={filmstripThumbnails}
       isFilmstripBusy={isRunningSelectionAction}
+      importQueue={importQueue}
       onFilmstripFrameClick={handleFilmstripFrameClick}
       onClearFilmstripSelection={handleClearFilmstripSelection}
       onSyncSettingsToFrames={handleSyncSettingsToFrames}
@@ -3218,7 +3309,7 @@ export default function App() {
       onUndoRollMatch={undoRollMatch}
       onRemoveFromRoll={handleRemoveFromRoll}
       onOpenRollInfo={handleOpenRollInfo}
-      onSettingsChange={handleSettingsChange}
+      onSettingsChange={handleFramingChange}
       onDustRemovalChange={handleDustRemovalChange}
       defaultExportOptions={defaultExportOptions}
       onExportOptionsChange={wrappedHandleExportOptionsChange}
@@ -3240,7 +3331,12 @@ export default function App() {
       onSidebarScrollTopChange={handleSidebarScrollTopChange}
       onCropTabChange={handleCropTabChange}
       onRedetectFrame={handleRedetectFrame}
-      onCropDone={handleCropDone}
+      onCropDone={handleCropToolsDone}
+      levelProposal={levelProposal}
+      isFindingLevel={isFindingLevel}
+      onFindLevel={handleFindLevel}
+      onApplyLevel={handleApplyLevel}
+      onDismissLevel={dismissLevel}
       onResetCrop={handleResetCrop}
       onDetectDust={handleDetectDust}
       onReviewDust={(inspect = false) => documentState && setDustReview({ documentId: documentState.id, inspect })}
@@ -3251,6 +3347,7 @@ export default function App() {
       onSetActivePointPicker={handleSetActivePointPicker}
       onOpenSettingsModal={handleOpenSettingsModal}
       onLightSourceChange={handleLightSourceChange}
+      onFlatFieldChange={(id, choice) => void chooseFlatField(id, choice)}
       onLabStyleChange={handleLabStyleChange}
       onAutoAdjust={() => { void handleAutoAdjust(); }}
       onAutoWhiteBalance={() => { void handleAutoWhiteBalance(); }}
@@ -3294,7 +3391,7 @@ export default function App() {
       onEndPan={handlePanEnd}
       onCropInteractionStart={handleCropInteractionStart}
       onCropInteractionEnd={handleCropInteractionEnd}
-      onCropOverlayChange={handleCropOverlayChange}
+      onCropOverlayChange={handleShownCropChange}
       onDustOverlayChange={handleDustOverlayChange}
       onDropFile={handleDrop}
       onTitleBarMouseDown={handleTitleBarMouseDown}
@@ -3323,6 +3420,13 @@ export default function App() {
       )}
 
 
+      <CloseEditedModal
+        name={closeQuestion?.name ?? null}
+        onChoose={(choice) => {
+          closeQuestion?.answer(choice);
+          setCloseQuestion(null);
+        }}
+      />
       <MissingScansModal
         frames={sessionRecovery.missing?.frames ?? []}
         onLocate={() => void sessionRecovery.locateMissing().catch((error: unknown) => setError(formatError(error)))}

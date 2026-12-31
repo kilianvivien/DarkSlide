@@ -1,6 +1,6 @@
 import { clamp } from './math';
 import { CropSettings, DetectedFrame } from '../types';
-import { rotateCropClockwise } from './imagePipeline';
+import { rotateCropClockwise } from './cropGeometry';
 
 const MAX_DETECTION_ANGLE = 5;
 const MIN_FRAME_AREA = 0.2;

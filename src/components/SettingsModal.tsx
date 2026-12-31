@@ -1,18 +1,19 @@
-import { buildFlatFieldFromRawPath } from '../utils/desktopRaw';
-import React, { useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X, Copy, Check, ExternalLink, FolderOpen, Settings2, Bell, Palette, Paintbrush, Keyboard, Activity, Download, RefreshCw, Grid3x3, Trash2, Upload } from 'lucide-react';
 import { ACCENT_COLORS, useAccentColor } from '../utils/accentColor';
 import { ColorManagementSettings, ColorProfileId, ExportOptions, FilmProfile, LabStyleProfile, LightSourceProfile, NotificationSettings, RenderBackendDiagnostics, SourceMetadata } from '../types';
 import { APP_VERSION_LABEL } from '../appVersion';
 import { getColorProfileDescription, getInputProfileLabel } from '../utils/colorProfiles';
-import { isDesktopShell, pickRawFilePath } from '../utils/fileBridge';
-import { clearFlatField, getFlatFieldState, setFlatFieldEnabled, setFlatFieldProfile, subscribeFlatField } from '../utils/flatFieldStore';
+import { isDesktopShell } from '../utils/fileBridge';
+import { countScanEdits, MAX_EDITS } from '../utils/editStore';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useModalA11y } from '../hooks/useModalA11y';
 import { SHORTCUTS } from '../utils/shortcutHelp';
 import { MAX_RESIDENT_DOC_OPTIONS, MaxResidentDocs } from '../utils/residentDocsStore';
 import { AUTO_APPLY_NONE_PRESET_ID } from '../utils/preferenceStore';
+import { FlatFieldCard } from './FlatFieldCard';
+import { Toggle } from './Toggle';
 import { PRIMARY_BUTTON } from './ui';
 
 const COLOR_PROFILE_IDS: ColorProfileId[] = ['srgb', 'display-p3', 'adobe-rgb', 'linear'];
@@ -69,6 +70,7 @@ interface SettingsModalProps {
   contactSheetOutputPath: string | null;
   onChooseContactSheetOutputPath: () => void;
   onUseDownloadsForContactSheet: () => void;
+  onForgetEdits: () => Promise<void>;
   customPresetCount: number;
   presetFolderCount: number;
   onExportPresetBackup: () => Promise<'saved' | 'cancelled'>;
@@ -99,84 +101,57 @@ const TABS = [
   { id: 'update' as const, label: 'Update', icon: RefreshCw, disabled: false },
 ];
 
-const FLAT_FIELD_ERRORS = {
-  'too-dark': 'The reference is too dark. Shoot the light source a little brighter.',
-  clipped: 'The reference is clipped. Lower its exposure so no part reaches pure white.',
-  'not-uniform': 'The reference has detail in it. Shoot the bare light source, with no film or holder in front.',
-  'too-small': 'The reference is too small to measure.',
-} as const;
-
-function FlatFieldCard() {
-  const flatField = useSyncExternalStore(subscribeFlatField, getFlatFieldState, getFlatFieldState);
-  const [busy, setBusy] = useState(false);
+function RememberedEditsCard({ onForget }: { onForget: () => Promise<void> }) {
+  const [count, setCount] = useState<number | null>(null);
+  const [asking, setAsking] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { profile } = flatField;
 
-  const chooseReference = async () => {
-    setError(null);
-    const path = await pickRawFilePath('Choose Flat-Field Reference');
-    if (!path) return;
-    setBusy(true);
+  useEffect(() => {
+    let open = true;
+    countScanEdits().then((value) => { if (open) setCount(value); }, () => {
+      if (open) setError('DarkSlide cannot store edits on this computer. It asks before it closes an edited frame.');
+    });
+    return () => { open = false; };
+  }, []);
+
+  const forget = async () => {
+    setAsking(false);
     try {
-      const name = path.split(/[\\/]/).pop() ?? path;
-      const result = await buildFlatFieldFromRawPath(path, name);
-      if (result.ok) {
-        setFlatFieldProfile(result.profile);
-      } else {
-        setError(FLAT_FIELD_ERRORS[result.reason]);
-      }
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
-    } finally {
-      setBusy(false);
+      await onForget();
+      setCount(0);
+    } catch {
+      setError('The edits could not be removed. Try again.');
     }
   };
 
+  const button = 'flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13px] text-zinc-200 hover:bg-zinc-900 transition-all disabled:opacity-50';
   return (
     <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <p className="text-[13px] font-semibold text-zinc-100">Flat-Field Correction</p>
-          <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">
-            Evens out lens vignetting and an unevenly lit light source on RAW scans. Shoot one frame of the bare light source with the same camera, lens, aperture and light as your scans, then choose it here. Applies to RAW files opened afterwards.
-          </p>
-        </div>
-        {profile && (
-          <Toggle checked={flatField.enabled} onChange={setFlatFieldEnabled} label="Apply flat-field correction" />
-        )}
-      </div>
-
-      {profile && (
-        <p className="text-[12px] text-zinc-400">
-          {profile.name} · {profile.width}×{profile.height} · corrects up to {profile.maxCorrectionStops.toFixed(2)} stops
+      <div>
+        <p className="text-[13px] font-semibold text-zinc-100">Remembered Edits</p>
+        <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">
+          DarkSlide keeps your last edit of each scan on this computer and restores it when you open the scan again. It keeps the most recent {MAX_EDITS.toLocaleString('en-US')} scans; save a settings file with your export to keep an edit for good.
         </p>
+      </div>
+      {count !== null && (
+        <p className="text-[12px] text-zinc-300">{count === 0 ? 'No edits remembered' : `Edits of ${count} ${count === 1 ? 'scan' : 'scans'} remembered`}</p>
       )}
       {error && <p className="text-[12px] text-amber-400">{error}</p>}
-
-      {isDesktopShell() ? (
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void chooseReference()}
-            disabled={busy}
-            className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[13px] text-zinc-200 hover:bg-zinc-900 transition-all disabled:opacity-50"
-          >
-            <FolderOpen size={13} className="text-zinc-500" />
-            {busy ? 'Measuring…' : (profile ? 'Replace Reference…' : 'Choose Reference RAW…')}
-          </button>
-          {profile && (
-            <button
-              type="button"
-              onClick={() => { setError(null); clearFlatField(); }}
-              aria-label="Remove flat-field reference"
-              className="p-1.5 text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 rounded-lg transition-all"
-            >
-              <Trash2 size={14} />
-            </button>
-          )}
+      {asking ? (
+        <div className="space-y-2">
+          <p className="text-[12px] leading-relaxed text-amber-300">
+            Forget all of them? This cannot be undone. Your scans, presets and settings files stay as they are, and so do the frames open now.
+          </p>
+          <div className="flex gap-2">
+            <button type="button" className={button} onClick={() => void forget()}>Forget Edits</button>
+            <button type="button" className={button} onClick={() => setAsking(false)}>Cancel</button>
+          </div>
         </div>
       ) : (
-        <p className="text-[12px] text-zinc-500">Available in the desktop app.</p>
+        <button type="button" className={button} disabled={!count} onClick={() => setAsking(true)}>
+          <Trash2 size={13} className="text-zinc-500" />
+          Forget All Edits…
+        </button>
       )}
     </div>
   );
@@ -254,38 +229,6 @@ function getJobDurationColor(ms: number | null): string {
   return 'text-red-400';
 }
 
-function Toggle({
-  checked,
-  onChange,
-  label,
-  disabled = false,
-}: {
-  checked: boolean;
-  onChange: (v: boolean) => void;
-  label: string;
-  disabled?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-label={label}
-      aria-checked={checked}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={`relative h-6 w-10 shrink-0 overflow-hidden rounded-full transition-colors disabled:opacity-40 ${
-        checked ? 'bg-accent-400' : 'bg-zinc-700'
-      }`}
-    >
-      <span
-        className={`absolute top-[3px] h-[18px] w-[18px] rounded-full transition-all ${
-          checked ? 'left-[19px] bg-zinc-950' : 'left-[3px] bg-zinc-300'
-        }`}
-      />
-    </button>
-  );
-}
-
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   onClose,
@@ -332,6 +275,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   contactSheetOutputPath,
   onChooseContactSheetOutputPath,
   onUseDownloadsForContactSheet,
+  onForgetEdits,
   customPresetCount,
   presetFolderCount,
   onExportPresetBackup,
@@ -559,6 +503,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <p className="text-[12px] font-semibold text-zinc-300 leading-tight">DarkSlide</p>
                         <p className="text-[10px] text-zinc-600 leading-tight mt-0.5">{APP_VERSION_LABEL}</p>
                         <p className="text-[10px] text-zinc-700 leading-tight mt-0.5">MIT Licence</p>
+                        <p className="text-[10px] text-zinc-600 leading-tight mt-0.5">
+                          RAW reader: rawler, {isDesktopShell()
+                            ? 'LGPL-2.1'
+                            : <a href="/third-party-licenses.txt" target="_blank" rel="noreferrer" className="underline hover:text-zinc-300">LGPL-2.1</a>}
+                        </p>
                       </div>
                     </div>
                   </div>
@@ -617,11 +566,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <div>
                             <p className="text-[13px] font-semibold text-zinc-100">Memory Usage</p>
                             <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">
-                              How many open images stay loaded. The others keep their edits and a small picture, and load again when you go back to them. {isDesktopShell() ? 'A 24 MP TIFF or JPEG takes about 300 MB. Most RAW files take much less, because their full pixels share one fixed cache.' : 'A 24 MP scan takes about 300 MB.'}
+                              How many open images stay loaded. The others keep their edits and a small picture, and load again when you go back to them. {isDesktopShell() ? 'A 24 MP TIFF or JPEG takes about 300 MB. Most RAW files take much less, because their full pixels share one fixed cache.' : 'A 24 MP scan takes about 300 MB. Keep this at 1 if the page runs out of memory.'}
                             </p>
                           </div>
                           <div className="flex flex-wrap gap-2">
-                            {[...MAX_RESIDENT_DOC_OPTIONS, null].map((value) => {
+                            {[...MAX_RESIDENT_DOC_OPTIONS.filter((value) => value > 1 || !isDesktopShell()), null].map((value) => {
                               const isActive = value === maxResidentDocs;
                               const label = value === null ? 'Unlimited' : String(value);
                               return (
@@ -642,7 +591,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             })}
                           </div>
                           <p className="text-[11px] text-zinc-600">
-                            Current: {maxResidentDocs === null ? 'Unlimited' : `${maxResidentDocs} images`}
+                            Current: {maxResidentDocs === null ? 'Unlimited' : `${maxResidentDocs} ${maxResidentDocs === 1 ? 'image' : 'images'}`}
                           </p>
                         </div>
                       </div>
@@ -1276,6 +1225,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {/* ── Backup ── */}
                     {tab === 'backup' && (
                       <div className="space-y-3">
+                        {isDesktopShell() && <RememberedEditsCard onForget={onForgetEdits} />}
                         <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
                           <div>
                             <p className="text-[13px] font-semibold text-zinc-100">Preset Library Backup</p>

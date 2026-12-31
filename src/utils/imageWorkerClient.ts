@@ -1,5 +1,7 @@
+import type { Framing, HorizonResult } from './autoLevel';
+import { admitRaw, type AwakeFrame } from './rawAdmission';
 import { beginExportActivity } from './exportActivity';
-import { normalizeRawIpcBuffer } from './rawImport';
+import { decodeRawHeader, normalizeRawIpcBuffer } from './rawImport';
 import {
   AutoAnalyzeRequest,
   AutoAnalyzeResult,
@@ -49,7 +51,9 @@ import {
 } from '../types';
 import { appendDiagnostic } from './diagnostics';
 import { pushToast } from './toastStore';
-import { accumulateHistogram, buildEmptyHistogram, composeCameraColorMatrix, computeHighlightDensity, getExtensionFromFormat, sanitizeFilenameBase } from './imagePipeline';
+import { loadImageKernels } from './imageKernels';
+import { accumulateHistogram, buildEmptyHistogram, composeCameraColorMatrix, computeHighlightDensity } from './imagePipeline';
+import { getExtensionFromFormat, sanitizeFilenameBase } from './fileNames';
 import { getBlobUrlDiagnostics } from './blobUrlTracker';
 import { convertImageDataColorProfile, getInputProfileLabel, getPreferredPreviewDisplayProfile } from './colorProfiles';
 import { WebGPUPipeline } from './gpu/WebGPUPipeline';
@@ -57,7 +61,7 @@ import { finalizeExportBlob } from './imageMetadata';
 import { isDesktopShell } from './fileBridge';
 import { readBlobBytes } from './binaryEncoding';
 import type { NativeDustPlan } from './nativeAnalysis';
-import { answerNativeRead, findDustNatively, invokeWithProgress, readOverviewNatively } from './nativeEngine';
+import { answerNativeRead, findDustNatively, invokeWithProgress, measureFilmBaseNatively, readOverviewNatively } from './nativeEngine';
 import { NativeExportFile, type NativeExportPlan, packNativeExport } from './nativeExport';
 import { partOf, type ProgressReport, withActivity } from './activityStore';
 import { ContactSheetCellRequest, ContactSheetCellResult, WorkerMessage, WorkerProgress, WorkerRequest, WorkerResponse } from './workerProtocol';
@@ -108,9 +112,13 @@ type DocumentCalibration = {
 
 /** The part of a contact sheet request that one frame needs. */
 function getContactSheetCell(sheet: ContactSheetRequest, index: number): ContactSheetCellRequest {
+  const { page } = sheet;
+  // On paper a cropped picture must still fill its cell with pixels of its own.
+  const { crop } = sheet.settingsPerCell[index];
+  const shown = page.ppi === null ? 1 : Math.max(0.05, Math.min(crop.width, crop.height, 1));
   return {
     documentId: sheet.cells[index].documentId,
-    cellMaxDimension: sheet.cellMaxDimension,
+    cellMaxDimension: Math.ceil(page.cellSize / shown),
     outputProfileId: sheet.exportOptions.outputProfileId,
     settings: sheet.settingsPerCell[index],
     profile: sheet.profilePerCell[index],
@@ -140,6 +148,7 @@ const WORKER_REQUEST_TIMEOUT_MS: Record<WorkerRequest['type'], number> = {
   'apply-film-base-estimate': 10_000,
   'conversion-analysis': 10_000,
   'detect-frame': 10_000,
+  'detect-horizon': 10_000,
   'compute-flare': 10_000,
   'legacy-analysis': 10_000,
   'dust-detect': 10_000,
@@ -353,6 +362,9 @@ export class ImageWorkerClient {
   private isTerminated = false;
 
   private workerEpoch = 0;
+  // Browser only: frames being read or held for a job, and who waits for room.
+  private rawSlots = new Map<string, number>();
+  private slotWaiters: Array<() => void> = [];
 
   private gpuPipeline: WebGPUPipeline | null = null;
 
@@ -452,6 +464,8 @@ export class ImageWorkerClient {
     this.onGPUDeviceLost = options.onGPUDeviceLost;
     this.onExportStateChange = options.onExportStateChange;
     this.worker = this.createWorker();
+    // Early, so that the first picture does not wait for it.
+    void loadImageKernels();
   }
 
   private createWorker() {
@@ -516,6 +530,7 @@ export class ImageWorkerClient {
     this.worker = null;
     failedWorker.terminate();
     this.rejectPending(error);
+    this.wakeSlotWaiters();
 
     // The worker is restarted below, but the in-flight render/export this
     // failure aborted is gone — surface it to the user so they don't sit
@@ -712,14 +727,19 @@ export class ImageWorkerClient {
     this.scheduleDecodeCacheEviction(documentId);
   }
 
-  private async readSourceAgain(cached: CachedDecodeRequest): Promise<DecodeRequest> {
+  /** `measure` also measures the film base and makes every picture, as for a new import. */
+  private async readSourceAgain(cached: CachedDecodeRequest, measure = false): Promise<DecodeRequest> {
     const payload = this.cloneDecodeRequest(cached.payload, cached.readAgain);
     if (!this.canReadAgain(cached)) return payload;
     try {
       if (payload.nativeRawPath) {
         const { invoke } = await import('@tauri-apps/api/core');
         payload.buffer = normalizeRawIpcBuffer(await invoke<unknown>('decode_raw_binary', { path: payload.nativeRawPath, recover: true }));
-        payload.rawOverview = await readOverviewNatively(payload.nativeRawPath, payload.buffer, payload.rawFlatField ?? null, 2048);
+        if (measure) {
+          const { width, height } = decodeRawHeader(payload.buffer);
+          payload.rawFilmBase = await measureFilmBaseNatively(payload.nativeRawPath, width, height, payload.rawFlatField ?? null);
+        }
+        payload.rawOverview = await readOverviewNatively(payload.nativeRawPath, payload.buffer, payload.rawFlatField ?? null, measure ? Infinity : 2048);
       } else {
         payload.buffer = await cached.readAgain!();
       }
@@ -762,6 +782,29 @@ export class ImageWorkerClient {
     this.storeRecoveredDocument(documentId, cached);
   }
 
+  /**
+   * Corrects an open RAW with another flat field, or none, and measures it
+   * again. The desktop engine still holds the uncorrected scan.
+   */
+  changeFlatField(documentId: string, flatField: DecodeRequest['rawFlatField'], onProgress?: ProgressReport): Promise<DecodedImage> {
+    const change = this.wakeQueue.then(async () => {
+      const cached = this.decodeCache.get(documentId);
+      if (!cached || !this.canReadAgain(cached)) throw new Error(MISSING_DOCUMENT_MESSAGE);
+      const release = await this.reserveRaw(documentId);
+      try {
+        // The film base was measured on the pixels as they were.
+        const payload = await this.readSourceAgain({ ...cached, payload: { ...cached.payload, rawFlatField: flatField, rawFilmBase: undefined } }, true);
+        if (this.decodeCache.get(documentId) !== cached) throw new Error(MISSING_DOCUMENT_MESSAGE);
+        this.lastConversionAnalysis.delete(documentId);
+        return await this.decode(payload, onProgress, cached.readAgain);
+      } finally {
+        release();
+      }
+    });
+    this.wakeQueue = change.catch(() => undefined);
+    return change;
+  }
+
   private recoverDocument(documentId: string, onProgress?: ProgressReport): Promise<void> {
     const existingRecovery = this.documentRecovery.get(documentId);
     if (existingRecovery) return existingRecovery;
@@ -769,18 +812,23 @@ export class ImageWorkerClient {
     const cached = this.decodeCache.get(documentId);
     if (!cached) return Promise.reject(new Error(MISSING_DOCUMENT_MESSAGE));
 
-    const recovery = this.wakeQueue.then(() => {
-      // Everyone who wanted it has moved on to another frame.
-      const users = Array.from(this.documentUsers.get(documentId) ?? []);
-      if (users.length > 0 && users.every((user) => user.cancelled)) {
-        throw new Error('JOB_CANCELLED: The frame is no longer shown.');
+    const recovery = this.wakeQueue.then(async () => {
+      const release = cached.readAgain ? await this.reserveRaw(documentId) : undefined;
+      try {
+        // Everyone who wanted it has moved on to another frame.
+        const users = Array.from(this.documentUsers.get(documentId) ?? []);
+        if (users.length > 0 && users.every((user) => user.cancelled)) {
+          throw new Error('JOB_CANCELLED: The frame is no longer shown.');
+        }
+        if (this.decodeCache.get(documentId) !== cached) throw new Error(MISSING_DOCUMENT_MESSAGE);
+        return await (onProgress
+          ? this.loadDocumentAgain(documentId, cached, onProgress)
+          : withActivity('load', `Loading ${cached.payload.fileName}`, 'Reading the scan again', (report) => (
+            this.loadDocumentAgain(documentId, cached, report)
+          )));
+      } finally {
+        release?.();
       }
-      if (this.decodeCache.get(documentId) !== cached) throw new Error(MISSING_DOCUMENT_MESSAGE);
-      return onProgress
-        ? this.loadDocumentAgain(documentId, cached, onProgress)
-        : withActivity('load', `Loading ${cached.payload.fileName}`, 'Reading the scan again', (report) => (
-          this.loadDocumentAgain(documentId, cached, report)
-        ));
     }).finally(() => {
       if (this.documentRecovery.get(documentId) === recovery) this.documentRecovery.delete(documentId);
     });
@@ -791,6 +839,54 @@ export class ImageWorkerClient {
 
   private isAwake(cached: CachedDecodeRequest) {
     return !cached.asleep && cached.workerEpoch === this.workerEpoch;
+  }
+
+  /**
+   * Makes room for a frame's full pixels before they are read, and keeps the
+   * frame awake until the returned function is called. Call it in a `finally`.
+   * The desktop engine has a cache of its own, so nothing waits there.
+   */
+  async reserveRaw(documentId: string): Promise<() => void> {
+    if (isDesktopShell()) return () => undefined;
+    for (;;) {
+      if (this.isTerminated) throw new Error('Image worker terminated.');
+      const admission = admitRaw(documentId, this.maxAwakeDocuments, this.awakeFrames(), this.rawSlots.keys());
+      if (admission.answer !== 'wait') {
+        this.rawSlots.set(documentId, (this.rawSlots.get(documentId) ?? 0) + 1);
+        if (admission.answer === 'sleep') await Promise.all(admission.frames.map((id) => this.putToSleep(id)));
+        break;
+      }
+      await new Promise<void>((resolve) => { this.slotWaiters.push(resolve); });
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const left = (this.rawSlots.get(documentId) ?? 1) - 1;
+      if (left > 0) this.rawSlots.set(documentId, left);
+      else this.rawSlots.delete(documentId);
+      this.sleepExtraDocuments();
+    };
+  }
+
+  private wakeSlotWaiters() {
+    this.slotWaiters.splice(0).forEach((wake) => wake());
+  }
+
+  private awakeFrames(): AwakeFrame[] {
+    return Array.from(this.decodeCache.entries())
+      .filter(([, cached]) => this.canReadAgain(cached) && this.isAwake(cached))
+      .map(([id]) => ({
+        id,
+        busy: this.documentUsers.has(id) || this.documentRecovery.has(id),
+        lastUsed: id === this.keepAwakeDocumentId ? Infinity : this.lastUsed.get(id) ?? 0,
+      }));
+  }
+
+  private putToSleep(documentId: string) {
+    this.decodeCache.get(documentId)!.asleep = true;
+    this.activePreviewJobIds.delete(documentId);
+    return this.request('dispose', { documentId, asleep: true }).catch(() => undefined);
   }
 
   /** Only request speculative work while the foreground is idle. */
@@ -844,21 +940,14 @@ export class ImageWorkerClient {
   }
 
   private sleepExtraDocuments() {
-    if (this.maxAwakeDocuments === null) return;
-    const rank = (documentId: string) => (
-      documentId === this.keepAwakeDocumentId ? Infinity : this.lastUsed.get(documentId) ?? 0
-    );
-    Array.from(this.decodeCache.entries())
-      .filter(([, cached]) => this.canReadAgain(cached) && this.isAwake(cached))
-      .map(([documentId]) => documentId)
-      .sort((left, right) => rank(right) - rank(left))
-      .slice(this.maxAwakeDocuments)
-      .filter((documentId) => !this.documentUsers.has(documentId) && !this.documentRecovery.has(documentId))
-      .forEach((documentId) => {
-        this.decodeCache.get(documentId)!.asleep = true;
-        this.activePreviewJobIds.delete(documentId);
-        void this.request('dispose', { documentId, asleep: true }).catch(() => undefined);
-      });
+    if (this.maxAwakeDocuments !== null) {
+      this.awakeFrames()
+        .sort((left, right) => right.lastUsed - left.lastUsed)
+        .slice(this.maxAwakeDocuments)
+        .filter(({ id, busy }) => !busy && !this.rawSlots.has(id))
+        .forEach(({ id }) => { void this.putToSleep(id); });
+    }
+    this.wakeSlotWaiters();
   }
 
   private async requestWithDocumentRecovery<T>(
@@ -1492,7 +1581,10 @@ export class ImageWorkerClient {
   async decode(payload: DecodeRequest, onProgress?: ProgressReport, readAgain?: () => Promise<ArrayBuffer>) {
     this.cachedPreviewSource = null;
     const cachedPayload = this.cloneDecodeRequest(payload, readAgain);
-    const decoded = await this.request<DecodedImage>('decode', payload, decodeTransfer(payload), onProgress);
+    // Roll matching, histograms and the shader's numbers need the engine here too.
+    const [decoded] = await Promise.all([
+      this.request<DecodedImage>('decode', payload, decodeTransfer(payload), onProgress), loadImageKernels(),
+    ]);
     this.decodeCache.set(payload.documentId, {
       payload: cachedPayload,
       estimatedFilmBaseSample: decoded.estimatedFilmBaseSample ?? null,
@@ -1966,6 +2058,14 @@ export class ImageWorkerClient {
     ));
   }
 
+  async detectHorizon(documentId: string, framing: Framing) {
+    return this.withDocument(documentId, () => this.requestWithDocumentRecovery<HorizonResult | null>(
+      documentId,
+      () => this.request<HorizonResult | null>('detect-horizon', { documentId, framing }),
+      true,
+    ));
+  }
+
   async legacyAnalysis(documentId: string) {
     return this.withDocument(documentId, async () => {
       const source = this.decodeCache.get(documentId)?.payload;
@@ -1999,7 +2099,7 @@ export class ImageWorkerClient {
       const plan = isDesktopShell() && this.decodeCache.get(payload.documentId)?.payload.nativeRawPath
         ? await this.requestWithDocumentRecovery(payload.documentId, () => this.request<NativeDustPlan | null>('native-dust-plan', payload), true)
         : null;
-      const found = plan && await findDustNatively(plan, payload.settings, report);
+      const found = plan && await findDustNatively(plan, report);
       if (found) return found;
       const result = await this.requestWithDocumentRecovery<{ type: 'dust-detect'; detectedMarks: DustMark[] }>(
         payload.documentId,
@@ -2056,6 +2156,24 @@ export class ImageWorkerClient {
     }
   }
 
+  /** A cell from the small pictures a sleeping frame keeps, or null when they are not enough. */
+  private async readSleepingCell(payload: ContactSheetRequest, index: number) {
+    const { documentId } = payload.cells[index];
+    if (!this.isAsleep(documentId) || this.documentRecovery.has(documentId)) return null;
+    try {
+      // Its film base may have changed since it fell asleep.
+      const known = this.documentCalibration.get(documentId);
+      if (known?.estimatedFilmBase) {
+        await this.request('apply-film-base-estimate', {
+          documentId, estimatedFilmBase: known.estimatedFilmBase, estimatedDensityBalance: known.estimatedDensityBalance,
+        });
+      }
+      return (await this.request<ContactSheetCellResult>('contact-sheet-cell', getContactSheetCell(payload, index))).imageData;
+    } catch {
+      return null;
+    }
+  }
+
   async contactSheet(payload: ContactSheetRequest, onProgress?: ProgressReport) {
     const releaseActivity = await beginExportActivity();
     this.noteExportStateChange(1);
@@ -2065,6 +2183,11 @@ export class ImageWorkerClient {
       for (const [index, cell] of payload.cells.entries()) {
         const report = partOf(onProgress, (index / payload.cells.length) * 0.9, ((index + 1) / payload.cells.length) * 0.9);
         report(`Placing frame ${index + 1} of ${payload.cells.length}`);
+        const small = await this.readSleepingCell(payload, index);
+        if (small) {
+          images.push(small);
+          continue;
+        }
         const { imageData } = await this.withDocument(
           cell.documentId,
           () => this.requestWithDocumentRecovery(
@@ -2077,17 +2200,14 @@ export class ImageWorkerClient {
         images.push(imageData);
       }
       const result = await this.request<ContactSheetResult>('contact-sheet', {
-        columns: payload.columns,
-        cellMaxDimension: payload.cellMaxDimension,
-        margin: payload.margin,
+        page: payload.page,
         backgroundColor: payload.backgroundColor,
         showCaptions: payload.showCaptions,
-        captionFontSize: payload.captionFontSize,
         exportOptions: payload.exportOptions,
         labels: payload.cells.map((cell) => cell.label),
         images,
       }, images.map((image) => image.data.buffer), partOf(onProgress, 0.9, 1));
-      return finalizeExportBlob(result, payload.exportOptions);
+      return finalizeExportBlob(result, payload.exportOptions, undefined, payload.page.ppi);
     } finally {
       this.noteExportStateChange(-1);
       await releaseActivity();
@@ -2360,6 +2480,7 @@ export class ImageWorkerClient {
     this.documentUsers.delete(documentId);
     this.lastUsed.delete(documentId);
     this.activePreviewJobIds.delete(documentId);
+    this.wakeSlotWaiters();
     return this.request<{ disposed: true }>('dispose', { documentId, ...options });
   }
 
@@ -2380,6 +2501,7 @@ export class ImageWorkerClient {
     this.cachedPreviewSource = null;
     this.isTerminated = true;
     this.rejectPending(new Error('Image worker terminated.'));
+    this.wakeSlotWaiters();
     this.gpuPipeline?.destroy();
     this.gpuPipeline = null;
     this.worker?.terminate();

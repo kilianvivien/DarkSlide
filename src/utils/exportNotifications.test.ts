@@ -8,12 +8,19 @@ vi.mock('./fileBridge', () => ({
   isDesktopShell: fileBridgeState.isDesktopShell,
 }));
 
-import { notifyExportFinished } from './exportNotifications';
+import { notifyExportFinished, primeExportNotificationsPermission } from './exportNotifications';
 
 describe('exportNotifications', () => {
   beforeEach(() => {
     fileBridgeState.isDesktopShell.mockReset();
     fileBridgeState.isDesktopShell.mockReturnValue(false);
+  });
+
+  it('does not hold up an export while the browser waits for an answer', async () => {
+    const requestPermission = vi.fn(() => new Promise<NotificationPermission>(() => undefined));
+    vi.stubGlobal('Notification', { permission: 'default', requestPermission });
+    await primeExportNotificationsPermission();
+    expect(requestPermission).toHaveBeenCalledTimes(1);
   });
 
   it('sends a success message for completed batches', async () => {

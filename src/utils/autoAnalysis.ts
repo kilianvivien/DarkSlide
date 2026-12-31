@@ -1,9 +1,32 @@
 import type { AutoAnalyzeResult, ColorProfileId, HistogramData } from '../types';
-import { decodeProfileChannel, encodeProfileChannel } from './colorProfiles';
+import { decodeProfileChannel, encodeProfileChannel, getExtendedTransferFunctions } from './colorProfiles';
 import { clamp } from './math';
-import { neutralWhiteBalance } from './whiteBalance';
 
-export { neutralWhiteBalance };
+// Temperature and tint are gains on linear light, as in `recipe.rs`.
+const WHITE_BALANCE_UNITS_PER_STOP = 40;
+const SLIDER_LIMIT = 100;
+const LOG_FLOOR = 1e-6;
+
+// Solves the temperature/tint that makes an encoded sample (0-255 units of the
+// output profile, measured before white balance) neutral under the gains.
+export function neutralWhiteBalance(
+  sample: { r: number; g: number; b: number },
+  labTemperatureBias = 0,
+  profile: ColorProfileId = 'srgb',
+) {
+  const { decode } = getExtendedTransferFunctions(profile);
+  const logLinear = (value: number) => Math.log2(Math.max(decode(value / 255), LOG_FLOOR));
+  const red = logLinear(sample.r);
+  const green = logLinear(sample.g);
+  const blue = logLinear(sample.b);
+  // Weighted sums can put an exact half-step infinitesimally below its value.
+  // Keep rounding deterministic between a uniform frame and a picked patch.
+  const rounded = (value: number) => clamp(Math.round(value + 1e-9), -SLIDER_LIMIT, SLIDER_LIMIT) || 0;
+  return {
+    temperature: rounded(((blue - red) / 2) * WHITE_BALANCE_UNITS_PER_STOP - labTemperatureBias),
+    tint: rounded(((red + blue) / 2 - green) * WHITE_BALANCE_UNITS_PER_STOP),
+  };
+}
 
 const WB_MARGIN_RATIO = 0.04;
 const WB_MARGIN_MIN = 8;

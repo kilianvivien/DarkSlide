@@ -1,4 +1,7 @@
+import { readFileSync } from 'node:fs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const engine = new WebAssembly.Module(readFileSync(`${import.meta.dirname}/wasm/darkslide_core.wasm`));
 
 type WorkerMessage = { id: string; type: string; payload: unknown };
 type MockLostInfo = { reason?: string; message?: string } | null;
@@ -168,9 +171,10 @@ vi.mock('./diagnostics', () => ({
 }));
 
 describe('ImageWorkerClient', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.useRealTimers();
     vi.resetModules();
+    (await import('./imageKernels')).setImageModule(engine);
     nativeState.invoke.mockReset();
     MockWorker.instances = [];
     gpuState.create.mockReset();
@@ -300,10 +304,86 @@ describe('ImageWorkerClient', () => {
       return { client, held, log, applied, rescanAt: (next: number) => { size = next; } };
     }
 
+    describe('room for full pixels in the browser', () => {
+      const readAgain = async () => new ArrayBuffer(8);
+      const takeSlot = (client: Awaited<ReturnType<typeof openRoll>>['client'], id: string) => {
+        const state = { release: null as (() => void) | null, error: null as Error | null };
+        void client.reserveRaw(id).then((release) => { state.release = release; }, (error: Error) => { state.error = error; });
+        return state;
+      };
+
+      it('frees the frame before it, even the one on screen, and only once', async () => {
+        const { client, held } = await openRoll(1, ['a.nef'], readAgain);
+        client.trimResidentDocuments(1, 'a.nef');
+        const next = takeSlot(client, 'b.nef');
+        await flushAsyncWork(20);
+        expect(next.release).not.toBeNull();
+        expect([...held]).toEqual([]);
+        client.terminate();
+      });
+
+      it('makes the next wait until the place is free, also after a double release', async () => {
+        const { client } = await openRoll(1, [], readAgain);
+        const [first, second, third] = [takeSlot(client, 'a'), takeSlot(client, 'b'), takeSlot(client, 'c')];
+        await flushAsyncWork(20);
+        expect([first, second, third].map((slot) => slot.release !== null)).toEqual([true, false, false]);
+        first.release!();
+        first.release!();
+        await flushAsyncWork(20);
+        expect([second, third].map((slot) => slot.release !== null)).toEqual([true, false]);
+        second.release!();
+        await flushAsyncWork(20);
+        expect(third.release).not.toBeNull();
+        client.terminate();
+      });
+
+      it('gives every place back when the worker restarts', async () => {
+        const { client } = await openRoll(1, ['a.nef'], readAgain);
+        const held = takeSlot(client, 'b.nef');
+        const waiting = takeSlot(client, 'c.nef');
+        await flushAsyncWork(20);
+        MockWorker.instances.at(-1)!.onerror?.({ message: 'crash', preventDefault: vi.fn() } as unknown as ErrorEvent);
+        await flushAsyncWork(20);
+        // The job that held it ends with an error, and lets go in its `finally`.
+        expect(waiting.release).toBeNull();
+        held.release!();
+        await flushAsyncWork(20);
+        expect(waiting.release).not.toBeNull();
+        waiting.release!();
+        const after = takeSlot(client, 'd.nef');
+        await flushAsyncWork(20);
+        expect(after.release).not.toBeNull();
+        client.terminate();
+      });
+
+      it('ends the wait when the page lets the worker go', async () => {
+        const { client } = await openRoll(1, [], readAgain);
+        takeSlot(client, 'a');
+        const waiting = takeSlot(client, 'b');
+        await flushAsyncWork(20);
+        client.terminate();
+        await flushAsyncWork(20);
+        expect(waiting.error).not.toBeNull();
+      });
+
+      it('keeps a held frame awake while it is worked on', async () => {
+        const { client, log } = await openRoll(1, ['a.nef'], readAgain);
+        client.trimResidentDocuments(1, 'a.nef');
+        const release = await client.reserveRaw('b.nef');
+        await client.decode({ documentId: 'b.nef', buffer: new ArrayBuffer(8), fileName: 'b.nef', size: 8, mime: 'image/x-raw-ipc' }, undefined, readAgain);
+        log.length = 0;
+        await client.detectFrame('b.nef');
+        await client.detectFrame('b.nef');
+        expect(log).toEqual(['detect-frame:b.nef', 'detect-frame:b.nef']);
+        release();
+        client.terminate();
+      });
+    });
+
     it('sends the stored calibration with a native overview after sleep', async () => {
       const { rawIpcPayload } = await import('../test/rawIpcPayload');
       const { getOverviewBytes } = await import('./rawOverview');
-      const header = rawIpcPayload({ width: 10, height: 10, data: new Array(300).fill(0) }).slice(0, 68);
+      const header = rawIpcPayload({ width: 10, height: 10, data: new Array(300).fill(0) }).slice(0, 204);
       nativeState.invoke.mockImplementation(async (command: string) => command === 'decode_raw_binary'
         ? header : new ArrayBuffer(getOverviewBytes(10, 10, [])));
       const { client } = await openRoll(1, ['a', 'b']);
@@ -313,6 +393,34 @@ describe('ImageWorkerClient', () => {
           documentId: 'a', rawCalibration: { estimatedFilmBase: base, estimatedDensityBalance: balance },
         }) }), expect.any(Array),
       );
+      client.terminate();
+    });
+
+    it('corrects an open frame differently, and wakes it with that correction', async () => {
+      const { rawIpcPayload } = await import('../test/rawIpcPayload');
+      const { getOverviewBytes } = await import('./rawOverview');
+      const header = rawIpcPayload({ width: 10, height: 10, data: new Array(300).fill(0) }).slice(0, 204);
+      nativeState.invoke.mockImplementation(async (command: string) => {
+        if (command === 'decode_raw_binary') return header.slice(0);
+        return command === 'measure_film_base' ? null : new ArrayBuffer(getOverviewBytes(10, 10, []));
+      });
+      const { client } = await openRoll(1, ['a', 'b']);
+      const profile = { version: 1 as const, name: 'flat', width: 10, height: 10, gridWidth: 3, gridHeight: 3, gains: new Array(27).fill(1), maxCorrectionStops: 0, createdAt: 1 };
+      const decodes = () => vi.mocked(MockWorker.instances[0].postMessage).mock.calls
+        .map(([message]) => message as unknown as { type: string; payload: Record<string, unknown> })
+        .filter(({ type, payload }) => type === 'decode' && payload.documentId === 'a').map(({ payload }) => payload);
+      await client.changeFlatField('a', profile);
+      // Measured anew, so nothing of the earlier measurement goes along.
+      expect(decodes().at(-1)).toMatchObject({ rawFlatField: profile, rawFilmBase: null });
+      expect(decodes().at(-1)!.rawCalibration).toBeUndefined();
+      await client.detectFrame('b');
+      await flushAsyncWork(10);
+      expect(client.isAsleep('a')).toBe(true);
+      await client.detectFrame('a');
+      expect(decodes()).toHaveLength(3);
+      expect(decodes().at(-1)).toMatchObject({ rawFlatField: profile });
+      await client.changeFlatField('a', null);
+      expect(decodes().at(-1)).toMatchObject({ rawFlatField: null });
       client.terminate();
     });
 
@@ -429,19 +537,19 @@ describe('ImageWorkerClient', () => {
     answer(first, 0, decoded);
     await initial;
     const applied = client.applyFilmBaseEstimate({ documentId: 'doc-1', estimatedFilmBase: base(100), estimatedDensityBalance: null });
-    await flushAsyncWork(8);
+    await flushAsyncWork();
     answer(first, 1, { type: 'reestimate-film-base', estimatedFilmBase: base(100), estimatedFilmBaseSample: base(100).sample, estimatedDensityBalance: null });
     await applied;
 
     first.onmessageerror?.({} as MessageEvent);
     const second = MockWorker.instances[1];
     const pending = client.render({ ...createRenderPayload(), documentId: 'doc-1' });
-    await flushAsyncWork(8);
+    await flushAsyncWork();
     answer(second, 0, decoded);
-    await flushAsyncWork(8);
+    await flushAsyncWork();
     expect(second.postedMessages[1]).toMatchObject({ type: 'apply-film-base-estimate', payload: { estimatedFilmBase: base(100) } });
     answer(second, 1, {});
-    await flushAsyncWork(8);
+    await flushAsyncWork();
     expect(second.postedMessages[2].type).toBe('render');
     answer(second, 2, { documentId: 'doc-1', revision: 1 });
     await expect(pending).resolves.toMatchObject({ revision: 1 });
@@ -513,7 +621,7 @@ describe('ImageWorkerClient', () => {
 
     const pending = client.render(createRenderPayload());
 
-    await flushAsyncWork(8);
+    await flushAsyncWork();
     firstWorker.onmessageerror?.({} as MessageEvent);
 
     await expect(pending).rejects.toBeInstanceOf(FatalImageWorkerError);
@@ -528,7 +636,7 @@ describe('ImageWorkerClient', () => {
 
     const pending = client.render(createRenderPayload());
     const rejection = expect(pending).rejects.toBeInstanceOf(WorkerRequestTimeoutError);
-    await flushAsyncWork(8);
+    await flushAsyncWork();
     await vi.advanceTimersByTimeAsync(10_000);
 
     await rejection;
@@ -786,7 +894,7 @@ describe('ImageWorkerClient', () => {
       comparisonMode: 'processed',
     });
 
-    await flushAsyncWork(8);
+    await flushAsyncWork();
 
     const recoveredDecodeRequest = secondWorker.postedMessages[0];
     expect(recoveredDecodeRequest?.type).toBe('decode');
@@ -816,7 +924,7 @@ describe('ImageWorkerClient', () => {
       },
     } as MessageEvent);
 
-    await flushAsyncWork(8);
+    await flushAsyncWork();
 
     const renderRequest = secondWorker.postedMessages[1];
     expect(renderRequest?.type).toBe('render');
@@ -865,7 +973,7 @@ describe('ImageWorkerClient', () => {
         format: 'image/tiff', bitDepth: 16, quality: 1, filenameBase: 'lab', embedMetadata: false,
         outputProfileId: 'srgb', embedOutputProfile: false, saveSidecar: false, targetMaxDimension: null,
       } }).catch(() => undefined);
-      await flushAsyncWork(8);
+      await flushAsyncWork();
       return worker.postedMessages.at(-1)?.type;
     };
     expect(await open('deep', 16)).toBe('export');
@@ -887,7 +995,7 @@ describe('ImageWorkerClient', () => {
     await decoded;
 
     const plan = {
-      description: { path: '/scan.nef' }, recipe: { parameters: new Float64Array([1.5]), curves: new Float32Array([1]), spatial: {} },
+      description: { path: '/scan.nef', recipe: { isColor: true } }, cubeLut: null,
       flatFieldTables: null, head: new Uint8Array([7, 8, 9]), profileEmbedded: false, filename: 'scan.tiff',
     };
     const options = { format: 'image/tiff', bitDepth: 16, quality: 1, filenameBase: 'scan', embedMetadata: false, outputProfileId: 'srgb', embedOutputProfile: false, saveSidecar: false, targetMaxDimension: null } as const;
@@ -902,9 +1010,9 @@ describe('ImageWorkerClient', () => {
     expect(command).toBe('render_export');
     const length = new DataView(body.buffer).getUint32(0, true);
     expect(JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)))).toMatchObject({
-      path: '/scan.nef', id: (result.blob as InstanceType<typeof NativeExportFile>).id, lengths: { parameters: 1, curves: 1, head: 3, gains: 0, decode: 0, encode: 0 },
+      path: '/scan.nef', id: (result.blob as InstanceType<typeof NativeExportFile>).id, recipe: { isColor: true }, lengths: { lut: 0, head: 3, gains: 0, decode: 0, encode: 0 },
     });
-    expect(Array.from(body.subarray(4 + length + 12))).toEqual([7, 8, 9]);
+    expect(Array.from(body.subarray(4 + length))).toEqual([7, 8, 9]);
 
     nativeState.invoke.mockRejectedValue('The scan on disk is not the one that was opened.');
     const fallback = client.export({ ...createRenderPayload(), documentId: 'raw', options });
@@ -931,26 +1039,23 @@ describe('ImageWorkerClient', () => {
     await decoded;
 
     const plan = {
-      scan: { path: '/scan.nef', width: 600, height: 400, mirror: false, flatField: null }, flatFieldTables: null, density: new Float32Array(3), base: [0.2, 0.3, 0.4],
-      options: { sensitivity: 50, maxRadius: 8, mode: 'both', filmBase: null, isSlide: false, bounds: { x: 0, y: 0, width: 600, height: 400 } }, scannerDust: [],
+      scan: { path: '/scan.nef', width: 600, height: 400, mirror: false, flatField: null }, flatFieldTables: null,
+      request: { level: 'normal', mode: 'both', maxRadius: 8, filmBase: null, isSlide: false, bounds: { x: 0, y: 0, width: 600, height: 400 }, view: null, scannerDust: [] },
     };
-    const clear = { signal: 0.4, colour: 0.05, surroundings: 0.1, uneven: 0.1, rough: 0.1, texture: 0.1, sharpness: 0.9 };
-    nativeState.invoke.mockResolvedValue({ soft: [], proposals: [
-      { mark: { kind: 'spot', cx: 0.5, cy: 0.5, radius: 0.004 }, evidence: clear },
-      { mark: { kind: 'spot', cx: 0.2, cy: 0.5, radius: 0.004 }, evidence: { ...clear, signal: 0.01 } },
-    ] });
+    const spot = { kind: 'spot', cx: 0.5, cy: 0.5, radius: 0.004 };
+    nativeState.invoke.mockResolvedValue({ repair: [spot], review: [{ mark: { ...spot, cx: 0.2 }, evidence: {}, reason: 'blurred' }] });
     const request = { documentId: 'raw', settings: createRenderPayload().settings, sensitivity: 50, maxRadius: 8, mode: 'both' } as const;
     const native = client.detectDust(request);
     await flushAsyncWork();
     expect(worker.postedMessages[1].type).toBe('native-dust-plan');
     answer(1, plan);
-    // The engine measures; which marks to keep is decided here.
-    expect(await native).toEqual([{ id: expect.stringMatching(/^dust-auto-/), kind: 'spot', source: 'auto', cx: 0.5, cy: 0.5, radius: 0.004 }]);
+    const named = { ...spot, id: expect.stringMatching(/^dust-auto-/), source: 'auto' };
+    expect(await native).toEqual([named, { ...named, cx: 0.2, review: true }]);
     const [command, body] = nativeState.invoke.mock.calls.at(-1) as [string, Uint8Array];
     expect(command).toBe('search_dust');
     const length = new DataView(body.buffer).getUint32(0, true);
     expect(JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)))).toMatchObject({
-      path: '/scan.nef', dust: { base: [0.2, 0.3, 0.4], maxRadius: 8, mode: 'both', soft: true }, lengths: { gains: 0, decode: 0, encode: 0, density: 3 },
+      path: '/scan.nef', dust: { level: 'normal', maxRadius: 8, bounds: plan.request.bounds }, lengths: { gains: 0, decode: 0, encode: 0 },
     });
 
     nativeState.invoke.mockRejectedValue('Other scans are being read.');
@@ -1046,7 +1151,7 @@ describe('ImageWorkerClient', () => {
     } as unknown as ErrorEvent);
     const secondWorker = MockWorker.instances[1];
     const renderAfterRestart = client.render({ ...createRenderPayload(), documentId: 'raw-doc' });
-    await flushAsyncWork(8);
+    await flushAsyncWork();
     const recoveredDecodeRequest = secondWorker.postedMessages[0];
     expect(recoveredDecodeRequest?.type).toBe('decode');
     expect(recoveredDecodeRequest?.payload).toMatchObject({
@@ -1072,7 +1177,7 @@ describe('ImageWorkerClient', () => {
         },
       },
     } as MessageEvent);
-    await flushAsyncWork(8);
+    await flushAsyncWork();
     const renderRequest = secondWorker.postedMessages[1];
     secondWorker.onmessage?.({
       data: {
@@ -1181,7 +1286,7 @@ describe('ImageWorkerClient', () => {
       comparisonMode: 'processed',
     });
 
-    await flushAsyncWork(8);
+    await flushAsyncWork();
 
     const initialRenderRequest = worker.postedMessages[1];
     expect(initialRenderRequest?.type).toBe('render');
@@ -1196,7 +1301,7 @@ describe('ImageWorkerClient', () => {
       },
     } as MessageEvent);
 
-    await flushAsyncWork(8);
+    await flushAsyncWork();
 
     const recoveredDecodeRequest = worker.postedMessages[2];
     expect(recoveredDecodeRequest?.type).toBe('decode');
@@ -1219,7 +1324,7 @@ describe('ImageWorkerClient', () => {
       },
     } as MessageEvent);
 
-    await flushAsyncWork(8);
+    await flushAsyncWork();
 
     const retriedRenderRequest = worker.postedMessages[3];
     expect(retriedRenderRequest?.type).toBe('render');
@@ -2035,7 +2140,7 @@ describe('ImageWorkerClient', () => {
       },
     } as MessageEvent);
 
-    await flushAsyncWork(8);
+    await flushAsyncWork();
 
     const cancelRequest = worker.postedMessages[2];
     expect(cancelRequest?.type).toBe('cancel-job');
@@ -2049,7 +2154,7 @@ describe('ImageWorkerClient', () => {
       },
     } as MessageEvent);
 
-    await flushAsyncWork(8);
+    await flushAsyncWork();
 
     const cpuRetryRequest = worker.postedMessages.find((message, index) => index > 2 && message.type === 'render');
     expect(cpuRetryRequest).toBeTruthy();
@@ -2195,7 +2300,7 @@ describe('ImageWorkerClient', () => {
       },
     } as MessageEvent);
 
-    await flushAsyncWork(8);
+    await flushAsyncWork();
 
     const cancelRequest = worker.postedMessages[2];
     worker.onmessage?.({
@@ -2208,7 +2313,7 @@ describe('ImageWorkerClient', () => {
       },
     } as MessageEvent);
 
-    await flushAsyncWork(8);
+    await flushAsyncWork();
 
     const cpuRetryRequest = worker.postedMessages.find((message, index) => index > 2 && message.type === 'render');
     expect(cpuRetryRequest).toBeTruthy();

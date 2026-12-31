@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultSettings } from '../constants';
 import type { ConversionSettings } from '../types';
@@ -6,6 +7,7 @@ import { convertBand, planBands } from './conversionBands';
 import type { ConversionRecipe } from './imagePipeline';
 import type { BandRequest } from './conversionPool';
 
+const engine = new WebAssembly.Module(readFileSync(`${import.meta.dirname}/wasm/darkslide_core.wasm`));
 const WIDTH = 1600;
 const HEIGHT = 1300;
 const args = (overrides: Partial<ConversionSettings> = {}): ConversionRecipe => ({
@@ -39,6 +41,7 @@ class HelperWorker {
 
 async function load() {
   vi.resetModules();
+  (await import('./imageKernels')).setImageModule(engine);
   HelperWorker.started = 0;
   vi.stubGlobal('Worker', HelperWorker);
   vi.stubGlobal('navigator', { hardwareConcurrency: 6 });

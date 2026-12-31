@@ -63,16 +63,21 @@ function ToastCard({ toast }: { toast: Toast }) {
           <p className="mt-1 text-[12px] leading-snug text-zinc-400">{toast.message}</p>
         )}
         {toast.action && (
-          <button
-            type="button"
-            onClick={() => {
-              toast.action?.run();
-              dismissToast(toast.id);
-            }}
-            className="mt-2 rounded-md border border-zinc-700 px-2 py-1 text-[12px] font-medium text-zinc-200 transition-colors hover:bg-zinc-800"
-          >
-            {toast.action.label}
-          </button>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {[toast.action, toast.secondAction].map((action) => action && (
+              <button
+                key={action.label}
+                type="button"
+                onClick={() => {
+                  action.run();
+                  dismissToast(toast.id);
+                }}
+                className="rounded-md border border-zinc-700 px-2 py-1 text-[12px] font-medium text-zinc-200 transition-colors hover:bg-zinc-800"
+              >
+                {action.label}
+              </button>
+            ))}
+          </div>
         )}
         {toast.diagnosticId && (
           <button

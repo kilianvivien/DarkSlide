@@ -62,11 +62,13 @@ Read the [1.4.0 release notes](https://github.com/kilianvivien/DarkSlide/release
 
 | | Browser | Desktop |
 |---|---|---|
-| Import scans | TIFF, JPEG, PNG, WebP | The same formats, plus DNG, CR3, NEF, ARW, RAF, and RW2 RAW camera scans |
+| Import scans | TIFF, JPEG, PNG, WebP, and DNG, CR3, NEF, ARW, RAF, and RW2 RAW camera scans | The same formats |
+| RAW files | Read one at a time, about 2 seconds each; up to 8 open, the rest wait in a queue | Read faster, on every core; up to 40 open |
+| Edits | Kept while the page is open; can be saved in a settings file | Remembered for every scan |
 | Editing and output | Conversion, presets, crop, repairs, batch export, contact sheets | The same editing tools and export options |
 | Integration | Runs directly in your browser | Native file dialogs, external-editor integration, and automatic signed updates |
 
-**Scanning with a camera? Use the desktop app.** It converts RAW negatives in the camera's own color space, with a decoder made for film, and exports them natively in 16-bit. Nikon High Efficiency NEFs are not supported; choose Lossless compressed.
+**Scanning with a camera?** Both versions convert RAW negatives in the camera's own color space, with a decoder made for film, and export them in 16-bit. For whole rolls, the desktop app is much faster and remembers your edits. RAW in the browser was tested with 24 MP Nikon NEFs in Chromium, Firefox, and Safari on a Mac with 24 GB of memory; a computer with less memory may manage fewer. Nikon High Efficiency NEFs are not supported; choose Lossless compressed.
 
 macOS builds run natively on Apple Silicon and Intel; Windows and Linux builds are experimental.
 
@@ -125,7 +127,7 @@ npm run lint
 npm run test
 ```
 
-**Stack:** React 19, TypeScript, Vite, Tailwind CSS, and Tauri. Image processing runs in Web Workers with WebGPU acceleration and Rust WebAssembly kernels, with a TypeScript fallback; UTIF.js and rawler handle TIFF and RAW decoding. See [PERFORMANCE.md](./PERFORMANCE.md) for measurements and kernel build instructions.
+**Stack:** React 19, TypeScript, Vite, Tailwind CSS, and Tauri. Image processing runs in Web Workers with WebGPU acceleration and a Rust core, compiled to WebAssembly for the browser; UTIF.js and rawler handle TIFF and RAW decoding. See [PERFORMANCE.md](./PERFORMANCE.md) for measurements and kernel build instructions.
 
 ## Acknowledgements
 
@@ -136,7 +138,7 @@ Thanks to [tdurieux](https://github.com/tdurieux), whose fork contributed ideas 
 | [React](https://react.dev/), [Vite](https://vitejs.dev/), [Tailwind CSS](https://tailwindcss.com/), [Motion](https://motion.dev/), [UTIF.js](https://github.com/photopea/UTIF.js) | MIT |
 | [Tauri](https://tauri.app/) | MIT / Apache-2.0 |
 | [Lucide](https://lucide.dev/) | ISC |
-| [rawler](https://github.com/dnglab/dnglab) | LGPL-2.1 |
+| [rawler](https://github.com/dnglab/dnglab) | LGPL-2.1 ([notice, source, and license](./public/third-party-licenses.txt)) |
 
 The 126-format test image in [evaluation/online-samples](./evaluation/online-samples/README.md) is derived from a Wikimedia Commons photograph by Bigbear213 and licensed separately under CC BY-SA 4.0.
 

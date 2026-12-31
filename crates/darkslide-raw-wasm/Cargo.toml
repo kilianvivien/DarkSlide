@@ -1,0 +1,20 @@
+[package]
+name = "darkslide-raw-wasm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+darkslide-raw = { path = "../darkslide-raw" }
+js-sys = "0.3"
+# The wasm-bindgen command must have this very version.
+wasm-bindgen = "=0.2.130"
+
+# rawler makes random identifiers with it; a browser has its own source.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { version = "1", features = ["js"] }

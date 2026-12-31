@@ -4,7 +4,7 @@ import { RAW_EXTENSIONS, SUPPORTED_EXTENSIONS } from '../constants';
 import type { ExportFormat } from '../types';
 import { readBlobBytes } from './binaryEncoding';
 import { type ExportFile, NativeExportFile } from './nativeExport';
-import { getFileExtension } from './imagePipeline';
+import { getFileExtension } from './fileNames';
 import { trackCreateObjectURL, trackRevokeObjectURL } from './blobUrlTracker';
 import { isRawExtension } from './rawImport';
 
@@ -296,6 +296,11 @@ export async function openImageFileByPath(path: string): Promise<NativeOpenFileR
   };
 }
 
+/** What tells one version of a scan from another. */
+export async function readFileIdentity(path: string): Promise<{ size: number; modifiedMs: number | null }> {
+  return invoke('file_identity_by_path', { path });
+}
+
 /** Frees an export the desktop engine still holds and nobody will save. */
 async function discardNativeExport(file: ExportFile) {
   if (file instanceof NativeExportFile) await invoke('discard_finished_export', { id: file.id }).catch(() => undefined);
@@ -469,6 +474,11 @@ export async function savePresetFile(json: string, filename: string): Promise<'s
 
   triggerBrowserDownload(new Blob([json], { type: 'application/json' }), filename);
   return 'saved';
+}
+
+/** Browser only: hands over a scan's edits, named so that the desktop app finds them beside the scan. */
+export function downloadSettingsFile(json: string, scanName: string) {
+  triggerBrowserDownload(new Blob([json], { type: 'application/octet-stream' }), `${scanName}.darkslide-settings`);
 }
 
 export async function openPresetFile(): Promise<{ content: string; fileName: string } | null> {
@@ -778,6 +788,32 @@ export async function confirmRestoreSidecar(filename: string): Promise<boolean> 
       okLabel: 'Restore',
       cancelLabel: 'Skip',
     });
+  }
+
+  return window.confirm(message);
+}
+
+/** Asks which edit to use when a date that would decide it is missing. */
+export async function confirmRestoreEdit(filename: string, unknown: 'scan-date' | 'settings-file-date'): Promise<boolean> {
+  const [message, okLabel, cancelLabel] = unknown === 'scan-date'
+    ? [`DarkSlide remembers your last edit of "${filename}", but cannot tell whether the file has changed since. Restore the edit?`, 'Restore', 'Start Fresh']
+    : [`"${filename}" has a settings file, and DarkSlide also remembers your last edit. The settings file has no readable date. Which one do you want?`, 'My Last Edit', 'Settings File'];
+
+  if (isDesktopShell()) {
+    const { ask } = await import('@tauri-apps/plugin-dialog');
+    return ask(message, { title: 'Restore Edits', kind: 'info', okLabel, cancelLabel });
+  }
+
+  return window.confirm(message);
+}
+
+/** An edit was made with a flat field that is no longer there. True to use the reference that matches now. */
+export async function confirmOtherFlatField(filename: string): Promise<boolean> {
+  const message = `The edit of "${filename}" was made with a flat-field reference that has been removed or replaced, so the picture will look a little different. Use the reference that matches now, or no flat field? The answer counts for all scans with that reference until you close DarkSlide.`;
+
+  if (isDesktopShell()) {
+    const { ask } = await import('@tauri-apps/plugin-dialog');
+    return ask(message, { title: 'Flat Field Missing', kind: 'warning', okLabel: 'Use Matching', cancelLabel: 'No Flat Field' });
   }
 
   return window.confirm(message);

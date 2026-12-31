@@ -1,13 +1,15 @@
 import { beginExportActivity } from './exportActivity';
 import type { ExportFile } from './nativeExport';
-import { decodeDesktopRawForWorker } from './desktopRaw';
 import { BatchProgressEvent, ColorManagementSettings, ConversionSettings, ExportOptions, FilmProfile, HistogramData, InputProfileSpec, LabStyleProfile, SourceMetadata } from '../types';
 import { ImageWorkerClient } from './imageWorkerClient';
-import { computeHighlightDensity, getExtensionFromFormat, getFileExtension, sanitizeFilenameBase } from './imagePipeline';
+import { computeHighlightDensity } from './imagePipeline';
+import { getExtensionFromFormat, getFileExtension, sanitizeFilenameBase } from './fileNames';
 import { usesColorChannelPipeline } from './pipelineIntent';
 import { isRawExtension } from './rawImport';
+import { decodeRaw } from './rawSource';
+import { noticeFlatField } from './flatFieldNotices';
 import { getAutoFrameCrop } from './frameDetection';
-import { isDesktopShell, saveExportBlob, saveToDirectory } from './fileBridge';
+import { saveExportBlob, saveToDirectory } from './fileBridge';
 import { refitTone } from './presetRecipe';
 import type { AutoAnalyzeResult, StartupTone } from '../types';
 
@@ -92,19 +94,17 @@ async function decodeBatchFile(workerClient: ImageWorkerClient, entry: BatchJobE
   const isRaw = isRawExtension(extension);
 
   if (isRaw) {
-    if (!isDesktopShell() || !entry.nativePath) {
-      throw new Error(`RAW files require the desktop app. Missing native path for "${entry.filename}".`);
-    }
-
-    const { decodeRequest } = await decodeDesktopRawForWorker({
+    const { decodeRequest, readAgain, capture, flatField } = await decodeRaw({
       documentId,
       fileName: entry.filename,
       path: entry.nativePath,
+      file: entry.file,
       analysisOnly: true,
       size: entry.size,
     });
 
-    return workerClient.decode(decodeRequest);
+    noticeFlatField(entry.filename, capture, flatField.match);
+    return workerClient.decode(decodeRequest, undefined, readAgain);
   } else {
     if (!entry.file) {
       throw new Error(`Missing file for batch entry "${entry.filename}".`);
@@ -152,12 +152,14 @@ export async function* runBatch(
   try {
     for (const entry of references.slice(1)) {
       if (cancelToken.cancelled) break;
+      const release = await workerClient.reserveRaw(entry.id);
       try {
         await decodeBatchFile(workerClient, entry);
       } catch {
         // A missing file still gets its own normal error and retry below.
       } finally {
         await workerClient.disposeDocument(entry.id, { keepBatchTrace: true }).catch(() => undefined);
+        release();
       }
     }
 
@@ -170,7 +172,10 @@ export async function* runBatch(
       yield { type: 'start', entryId: entry.id };
       yield { type: 'progress', entryId: entry.id, progress: 0.1 };
 
+      // Awake from the first read to the finished file, so it is read once.
+      let release = () => {};
       try {
+        if (entry.kind === 'file') release = await workerClient.reserveRaw(entry.id);
         const documentId = entry.kind === 'open-tab' ? (entry.documentId ?? entry.id) : entry.id;
         let sourceMetadata = entry.sourceMetadata;
 
@@ -341,6 +346,7 @@ export async function* runBatch(
             // Ignore cleanup races.
           }
         }
+        release();
       }
     }
   } finally {

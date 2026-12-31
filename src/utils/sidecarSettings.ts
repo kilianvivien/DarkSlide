@@ -1,5 +1,5 @@
 import { APP_VERSION_LABEL } from '../appVersion';
-import { ConversionAnalysis, SidecarFile } from '../types';
+import { ConversionAnalysis, FlatFieldChoice, SidecarFile } from '../types';
 import { normalizeExportOptions } from './exportOptions';
 
 export function buildSidecarFile(sidecar: Omit<SidecarFile, 'version' | 'generator' | 'createdAt'>): SidecarFile {
@@ -50,6 +50,11 @@ function isValidAnalysis(value: unknown): value is ConversionAnalysis {
       || [analysis.densityBalance?.scaleR, analysis.densityBalance?.scaleG, analysis.densityBalance?.scaleB].every(Number.isFinite));
 }
 
+function isValidFlatField(value: unknown): value is FlatFieldChoice | null {
+  const choice = value as Partial<FlatFieldChoice> | null | undefined;
+  return choice === null || (typeof choice?.id === 'string' && Number.isInteger(choice.revision));
+}
+
 export function parseSidecar(json: string): SidecarFile | null {
   try {
     const parsed = JSON.parse(json);
@@ -58,6 +63,7 @@ export function parseSidecar(json: string): SidecarFile | null {
         ...parsed,
         exportOptions: normalizeExportOptions(parsed.exportOptions),
         analysis: isValidAnalysis(parsed.analysis) ? parsed.analysis : undefined,
+        flatField: isValidFlatField(parsed.flatField) ? parsed.flatField : undefined,
       }
       : null;
   } catch {

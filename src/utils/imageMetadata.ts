@@ -86,9 +86,11 @@ function crc32(data: Uint8Array) {
 }
 
 function createPngTextChunkBytes(key: string, value: string) {
-  const encoder = new TextEncoder();
-  const data = encoder.encode(`${key}\0${value}`);
-  const type = encoder.encode(PNG_TEXT_TYPE);
+  return createPngChunk(PNG_TEXT_TYPE, new TextEncoder().encode(`${key}\0${value}`));
+}
+
+function createPngChunk(name: string, data: Uint8Array) {
+  const type = new TextEncoder().encode(name);
   const chunk = new Uint8Array(4 + type.length + data.length + 4);
 
   writeUint32(chunk, 0, data.length);
@@ -290,11 +292,16 @@ export function extractExifMetadata(buffer: ArrayBuffer): ExifMetadata | undefin
   }
 }
 
-export async function injectExifIntoJpeg(blob: Blob, sourceExif?: ExifMetadata): Promise<Blob> {
+export async function injectExifIntoJpeg(blob: Blob, sourceExif?: ExifMetadata, ppi: number | null = null): Promise<Blob> {
   const exifData: Record<string, Record<number, unknown>> = {
     '0th': {
       [piexif.ImageIFD.Orientation]: 1,
       [piexif.ImageIFD.Software]: DARKSLIDE_SOFTWARE_TAG,
+      ...(ppi === null ? {} : {
+        [piexif.ImageIFD.XResolution]: [ppi, 1],
+        [piexif.ImageIFD.YResolution]: [ppi, 1],
+        [piexif.ImageIFD.ResolutionUnit]: 2,
+      }),
     },
     Exif: {},
   };
@@ -350,6 +357,38 @@ export async function injectPngTextChunk(blob: Blob, key: string, value: string)
   return new Blob([result], { type: 'image/png' });
 }
 
+/** Says how large the picture prints: in the JFIF header of a JPEG or the `pHYs` chunk of a PNG. */
+export async function setPrintResolution(blob: Blob, format: ExportOptions['format'], ppi: number): Promise<Blob> {
+  const bytes = await readBlobBytes(blob);
+  if (format === 'image/jpeg' && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    const hasHeader = bytes[2] === 0xff && bytes[3] === 0xe0 && bytesToAscii(bytes.subarray(6, 10)) === 'JFIF';
+    const header = hasHeader
+      ? bytes.slice(2, 4 + readUint16(bytes, 4))
+      : new Uint8Array([0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0]);
+    // Per inch, across and down.
+    header.set([1, ppi >> 8, ppi & 0xff, ppi >> 8, ppi & 0xff], 11);
+    return new Blob([bytes.slice(0, 2), header, bytes.slice(hasHeader ? 2 + header.length : 2)], { type: format });
+  }
+  if (format === 'image/png' && PNG_SIGNATURE.every((byte, index) => bytes[index] === byte)) {
+    const data = new Uint8Array(9);
+    const perMetre = Math.round(ppi / 0.0254);
+    writeUint32(data, 0, perMetre);
+    writeUint32(data, 4, perMetre);
+    data[8] = 1;
+    // Right after the first chunk, and instead of one that is there.
+    const parts: Uint8Array<ArrayBuffer>[] = [];
+    let offset = PNG_SIGNATURE.length;
+    while (offset + 12 <= bytes.length) {
+      const end = offset + 12 + readUint32(bytes, offset);
+      if (bytesToAscii(bytes.subarray(offset + 4, offset + 8)) !== 'pHYs') parts.push(bytes.slice(offset, end));
+      if (parts.length === 1) parts.push(createPngChunk('pHYs', data));
+      offset = end;
+    }
+    return new Blob([PNG_SIGNATURE, ...parts], { type: format });
+  }
+  return blob;
+}
+
 // Large enough for any header a browser or DarkSlide writes.
 const HEAD_BYTES = 1024 * 1024;
 
@@ -382,6 +421,8 @@ export async function finalizeExportBlob<T extends { blob: Blob; profileEmbedded
   result: T,
   options: ExportOptions,
   sourceExif?: ExifMetadata,
+  /** Pixels per inch, for a file that is made to be printed at a certain size. */
+  ppi: number | null = null,
 ): Promise<T> {
   const { head, pixels } = await splitAtPixels(result.blob, options.format);
   let blob = head;
@@ -389,7 +430,7 @@ export async function finalizeExportBlob<T extends { blob: Blob; profileEmbedded
   if (options.embedMetadata) {
     try {
       if (options.format === 'image/jpeg') {
-        blob = await injectExifIntoJpeg(blob, sourceExif);
+        blob = await injectExifIntoJpeg(blob, sourceExif, ppi);
       } else if (options.format === 'image/png') {
         blob = await injectPngTextChunk(blob, 'Software', DARKSLIDE_SOFTWARE_TAG);
       }
@@ -411,6 +452,8 @@ export async function finalizeExportBlob<T extends { blob: Blob; profileEmbedded
       getColorProfileDescription(options.outputProfileId),
     );
   }
+
+  if (ppi !== null) blob = await setPrintResolution(blob, options.format, ppi);
 
   return {
     ...result,

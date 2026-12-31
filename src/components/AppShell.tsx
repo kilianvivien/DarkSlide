@@ -1,3 +1,4 @@
+import type { LevelProposal } from '../utils/autoLevel';
 import React, { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -25,7 +26,7 @@ import { RecentFilesList } from './RecentFilesList';
 import type { SavedSession } from '../utils/sessionStore';
 import { ErrorBoundary } from './ErrorBoundary';
 import { ToastHost } from './ToastHost';
-import { DEFAULT_COLOR_MANAGEMENT } from '../constants';
+import { BROWSER_FILE_TYPES, DEFAULT_COLOR_MANAGEMENT } from '../constants';
 
 const SettingsModal = lazy(() => import('./SettingsModal').then((module) => ({ default: module.SettingsModal })));
 const BatchModal = lazy(() => import('./BatchModal').then((module) => ({ default: module.BatchModal })));
@@ -40,6 +41,7 @@ import {
   ConversionSettings,
   CropTab,
   DocumentTab,
+  FlatFieldChoice,
   FilmProfile,
   LabStyleProfile,
   LightSourceProfile,
@@ -58,7 +60,8 @@ import { computePanTranslate, PanGeometry, WheelZoomOptions } from '../hooks/use
 import { ToolRail } from './ToolRail';
 import { InspectorHeader } from './InspectorHeader';
 import { CanvasToolbar } from './CanvasToolbar';
-import { rotateCropClockwise } from '../utils/imagePipeline';
+import { withShownFormat } from '../utils/cropFormats';
+import { rotateCropClockwise } from '../utils/cropGeometry';
 import { Filmstrip } from './Filmstrip';
 import { FilmStripArt } from './FilmStripArt';
 import { ContactSheetPane } from './ContactSheetPane';
@@ -67,6 +70,8 @@ import { ContactSheetController } from '../hooks/useContactSheet';
 import { ActivityCard } from './ActivityCard';
 import { FailedFrame, FrameExportProgress } from './ExportFramesControl';
 import { ImportOverlay } from './ImportOverlay';
+import { ImportQueueBar } from './ImportQueueBar';
+import type { ImportQueue } from '../hooks/useImportQueue';
 import { FilmstripThumbnail } from '../utils/filmstripThumbnails';
 import { PRIMARY_BUTTON } from './ui';
 
@@ -87,6 +92,7 @@ const NOTICE_MOTION = {
 const TOOLS_NEEDING_A_FRAME: EditorTool[] = ['adjust', 'curves', 'crop', 'dust', 'export', 'contact'];
 
 type AppShellProps = {
+  importQueue: ImportQueue;
   usesNativeFileDialogs: boolean;
   fileInputRef: React.RefObject<HTMLInputElement | null>;
   displayCanvasRef: React.RefObject<HTMLCanvasElement | null>;
@@ -155,6 +161,7 @@ type AppShellProps = {
   contactSheet: ContactSheetController;
   filmstripCollapsed: boolean;
   onToggleFilmstrip: () => void;
+  onForgetEdits: () => Promise<void>;
   customPresetCount: number;
   presetFolderCount: number;
   quickExportPresets: QuickExportPreset[];
@@ -175,7 +182,7 @@ type AppShellProps = {
   onSetIsPanDragging: React.Dispatch<React.SetStateAction<boolean>>;
   onSetIsDragActive: React.Dispatch<React.SetStateAction<boolean>>;
   onSetComparisonMode: React.Dispatch<React.SetStateAction<'processed' | 'original'>>;
-  onSetIsCropOverlayVisible: React.Dispatch<React.SetStateAction<boolean>>;
+  onToggleCropOverlay: () => void;
   onSetShowSettingsModal: React.Dispatch<React.SetStateAction<boolean>>;
   onSetShowBatchModal: React.Dispatch<React.SetStateAction<boolean>>;
   onSetSuggestionNotice: React.Dispatch<React.SetStateAction<SuggestionNoticeState | null>>;
@@ -240,6 +247,11 @@ type AppShellProps = {
   onSidebarScrollTopChange: (scrollTop: number) => void;
   onCropTabChange: (tab: CropTab) => void;
   onRedetectFrame: () => void;
+  levelProposal: LevelProposal | null;
+  isFindingLevel: boolean;
+  onFindLevel: () => void;
+  onApplyLevel: () => void;
+  onDismissLevel: () => void;
   onCropDone: () => void;
   onResetCrop: () => void;
   onDetectDust: () => void;
@@ -251,6 +263,7 @@ type AppShellProps = {
   onSetActivePointPicker: (mode: PointPickerMode | null) => void;
   onOpenSettingsModal: () => void;
   onLightSourceChange: (lightSourceId: string | null) => void;
+  onFlatFieldChange: (documentId: string, choice: FlatFieldChoice | null) => void;
   onLabStyleChange: (labStyleId: string | null) => void;
   onAutoAdjust: () => void;
   onAutoWhiteBalance: () => void;
@@ -328,6 +341,7 @@ export function AppShell({
   documentState,
   activeTab,
   tabs,
+  importQueue,
   activeTabId,
   canUndo,
   canRedo,
@@ -386,6 +400,7 @@ export function AppShell({
   contactSheet,
   filmstripCollapsed,
   onToggleFilmstrip,
+  onForgetEdits,
   customPresetCount,
   presetFolderCount,
   quickExportPresets,
@@ -406,7 +421,7 @@ export function AppShell({
   onSetIsPanDragging,
   onSetIsDragActive,
   onSetComparisonMode,
-  onSetIsCropOverlayVisible,
+  onToggleCropOverlay,
   onSetShowSettingsModal,
   onSetShowBatchModal,
   onSetSuggestionNotice,
@@ -471,6 +486,11 @@ export function AppShell({
   onSidebarScrollTopChange,
   onCropTabChange,
   onRedetectFrame,
+  levelProposal,
+  isFindingLevel,
+  onFindLevel,
+  onApplyLevel,
+  onDismissLevel,
   onCropDone,
   onResetCrop,
   onDetectDust,
@@ -482,6 +502,7 @@ export function AppShell({
   onSetActivePointPicker,
   onOpenSettingsModal,
   onLightSourceChange,
+  onFlatFieldChange,
   onLabStyleChange,
   onAutoAdjust,
   onAutoWhiteBalance,
@@ -582,6 +603,9 @@ export function AppShell({
     };
   }, [fitScale, logicalPreviewSize.height, logicalPreviewSize.width, panGeometryRef, viewportRef]);
 
+  const overlayCrop = useMemo(() => levelProposal?.crop ?? (documentState && withShownFormat(
+    documentState.settings.crop, documentState.cropSource, cropImageSize.width, cropImageSize.height, cropTab,
+  )), [cropImageSize.height, cropImageSize.width, cropTab, documentState, levelProposal]);
   const panTransformStyle = useMemo(() => {
     const viewportWidth = viewportRef.current?.clientWidth ?? 1;
     const viewportHeight = viewportRef.current?.clientHeight ?? 1;
@@ -723,6 +747,11 @@ export function AppShell({
                     cropTab={cropTab}
                     onCropTabChange={onCropTabChange}
                     onRedetectFrame={onRedetectFrame}
+                    levelProposal={levelProposal}
+                    isFindingLevel={isFindingLevel}
+                    onFindLevel={onFindLevel}
+                    onApplyLevel={onApplyLevel}
+                    onDismissLevel={onDismissLevel}
                     onCropDone={onCropDone}
                     onResetCrop={onResetCrop}
                     onDustRemovalChange={onDustRemovalChange}
@@ -734,6 +763,8 @@ export function AppShell({
                     activePointPicker={activePointPicker}
                     onSetPointPicker={onSetActivePointPicker}
                     onLightSourceChange={onLightSourceChange}
+                    flatField={documentState?.flatField}
+                    onFlatFieldChange={(choice) => { if (documentState) onFlatFieldChange(documentState.id, choice); }}
                     onLabStyleChange={onLabStyleChange}
                     onAutoAdjust={onAutoAdjust}
                     onAutoWhiteBalance={onAutoWhiteBalance}
@@ -853,7 +884,7 @@ export function AppShell({
                     multiple
                     ref={fileInputRef}
                     onChange={(event) => { void onFileChange(event); }}
-                    accept="image/png,image/jpeg,image/webp,image/tiff,.tif,.tiff"
+                    accept={BROWSER_FILE_TYPES}
                     className="hidden"
                   />
                   <input
@@ -902,7 +933,7 @@ export function AppShell({
                     <div className="flex flex-col items-center gap-3 text-center">
                       <Upload size={34} className="drop-hint text-accent-300" />
                       <p className="text-base font-semibold text-zinc-100">Drop files to import</p>
-                      <p className="text-xs text-zinc-400">TIFF, JPEG, PNG, WebP, or desktop RAW files</p>
+                      <p className="text-xs text-zinc-400">TIFF, JPEG, PNG, WebP, or RAW files</p>
                     </div>
                   </motion.div>
                 )}
@@ -920,7 +951,7 @@ export function AppShell({
                       <FilmStripArt />
                     </div>
                     <h2 className="mb-3 text-2xl font-semibold tracking-tight text-zinc-200">Drop your negatives here</h2>
-                    <p className="mb-8 text-sm text-balance leading-relaxed text-zinc-500">Import TIFF, JPEG, or PNG scans, plus RAW files in the desktop app.</p>
+                    <p className="mb-8 text-sm text-balance leading-relaxed text-zinc-500">Import TIFF, JPEG, or PNG scans, or RAW files from your camera.</p>
                     <div className="flex items-center gap-2.5">
                       <button
                         onClick={() => void onOpenImage()}
@@ -1043,10 +1074,10 @@ export function AppShell({
                           )}
                           {isCropOverlayVisible && comparisonMode === 'processed' && (
                             <CropOverlay
-                              crop={documentState.settings.crop}
+                              crop={overlayCrop ?? documentState.settings.crop}
                               imageWidth={cropImageSize.width}
                               imageHeight={cropImageSize.height}
-                              levelAngle={documentState.settings.levelAngle}
+                              levelAngle={(levelProposal ?? documentState.settings).levelAngle}
                               straightenActive={straightenActive}
                               displayScale={effectiveZoom}
                               onLevelAngleChange={onLevelAngleChange}
@@ -1087,9 +1118,9 @@ export function AppShell({
                       onSetComparisonMode={(mode) => onSetComparisonMode(mode)}
                       onRotateClockwise={() => onSettingsChange({
                         rotation: (documentState.settings.rotation + 90) % 360,
-                        crop: rotateCropClockwise(documentState.settings.crop),
+                        crop: rotateCropClockwise((levelProposal ?? documentState.settings).crop),
                       })}
-                      onToggleCrop={() => onSetIsCropOverlayVisible((current) => !current)}
+                      onToggleCrop={onToggleCropOverlay}
                       onZoomToFit={zoomToFit}
                       onZoomTo100={zoomTo100}
                       onZoomIn={zoomIn}
@@ -1119,7 +1150,7 @@ export function AppShell({
 
               {showContactSheetPreview && (
                 <div className="absolute inset-0 z-30 flex items-center justify-center bg-zinc-950 px-8 pb-6 pt-8">
-                  <ContactSheetPreview cells={contactSheetCells} layout={contactSheet.layout} />
+                  <ContactSheetPreview cells={contactSheetCells} layout={contactSheet.layout} pages={contactSheet.pages} />
                 </div>
               )}
 
@@ -1176,16 +1207,30 @@ export function AppShell({
                     >
                       <ImageIcon size={16} className="shrink-0 text-accent-400" />
                       <span className="min-w-0 flex-1 leading-snug">{suggestionNotice.message}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          suggestionNotice.onAction();
-                          onSetSuggestionNotice(null);
-                        }}
-                        className={`${PRIMARY_BUTTON} shrink-0 rounded-md px-2.5 py-1 text-xs`}
-                      >
-                        {suggestionNotice.actionLabel}
-                      </button>
+                      <div className="flex shrink-0 flex-col gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            suggestionNotice.onAction();
+                            onSetSuggestionNotice(null);
+                          }}
+                          className={`${PRIMARY_BUTTON} rounded-md px-2.5 py-1 text-xs`}
+                        >
+                          {suggestionNotice.actionLabel}
+                        </button>
+                        {suggestionNotice.rollAction && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              suggestionNotice.rollAction?.onAction();
+                              onSetSuggestionNotice(null);
+                            }}
+                            className="rounded-md border border-zinc-600 px-2.5 py-1 text-xs text-zinc-200 transition-colors hover:border-zinc-400 hover:text-white"
+                          >
+                            {suggestionNotice.rollAction.label}
+                          </button>
+                        )}
+                      </div>
                       <button
                         type="button"
                         onClick={() => onSetSuggestionNotice(null)}
@@ -1201,6 +1246,8 @@ export function AppShell({
               </div>
             </div>
           </ErrorBoundary>
+
+          <ImportQueueBar queue={importQueue} />
 
           {tabs.length > 0 && (
             <ErrorBoundary>
@@ -1292,6 +1339,7 @@ export function AppShell({
           contactSheetOutputPath={contactSheetOutputPath}
           onChooseContactSheetOutputPath={() => { void onChooseContactSheetOutputPath(); }}
           onUseDownloadsForContactSheet={onUseDownloadsForContactSheet}
+          onForgetEdits={onForgetEdits}
           customPresetCount={customPresetCount}
           presetFolderCount={presetFolderCount}
           onExportPresetBackup={() => onExportPresetBackup()}

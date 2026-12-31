@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { analyzeColorBalance, analyzeExposure, analyzeMonochromeSuggestion, autoAnalyze, neutralWhiteBalance } from './autoAnalysis';
 import type { HistogramData } from '../types';
-import { createLinearGainApplier, resolveWhiteBalanceGains } from './whiteBalance';
+import { createDefaultSettings } from '../constants';
+import { processFloatRaster } from './imagePipeline';
 
 function createHistogramData(): HistogramData {
   return {
@@ -54,11 +55,10 @@ describe('autoAnalysis', () => {
   it('uses the manual slider units to neutralize both warm/cool and green/magenta casts', () => {
     for (const sample of [{ r: 118, g: 122, b: 148 }, { r: 148, g: 154, b: 118 }]) {
       const wb = neutralWhiteBalance(sample);
-      const gains = resolveWhiteBalanceGains(wb.temperature, wb.tint);
-      const applyGains = createLinearGainApplier('srgb');
-      const corrected = applyGains(sample.r / 255, sample.g / 255, sample.b / 255, gains).map((value) => value * 255);
+      const corrected = new Float32Array([sample.r / 255, sample.g / 255, sample.b / 255]);
+      processFloatRaster({ width: 1, height: 1, data: corrected }, { settings: createDefaultSettings({ ...wb, contrast: 0, blackPoint: 0, whitePoint: 255, highlightProtection: 0 }), isColor: true, comparisonMode: 'processed', filmType: 'slide' });
       // Slider steps are integers, so the residual cast stays within a level.
-      expect(Math.max(...corrected) - Math.min(...corrected)).toBeLessThan(1.5);
+      expect((Math.max(...corrected) - Math.min(...corrected)) * 255).toBeLessThan(1.5);
       expect(analyzeColorBalance(createImageData(80, 80, () => [sample.r, sample.g, sample.b])))
         .toEqual(wb);
     }

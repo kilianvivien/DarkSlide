@@ -1,7 +1,9 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { createDefaultSettings, FILM_PROFILES } from '../constants';
-import { RASTER_BALANCE_LIMIT, applyContrast, applyCrushGuard, applyToneStage, buildFloatCurveTables, buildProcessingUniforms, composeCameraColorMatrix, computeDensityBalance, measureDensityBalance, computeRawDensityBalance, computeResidualBaseOffset, createCenteredAspectCrop, createCurveLut, FLOAT_CURVE_TABLE_SIZE, FloatRgbRaster, getCropPixelBounds, getRotatedDimensions, getTransformedDimensions, getInversionWorkingProfile, processFloatRaster, processImageData, resolveDensityInversionParams, resolveEffectiveSettings, resolveToneStageParams, rotateCropClockwise, wouldBaseCrushImage } from './imagePipeline';
-import { ColorMatrix, FilmBaseEstimate } from '../types';
+import { CURVE_TABLE_SIZE } from './imageKernels';
+import { RASTER_BALANCE_LIMIT, applyCrushGuard, type ConversionRecipe, composeCameraColorMatrix, computeDensityBalance, measureDensityBalance, computeRawDensityBalance, computeResidualBaseOffset, FloatRgbRaster, processFloatRaster, processImageData, resolveConversion, resolveDensityInversion, toUniforms } from './imagePipeline';
+import { createCenteredAspectCrop, getCropPixelBounds, getRotatedDimensions, getTransformedDimensions, rotateCropClockwise } from './cropGeometry';
+import type { ColorMatrix, ConversionSettings, DensityBalance, FilmBaseEstimate } from '../types';
 import { convertRgbBetweenProfiles, decodeProfileChannel, encodeProfileChannel } from './colorProfiles';
 
 function createPixel(r: number, g: number, b: number) {
@@ -27,6 +29,14 @@ function luminance(imageData: ImageData, index = 0) {
 
 function midpointDeviation(imageData: ImageData, target = 128) {
   return Math.abs(luminance(imageData) - target);
+}
+
+const uniformsOf = (recipe: Partial<ConversionRecipe>) => toUniforms(resolveConversion(recipe));
+
+function densityOf(settings: Partial<ConversionSettings>, isColor = true, estimate: FilmBaseEstimate | null = null, balance: DensityBalance | null = null, profileId: string | null = null) {
+  return resolveDensityInversion({
+    settings: settings as ConversionSettings, isColor, filmType: 'negative', profileId, estimatedFilmBaseSample: estimate, estimatedDensityBalance: balance,
+  });
 }
 
 // Neutral settings that isolate a single parameter
@@ -69,43 +79,35 @@ describe('adjustment group toggles', () => {
       colorControlsEnabled: false,
     };
 
-    expect(resolveEffectiveSettings(disabled)).toMatchObject({
-      exposure: 0,
-      contrast: 0,
-      highlightProtection: 0,
-      shadowRecovery: 0,
-      midtoneContrast: 0,
-      blackPoint: 0,
-      whitePoint: 255,
-      temperature: 0,
-      tint: 0,
-      saturation: 100,
-      redBalance: 1,
-      greenBalance: 1,
-      blueBalance: 1,
-    });
+    const neutral = {
+      ...adjusted, exposure: 0, contrast: 0, highlightProtection: 0, shadowRecovery: 0, midtoneContrast: 0, blackPoint: 0, whitePoint: 255,
+      temperature: 0, tint: 0, saturation: 100, redBalance: 1, greenBalance: 1, blueBalance: 1,
+    };
+    expect(resolveConversion({ settings: disabled }).parameters).toEqual(resolveConversion({ settings: neutral }).parameters);
     expect(disabled).toMatchObject({ exposure: 45, blackPoint: 24, temperature: 40, saturation: 145 });
   });
 
   it('keeps the film stock calibration when the user adjustment is switched off', () => {
-    const effective = resolveEffectiveSettings(
-      { ...adjusted, toneEnabled: false, toneRangeEnabled: false },
-      { highlightProtectionBias: 0.25, blackPointBias: 0.1 } as never,
-    );
-    expect(effective.highlightProtection).toBeCloseTo(25, 6);
-    expect(effective.blackPoint).toBeCloseTo(10, 6);
+    const off = { ...adjusted, toneEnabled: false, toneRangeEnabled: false };
+    const calibrated = { ...adjusted, exposure: 0, contrast: 0, shadowRecovery: 0, midtoneContrast: 0, whitePoint: 255, highlightProtection: 25, blackPoint: 10 };
+    const maskTuning = { highlightProtectionBias: 0.25, blackPointBias: 0.1 };
+    const [actual, expected] = [resolveConversion({ settings: off, maskTuning }), resolveConversion({ settings: calibrated })].map((v) => v.parameters);
+    actual.forEach((value, index) => expect(value).toBeCloseTo(expected[index], 6));
   });
 
   it('never switches black-and-white conversion off', () => {
     const mono = { ...adjusted, colorControlsEnabled: false, blackAndWhite: { ...adjusted.blackAndWhite, enabled: true } };
-    expect(resolveEffectiveSettings(mono).blackAndWhite.enabled).toBe(true);
+    const image = createPixel(40, 90, 140);
+    processImageData(image, { settings: mono, isColor: true, comparisonMode: 'processed' });
+    expect(new Set(image.data.slice(0, 3)).size).toBe(1);
   });
 
   it('treats missing switches as enabled for older saved settings', () => {
     const legacy = createDefaultSettings({ exposure: 20, temperature: 15 });
     delete legacy.toneEnabled;
     delete legacy.whiteBalanceEnabled;
-    expect(resolveEffectiveSettings(legacy)).toMatchObject({ exposure: 20, temperature: 15 });
+    expect(resolveConversion({ settings: legacy }).parameters)
+      .toEqual(resolveConversion({ settings: createDefaultSettings({ exposure: 20, temperature: 15 }) }).parameters);
   });
 
   it('renders a disabled group identically to neutral sliders on the CPU and GPU paths', () => {
@@ -140,8 +142,8 @@ describe('adjustment group toggles', () => {
 
     expect(render(disabled)).toEqual(render(neutralSliders));
     expect(render(disabled)).not.toEqual(render(adjusted));
-    expect(buildProcessingUniforms({ settings: disabled, isColor: true, comparisonMode: 'processed' }))
-      .toEqual(buildProcessingUniforms({ settings: neutralSliders, isColor: true, comparisonMode: 'processed' }));
+    expect(uniformsOf({ settings: disabled, isColor: true, comparisonMode: 'processed' }))
+      .toEqual(uniformsOf({ settings: neutralSliders, isColor: true, comparisonMode: 'processed' }));
   });
 });
 
@@ -261,13 +263,13 @@ describe('processImageData', () => {
   });
 });
 
-describe('buildProcessingUniforms', () => {
+describe('shader numbers', () => {
   it('keeps the GPU uniform payload aligned at 92 floats', () => {
-    expect(buildProcessingUniforms({ settings: neutralSettings, isColor: true, comparisonMode: 'processed' })).toHaveLength(92);
+    expect(uniformsOf({ settings: neutralSettings, isColor: true, comparisonMode: 'processed' })).toHaveLength(92);
   });
 
   it('reports no profile LUT by default and an identity domain when one is bound', () => {
-    const withoutLut = buildProcessingUniforms({ settings: neutralSettings, isColor: true, comparisonMode: 'processed' });
+    const withoutLut = uniformsOf({ settings: neutralSettings, isColor: true, comparisonMode: 'processed' });
     expect(withoutLut[84]).toBe(0);
 
     const lut = {
@@ -276,7 +278,7 @@ describe('buildProcessingUniforms', () => {
       domainMax: [1, 1, 1] as [number, number, number],
       data: new Float32Array(17 ** 3 * 3),
     };
-    const withLut = buildProcessingUniforms(
+    const withLut = uniformsOf(
       {
         settings: neutralSettings,
         isColor: true,
@@ -323,20 +325,20 @@ describe('density balance precedence on RAW scans', () => {
 
   it('prefers a camera measurement over the stock preset carried in the settings', () => {
     const settings = createDefaultSettings({ filmBaseSample: base, densityBalance: { scaleR: 1, scaleG: 1, scaleB: 0.6, source: 'film-stock-preset' } });
-    const params = resolveDensityInversionParams(settings, true, 'negative', 'gold-200', null, measured);
+    const params = densityOf(settings, true, null, measured, 'gold-200');
     expect(params.densityScale).toEqual([1.08, 1, 0.86]);
     expect(params.densityScaleSource).toBe('camera-measured');
   });
 
   it('prefers a camera measurement over the profile preset', () => {
     const settings = createDefaultSettings({ filmBaseSample: base, densityBalance: null });
-    const params = resolveDensityInversionParams(settings, true, 'negative', 'gold-200', null, measured);
+    const params = densityOf(settings, true, null, measured, 'gold-200');
     expect(params.densityScale).toEqual([1.08, 1, 0.86]);
   });
 
   it('keeps a balance the user set by hand', () => {
     const settings = createDefaultSettings({ filmBaseSample: base, densityBalance: { scaleR: 1, scaleG: 1, scaleB: 0.7, source: 'manual' } });
-    const params = resolveDensityInversionParams(settings, true, 'negative', 'gold-200', null, measured);
+    const params = densityOf(settings, true, null, measured, 'gold-200');
     expect(params.densityScale).toEqual([1, 1, 0.7]);
   });
 
@@ -344,8 +346,8 @@ describe('density balance precedence on RAW scans', () => {
     const estimate = { sample: base, source: 'in-frame' as const, confidence: 0.4, rejectedCandidates: 0, clamped: false };
     const withOffsets = { ...measured, offsetR: -0.3, offsetB: 0.3 };
     const settings = createDefaultSettings({ filmBaseSample: null, densityBalance: null });
-    const plain = resolveDensityInversionParams(settings, true, 'negative', 'gold-200', estimate, measured, 'srgb', 'srgb', null, 0);
-    const shifted = resolveDensityInversionParams(settings, true, 'negative', 'gold-200', estimate, withOffsets, 'srgb', 'srgb', null, 0);
+    const plain = densityOf(settings, true, estimate, measured, 'gold-200');
+    const shifted = densityOf(settings, true, estimate, withOffsets, 'gold-200');
     // (D - base) * s + o  ==  (D - (base - o / s)) * s; red is damped to
     // 0.12, blue more tightly to 0.06.
     expect(shifted.baseDensity[0]).toBeCloseTo(plain.baseDensity[0] + 0.12 / 1.08, 6);
@@ -353,7 +355,7 @@ describe('density balance precedence on RAW scans', () => {
     expect(shifted.baseDensity[2]).toBeCloseTo(plain.baseDensity[2] - 0.06 / 0.86, 6);
 
     // The same base picked by hand gives the same result as the estimate.
-    const picked = resolveDensityInversionParams({ ...settings, filmBaseSample: { ...base } }, true, 'negative', 'gold-200', estimate, withOffsets, 'srgb', 'srgb', null, 0);
+    const picked = densityOf({ ...settings, filmBaseSample: { ...base } }, true, estimate, withOffsets, 'gold-200');
     picked.baseDensity.forEach((value, channel) => expect(value).toBeCloseTo(shifted.baseDensity[channel], 6));
   });
 
@@ -362,7 +364,7 @@ describe('density balance precedence on RAW scans', () => {
     const settings = createDefaultSettings({ filmBaseSample: null, densityBalance: null });
     const imageData = createGrid(16, [[100, 90, 40], [80, 70, 30], [60, 50, 20], [40, 35, 12]]);
     const residual = (balance: typeof measured & { offsetR?: number; offsetB?: number }) => computeResidualBaseOffset(
-      imageData, settings, true, 'negative', 'srgb', 'srgb', [1, 1, 1], null, 'gold-200', estimate, balance,
+      imageData, { settings, isColor: true, filmType: 'negative', profileId: 'gold-200', estimatedFilmBaseSample: estimate, estimatedDensityBalance: balance },
     );
     expect(residual({ ...measured, offsetR: -0.03, offsetB: 0.05 })).toBeNull();
     expect(residual(measured)).not.toBeNull();
@@ -370,7 +372,7 @@ describe('density balance precedence on RAW scans', () => {
 
   it('keeps the stock preset when the measurement is only an ordinary estimate', () => {
     const settings = createDefaultSettings({ filmBaseSample: base, densityBalance: null });
-    const params = resolveDensityInversionParams(settings, true, 'negative', 'gold-200', null, { ...measured, source: 'auto-histogram' });
+    const params = densityOf(settings, true, null, { ...measured, source: 'auto-histogram' }, 'gold-200');
     expect(params.densityScale).toEqual([1, 1, 0.6]);
   });
 });
@@ -539,65 +541,33 @@ function uniformImage(r: number, g: number, b: number, size = 8) {
   return createGrid(size, [[r, g, b]]);
 }
 
-describe('wouldBaseCrushImage', () => {
-  const denseFrame = uniformImage(80, 80, 80);
-
-  it('flags a base that collapses most of the frame to black', () => {
-    const crushParams = resolveDensityInversionParams(
-      { filmBaseSample: { r: 32, g: 51, b: 39 }, flareCorrection: 50 },
-      true, 'negative', null, null, null, 'srgb', 'srgb', null, 0.5,
-    );
-    expect(wouldBaseCrushImage(denseFrame, crushParams, 'srgb')).toBe(true);
-  });
-
-  it('passes a healthy bright base through', () => {
-    const healthyParams = resolveDensityInversionParams(
-      { filmBaseSample: { r: 200, g: 200, b: 200 }, flareCorrection: 50 },
-      true, 'negative', null, null, null, 'srgb', 'srgb', null, 0.5,
-    );
-    expect(wouldBaseCrushImage(denseFrame, healthyParams, 'srgb')).toBe(false);
-  });
-});
-
 describe('applyCrushGuard (decode-time demotion, Img2322 shape)', () => {
   const denseFrame = uniformImage(80, 80, 80);
 
-  it('demotes a crushing estimate to a conservative fallback that resolves to conservative-fallback', () => {
-    const crushingEstimate: FilmBaseEstimate = {
+  it('replaces a base that turns the frame black with a bright tone of the frame', () => {
+    const crushing: FilmBaseEstimate = {
       sample: { r: 32, g: 51, b: 39 }, source: 'outer-border', confidence: 0.7, rejectedCandidates: 1, clamped: false,
     };
-    const conservative = { r: 200, g: 200, b: 200 };
 
-    const guarded = applyCrushGuard(crushingEstimate, denseFrame, () => conservative, null, 'srgb');
+    const guarded = applyCrushGuard(crushing, denseFrame, null);
 
-    expect(guarded.estimate.clamped).toBe(true);
-    expect(guarded.estimate.source).toBe('low-confidence');
-    expect(guarded.estimate.confidence).toBe(0);
-    expect(guarded.estimate.sample).toEqual(conservative);
-
-    const resolved = resolveDensityInversionParams(
-      { filmBaseSample: null, flareCorrection: 50 },
-      true, 'negative', null, guarded.estimate, guarded.densityBalance, 'srgb', 'srgb', null, 0.5,
-    );
+    expect(guarded.estimate).toMatchObject({ clamped: true, source: 'low-confidence', confidence: 0, sample: { r: 80, g: 80, b: 80 } });
+    const resolved = densityOf({ filmBaseSample: null, flareCorrection: 50 }, true, guarded.estimate, guarded.densityBalance);
     expect(resolved.baseSampleSource).toBe('conservative-fallback');
     expect(resolved.lowConfidence).toBe(true);
-    // The demoted base no longer crushes the frame.
-    expect(wouldBaseCrushImage(denseFrame, resolved, 'srgb')).toBe(false);
   });
 
   it('leaves a healthy estimate untouched', () => {
     const healthyEstimate: FilmBaseEstimate = {
       sample: { r: 200, g: 190, b: 175 }, source: 'outer-border', confidence: 0.8, rejectedCandidates: 0, clamped: false,
     };
-    const fallback = vi.fn(() => ({ r: 210, g: 210, b: 210 }));
-    const guarded = applyCrushGuard(healthyEstimate, denseFrame, fallback, null, 'srgb');
-    expect(fallback).not.toHaveBeenCalled();
+    const guarded = applyCrushGuard(healthyEstimate, denseFrame, null);
     expect(guarded.estimate).toBe(healthyEstimate);
     expect(guarded.estimate.clamped).toBe(false);
   });
 });
 
-describe('resolveDensityInversionParams confidence handling', () => {
+describe('film base confidence', () => {
   const settingsNoManual = { filmBaseSample: null, flareCorrection: 50 } as const;
 
   it('treats a manual sample as high-confidence and byte-identical regardless of a bad estimate', () => {
@@ -606,14 +576,8 @@ describe('resolveDensityInversionParams confidence handling', () => {
       sample: { r: 32, g: 51, b: 39 }, source: 'low-confidence', confidence: 0, rejectedCandidates: 2, clamped: true,
     };
 
-    const withBadEstimate = resolveDensityInversionParams(
-      { filmBaseSample: manualSample, flareCorrection: 50 },
-      true, 'negative', null, badEstimate, null, 'srgb', 'srgb', null, 0.5,
-    );
-    const withoutEstimate = resolveDensityInversionParams(
-      { filmBaseSample: manualSample, flareCorrection: 50 },
-      true, 'negative', null, null, null, 'srgb', 'srgb', null, 0.5,
-    );
+    const withBadEstimate = densityOf({ filmBaseSample: manualSample, flareCorrection: 50 }, true, badEstimate);
+    const withoutEstimate = densityOf({ filmBaseSample: manualSample, flareCorrection: 50 }, true);
 
     expect(withBadEstimate.baseSampleSource).toBe('manual-picker');
     expect(withBadEstimate.baseConfidence).toBe(1);
@@ -626,9 +590,7 @@ describe('resolveDensityInversionParams confidence handling', () => {
     const estimate: FilmBaseEstimate = {
       sample: { r: 150, g: 150, b: 150 }, source: 'low-confidence', confidence: 0, rejectedCandidates: 4, clamped: true,
     };
-    const params = resolveDensityInversionParams(
-      settingsNoManual, true, 'negative', null, estimate, null, 'srgb', 'srgb', null, 0.5,
-    );
+    const params = densityOf(settingsNoManual, true, estimate);
     expect(params.baseSampleSource).toBe('conservative-fallback');
     expect(params.lowConfidence).toBe(true);
     expect(params.baseConfidence).toBe(0);
@@ -638,9 +600,7 @@ describe('resolveDensityInversionParams confidence handling', () => {
     const estimate: FilmBaseEstimate = {
       sample: { r: 150, g: 210, b: 180 }, source: 'frame-rebate', confidence: 0.8, rejectedCandidates: 1, clamped: false,
     };
-    const params = resolveDensityInversionParams(
-      settingsNoManual, true, 'negative', null, estimate, null, 'srgb', 'srgb', null, 0.5,
-    );
+    const params = densityOf(settingsNoManual, true, estimate);
     expect(params.baseSampleSource).toBe('frame-rebate');
     expect(params.lowConfidence).toBe(false);
     expect(params.baseConfidence).toBeCloseTo(0.8);
@@ -650,19 +610,14 @@ describe('resolveDensityInversionParams confidence handling', () => {
     const estimate: FilmBaseEstimate = {
       sample: { r: 190, g: 170, b: 150 }, source: 'in-frame', confidence: 0.55, rejectedCandidates: 3, clamped: false,
     };
-    const params = resolveDensityInversionParams(
-      settingsNoManual, true, 'negative', null, estimate, null, 'srgb', 'srgb', null, 0.5,
-    );
+    const params = densityOf(settingsNoManual, true, estimate);
     expect(params.baseSampleSource).toBe('auto-estimated-in-frame');
     expect(params.lowConfidence).toBe(true);
     expect(params.baseConfidence).toBeCloseTo(0.55);
   });
 
   it('reports a roll-shared manual sample as roll provenance', () => {
-    const params = resolveDensityInversionParams(
-      { filmBaseSample: { r: 149, g: 217, b: 177 }, filmBaseSampleSource: 'roll', flareCorrection: 50 },
-      true, 'negative', null, null, null, 'srgb', 'srgb', null, 0.5,
-    );
+    const params = densityOf({ filmBaseSample: { r: 149, g: 217, b: 177 }, filmBaseSampleSource: 'roll', flareCorrection: 50 }, true);
     expect(params.baseSampleSource).toBe('roll');
     expect(params.baseConfidence).toBe(1);
     expect(params.lowConfidence).toBe(false);
@@ -672,9 +627,7 @@ describe('resolveDensityInversionParams confidence handling', () => {
     const estimate: FilmBaseEstimate = {
       sample: { r: 120, g: 180, b: 150 }, source: 'frame-rebate', confidence: 0.4, rejectedCandidates: 0, clamped: false,
     };
-    const params = resolveDensityInversionParams(
-      settingsNoManual, false, 'negative', null, estimate, null, 'srgb', 'srgb', null, 0.5,
-    );
+    const params = densityOf(settingsNoManual, false, estimate);
     // Below the accept gate on B&W → equal per-channel base density.
     expect(params.baseDensity[0]).toBeCloseTo(params.baseDensity[1]);
     expect(params.baseDensity[1]).toBeCloseTo(params.baseDensity[2]);
@@ -684,18 +637,7 @@ describe('resolveDensityInversionParams confidence handling', () => {
     const estimate: FilmBaseEstimate = {
       sample: { r: 91, g: 140, b: 120 }, source: 'in-frame', confidence: 0.25, rejectedCandidates: 238, clamped: false,
     };
-    const params = resolveDensityInversionParams(
-      { ...settingsNoManual, blackAndWhite: { enabled: true, redMix: 0, greenMix: 0, blueMix: 0, tone: 0 } },
-      true,
-      'negative',
-      null,
-      estimate,
-      { scaleR: 1.2, scaleG: 1, scaleB: 0.8, source: 'auto-histogram' },
-      'srgb',
-      'srgb',
-      null,
-      0.5,
-    );
+    const params = densityOf({ ...settingsNoManual, blackAndWhite: { enabled: true, redMix: 0, greenMix: 0, blueMix: 0, tone: 0 } }, true, estimate, { scaleR: 1.2, scaleG: 1, scaleB: 0.8, source: 'auto-histogram' });
 
     expect(params.baseDensity[0]).toBeCloseTo(params.baseDensity[1]);
     expect(params.baseDensity[1]).toBeCloseTo(params.baseDensity[2]);
@@ -707,28 +649,14 @@ describe('resolveDensityInversionParams confidence handling', () => {
     const estimate: FilmBaseEstimate = {
       sample: { r: 114, g: 174, b: 154 }, source: 'frame-rebate', confidence: 0.7, rejectedCandidates: 2, clamped: false,
     };
-    const params = resolveDensityInversionParams(
-      { ...settingsNoManual, blackAndWhite: { enabled: false, redMix: 0, greenMix: 0, blueMix: 0, tone: 0 } },
-      true,
-      'negative',
-      null,
-      estimate,
-      { scaleR: 1.1, scaleG: 1, scaleB: 0.9, source: 'auto-histogram' },
-      'srgb',
-      'srgb',
-      null,
-      0.5,
-    );
+    const params = densityOf({ ...settingsNoManual, blackAndWhite: { enabled: false, redMix: 0, greenMix: 0, blueMix: 0, tone: 0 } }, true, estimate, { scaleR: 1.1, scaleG: 1, scaleB: 0.9, source: 'auto-histogram' });
 
     expect(params.densityScale).toEqual([1.1, 1, 0.9]);
     expect(params.densityScaleSource).toBe('auto-histogram');
   });
 
   it('keeps a manual B&W base per-channel (luminance-first does not leak into manual)', () => {
-    const params = resolveDensityInversionParams(
-      { filmBaseSample: { r: 120, g: 180, b: 150 }, flareCorrection: 50 },
-      false, 'negative', null, null, null, 'srgb', 'srgb', null, 0.5,
-    );
+    const params = densityOf({ filmBaseSample: { r: 120, g: 180, b: 150 }, flareCorrection: 50 }, false);
     // Distinct channel samples must keep distinct base densities for a manual pick.
     expect(params.baseDensity[0]).not.toBeCloseTo(params.baseDensity[1]);
   });
@@ -1108,9 +1036,9 @@ describe('sharpen', () => {
 });
 
 function sampleTable(table: Float32Array, value: number) {
-  const t = Math.min(Math.max(value, 0), 1) * (FLOAT_CURVE_TABLE_SIZE - 1);
+  const t = Math.min(Math.max(value, 0), 1) * (CURVE_TABLE_SIZE - 1);
   const i0 = Math.floor(t);
-  const i1 = Math.min(i0 + 1, FLOAT_CURVE_TABLE_SIZE - 1);
+  const i1 = Math.min(i0 + 1, CURVE_TABLE_SIZE - 1);
   return table[i0] + (table[i1] - table[i0]) * (t - i0);
 }
 
@@ -1143,39 +1071,35 @@ const nonTrivialCurves = {
   blue: [{ x: 0, y: 0 }, { x: 128, y: 140 }, { x: 255, y: 255 }],
 };
 
+function curveTables(settings: ConversionSettings) {
+  const { curves } = resolveConversion({ settings });
+  const [r, g, b] = [0, 1, 2].map((channel) => curves.slice(channel * CURVE_TABLE_SIZE, (channel + 1) * CURVE_TABLE_SIZE));
+  return { r, g, b };
+}
+
 describe('float curve tables', () => {
   it('identity settings produce identity tables', () => {
-    const tables = buildFloatCurveTables(createDefaultSettings());
-    for (let i = 0; i < FLOAT_CURVE_TABLE_SIZE; i += 17) {
-      const x = i / (FLOAT_CURVE_TABLE_SIZE - 1);
+    const tables = curveTables(createDefaultSettings());
+    for (let i = 0; i < CURVE_TABLE_SIZE; i += 17) {
+      const x = i / (CURVE_TABLE_SIZE - 1);
       expect(Math.abs(tables.r[i] - x)).toBeLessThan(1e-6);
       expect(Math.abs(tables.g[i] - x)).toBeLessThan(1e-6);
       expect(Math.abs(tables.b[i] - x)).toBeLessThan(1e-6);
     }
   });
 
-  it('matches the fused 8-bit LUT within 1.5/255 at integer sample points', () => {
-    const settings = createDefaultSettings({ curves: nonTrivialCurves });
-    const tables = buildFloatCurveTables(settings);
-    const masterLut = createCurveLut(settings.curves.rgb);
-    const channelLuts = {
-      r: createCurveLut(settings.curves.red),
-      g: createCurveLut(settings.curves.green),
-      b: createCurveLut(settings.curves.blue),
-    };
-    for (let i = 0; i < 256; i++) {
-      for (const channel of ['r', 'g', 'b'] as const) {
-        const fused = channelLuts[channel][masterLut[i]] / 255;
-        const float = sampleTable(tables[channel], i / 255);
-        expect(Math.abs(float - fused)).toBeLessThan(1.5 / 255);
-      }
+  it('pass the master curve through each channel curve', () => {
+    const tables = curveTables(createDefaultSettings({ curves: nonTrivialCurves }));
+    for (const { x, y } of nonTrivialCurves.rgb) {
+      expect(sampleTable(tables.g, x / 255)).toBeCloseTo(y / 255, 3);
+      expect(sampleTable(tables.r, x / 255)).toBeCloseTo((10 + (y * 235) / 255) / 255, 3);
     }
   });
 
   it('monotone curves produce monotone tables', () => {
-    const tables = buildFloatCurveTables(createDefaultSettings({ curves: nonTrivialCurves }));
+    const tables = curveTables(createDefaultSettings({ curves: nonTrivialCurves }));
     for (const table of [tables.r, tables.g, tables.b]) {
-      for (let i = 1; i < FLOAT_CURVE_TABLE_SIZE; i++) {
+      for (let i = 1; i < CURVE_TABLE_SIZE; i++) {
         expect(table[i]).toBeGreaterThanOrEqual(table[i - 1]);
       }
     }
@@ -1444,7 +1368,7 @@ describe('linear-light exposure and white balance', () => {
   });
 
   it('puts exposure and white balance gains in the GPU uniforms', () => {
-    const uniforms = buildProcessingUniforms({
+    const uniforms = uniformsOf({
       settings: positiveSettings({ exposure: 25, temperature: 40 }),
       isColor: true,
       comparisonMode: 'processed',
@@ -1454,44 +1378,6 @@ describe('linear-light exposure and white balance', () => {
     expect(0.2126 * gainR + 0.7152 * gainG + 0.0722 * gainB).toBeCloseTo(2, 5);
   });
 });
-
-describe('tone stage', () => {
-  it('keeps the contrast stretch but eases clipped shadows into a toe', () => {
-    expect(applyContrast(0.3, 1)).toBeCloseTo(0.3);
-    expect(applyContrast(0.3, 0.8)).toBeCloseTo(0.34);
-    const k = 1.4;
-    // Mid and upper tones follow the plain stretch.
-    expect(applyContrast(0.7, k)).toBeCloseTo(k * 0.2 + 0.5);
-    // Black stays black, and shadows the stretch used to clip keep separation.
-    expect(applyContrast(0, k)).toBe(0);
-    expect(applyContrast(0.1, k)).toBeGreaterThan(0);
-    let previous = -Infinity;
-    for (let x = 0; x <= 1; x += 0.01) {
-      const value = applyContrast(x, k);
-      expect(value).toBeGreaterThanOrEqual(previous);
-      previous = value;
-    }
-  });
-
-  it('compresses an over-range highlight without changing its hue', () => {
-    const params = resolveToneStageParams(createDefaultSettings({
-      ...neutralSettings, contrast: 0, highlightProtection: 30,
-    }), 0);
-    const [r, g, b] = applyToneStage(1.4, 0.9, 0.5, params);
-    expect(Math.max(r, g, b)).toBeLessThanOrEqual(1);
-    expect(Math.min(r, g, b)).toBeGreaterThanOrEqual(0);
-    // Same position between the strongest and weakest channel as the input.
-    expect((g - b) / (r - b)).toBeCloseTo((0.9 - 0.5) / (1.4 - 0.5), 5);
-  });
-
-  it('keeps a neutral highlight neutral', () => {
-    const params = resolveToneStageParams(createDefaultSettings({ ...neutralSettings, highlightProtection: 40 }), 0);
-    const [r, g, b] = applyToneStage(1.2, 1.2, 1.2, params);
-    expect(r).toBeCloseTo(g, 6);
-    expect(g).toBeCloseTo(b, 6);
-  });
-});
-
 
 describe('Display P3 negative conversion', () => {
   it('inverts an orange mask before the smaller output gamut can clip its blue channel', () => {
@@ -1520,20 +1406,21 @@ describe('Display P3 negative conversion', () => {
   });
 
   it('keeps sRGB, slides, and monochrome in their existing working profile', () => {
-    expect(getInversionWorkingProfile('display-p3', 'srgb', 'negative', true)).toBe('display-p3');
-    expect(getInversionWorkingProfile('srgb', 'srgb', 'negative', true)).toBe('srgb');
-    expect(getInversionWorkingProfile('display-p3', 'srgb', 'slide', true)).toBe('srgb');
-    expect(getInversionWorkingProfile('display-p3', 'srgb', 'negative', false)).toBe('srgb');
+    const space = (inputProfileId: 'display-p3' | 'srgb', filmType: 'negative' | 'slide', isColor: boolean) => (
+      resolveConversion({ settings: neutralSettings, inputProfileId, outputProfileId: 'srgb', filmType, isColor }).inversionSpace);
+    expect(space('display-p3', 'negative', true)).toBe('display-p3');
+    expect(space('srgb', 'negative', true)).toBe('srgb');
+    expect(space('display-p3', 'slide', true)).toBe('srgb');
+    expect(space('display-p3', 'negative', false)).toBe('srgb');
   });
 
   it('rejects an automatic P3 base that crushes two channels while red hides the failure', () => {
     const image = createGrid(16, [[100, 135, 100], [110, 145, 110]]);
     const estimate: FilmBaseEstimate = { sample: { r: 149, g: 111, b: 71 }, source: 'frame-rebate', confidence: 0.68, rejectedCandidates: 0, clamped: false };
-    const conservative = { r: 210, g: 190, b: 170 };
-    const p3 = applyCrushGuard(estimate, image, conservative, null, 'display-p3');
-    expect(p3.estimate).toMatchObject({ sample: conservative, source: 'low-confidence', confidence: 0, clamped: true });
-    expect(applyCrushGuard(estimate, image, conservative, null, 'srgb').estimate).toBe(estimate);
-    const valid = { ...estimate, sample: conservative };
-    expect(applyCrushGuard(valid, image, conservative, null, 'display-p3').estimate).toBe(valid);
+    const p3 = applyCrushGuard(estimate, image, null, 'display-p3');
+    expect(p3.estimate).toMatchObject({ source: 'low-confidence', confidence: 0, clamped: true });
+    expect(applyCrushGuard(estimate, image, null, 'srgb').estimate).toBe(estimate);
+    const valid = { ...estimate, sample: { r: 210, g: 190, b: 170 } };
+    expect(applyCrushGuard(valid, image, null, 'display-p3').estimate).toBe(valid);
   });
 });

@@ -1,3 +1,4 @@
+import type { Framing, HorizonResult } from './autoLevel';
 import type { EncodedExport } from './exportEncoder';
 import type { NativeDustPlan } from './nativeAnalysis';
 import type { NativeExportPlan } from './nativeExport';
@@ -56,6 +57,7 @@ export interface EvictPreviewsPayload {
 /** One frame of a contact sheet, converted at cell size. */
 export interface ContactSheetCellRequest {
   documentId: string;
+  /** The picture is made from the smallest preview whose long side has this many pixels. */
   cellMaxDimension: number;
   outputProfileId: ColorProfileId;
   settings: ConversionSettings;
@@ -74,11 +76,17 @@ export interface ContactSheetCellResult { imageData: ImageData }
 
 export type ContactSheetLayoutRequest = Pick<
   ContactSheetRequest,
-  'columns' | 'cellMaxDimension' | 'margin' | 'backgroundColor' | 'showCaptions' | 'captionFontSize' | 'exportOptions'
+  'page' | 'backgroundColor' | 'showCaptions' | 'exportOptions'
 > & { labels: string[]; images: ImageData[] };
 
 export interface DetectFramePayload {
   documentId: string;
+}
+
+export interface DetectHorizonPayload {
+  documentId: string;
+  /** Only what is inside the crop is looked at. */
+  framing: Framing;
 }
 
 export interface LegacyAnalysisPayload {
@@ -110,6 +118,7 @@ export type WorkerRequest =
   | { type: 'apply-film-base-estimate'; payload: ApplyFilmBaseEstimateRequest }
   | { type: 'conversion-analysis'; payload: ConversionAnalysisRequest }
   | { type: 'detect-frame'; payload: DetectFramePayload }
+  | { type: 'detect-horizon'; payload: DetectHorizonPayload }
   | { type: 'compute-flare'; payload: ComputeFlarePayload }
   | { type: 'legacy-analysis'; payload: LegacyAnalysisPayload }
   | { type: 'dust-detect'; payload: DustDetectRequest }
@@ -125,6 +134,7 @@ export type WorkerRequest =
   | { type: 'evict-previews'; payload: EvictPreviewsPayload };
 
 export type WorkerSuccessPayload =
+  | HorizonResult
   | DecodedImage
   | RenderResult
   | AutoAnalyzeResult

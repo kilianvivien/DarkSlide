@@ -1,0 +1,12 @@
+[
+  { "id": "auto", "name": "Auto (no correction)", "colorTemperature": 0, "spectralBias": [1, 1, 1], "flareCharacteristic": "medium" },
+  { "id": "daylight", "name": "Generic daylight LED panel", "colorTemperature": 5500, "spectralBias": [1, 0.98, 0.95], "flareCharacteristic": "low" },
+  { "id": "cs-lite-cool", "name": "CineStill CS-LITE Cool (Color Negative)", "colorTemperature": 9000, "spectralBias": [0.82, 0.87, 1], "flareCharacteristic": "low" },
+  { "id": "cs-lite", "name": "CineStill CS-LITE White (B&W)", "colorTemperature": 5600, "spectralBias": [1, 0.94, 0.88], "flareCharacteristic": "low" },
+  { "id": "cs-lite-warm", "name": "CineStill CS-LITE Warm (Slide)", "colorTemperature": 3200, "spectralBias": [1, 0.72, 0.48], "flareCharacteristic": "low" },
+  { "id": "skier", "name": "Skier Sunray Copy Box 3", "colorTemperature": 5600, "spectralBias": [1, 0.97, 0.93], "flareCharacteristic": "low" },
+  { "id": "valoi", "name": "VALOI easy35 / Pluto LED", "colorTemperature": 5000, "spectralBias": [1, 0.94, 0.87], "flareCharacteristic": "medium" },
+  { "id": "kaiser", "name": "Kaiser Slimlite Plano", "colorTemperature": 5300, "spectralBias": [1, 0.96, 0.91], "flareCharacteristic": "low" },
+  { "id": "lomo", "name": "Lomography DigitaLIZA+ LED", "colorTemperature": 6000, "spectralBias": [0.92, 0.96, 1], "flareCharacteristic": "medium" },
+  { "id": "tablet", "name": "iPad / tablet backlight", "colorTemperature": 6500, "spectralBias": [0.88, 0.94, 1], "flareCharacteristic": "high" }
+]

@@ -5,11 +5,11 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { type DustScanOptions, filmBaseDensity, dustDensityTable, type DustSource, measureDust } from '../../src/utils/dustEvidence';
+import { type DustScanOptions, type DustSource, getDustRequest } from '../../src/utils/dustSearch';
 import { measureFilmBase, toFilmBaseEstimate } from '../../src/utils/filmBaseFinder';
 import { applyFlatField, type FlatFieldProfile, getFlatFieldTables } from '../../src/utils/flatField';
 import { type NativeDustPlan, packDustRequest, packFilmBaseRequest, packOverviewRequest } from '../../src/utils/nativeAnalysis';
-import { ImageKernels } from '../../src/utils/imageKernels';
+import { requireImageKernels, setImageModule } from '../../src/utils/imageKernels';
 import { getReducedPreviewSizes } from '../../src/utils/previewLevels';
 import { decodeRawIpcPayload } from '../../src/utils/rawImport';
 import { readOverview } from '../../src/utils/rawOverview';
@@ -22,6 +22,8 @@ class NodeImageData {
 (globalThis as unknown as { ImageData: unknown }).ImageData = NodeImageData;
 
 const [scanPath, temporary, engine, kernelFile] = process.argv.slice(2);
+setImageModule(new WebAssembly.Module(readFileSync(kernelFile)));
+const kernels = requireImageKernels();
 const file = readFileSync(scanPath);
 const { width, height, data } = decodeRawIpcPayload(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer);
 const scan = data as Uint16Array;
@@ -50,28 +52,27 @@ for (let y = 0; y < insideHeight; y += 1) {
   inside.set(scan.subarray(start, start + insideWidth * 3), y * insideWidth * 3);
 }
 
-const base = measureFilmBase(scan, width, height, 3, 1);
+const base = measureFilmBase(scan, width, height, 3);
 const filmBase = toFilmBaseEstimate(base)?.sample ?? null;
-const table = dustDensityTable(scan);
 const normal: DustScanOptions = { sensitivity: 50, maxRadius: 8, mode: 'both', filmBase };
 interface Case { name: string; samples: string; request: Uint8Array; expected: () => unknown }
 const samples = { plain: write('plain', scan), cut: write('cut', cut), inside: write('inside', inside) };
 const dust = (name: string, options: Partial<DustScanOptions>, source: DustSource = { data: scan, width, height, channels: 3 }, corrected = false): Case => {
-  const all = { ...normal, bounds: { x: 0, y: 0, width: source.width, height: source.height }, ...options };
+  const wanted = getDustRequest(source, { ...normal, ...options });
   const plan: NativeDustPlan = {
     scan: { path: '', width: source.width, height: source.height, mirror: corrected, flatField: corrected ? { gridWidth: 24, gridHeight: 16 } : null },
-    flatFieldTables: corrected ? getFlatFieldTables(flatField) : null, density: table, base: all.filmBase && filmBaseDensity(table, all.filmBase), options: all, scannerDust: [],
+    flatFieldTables: corrected ? getFlatFieldTables(flatField) : null, request: wanted,
   };
-  return { name, samples: source.data === cut ? samples.cut : samples.plain, request: packDustRequest('x', plan), expected: () => measureDust(source, all) };
+  return { name, samples: source.data === cut ? samples.cut : samples.plain, request: packDustRequest('x', plan), expected: () => ({ report: kernels.searchDust(source, wanted), findings: kernels.measureDust(source, wanted) }) };
 };
 const cases: Case[] = [
   { name: 'film base', samples: samples.plain, request: packFilmBaseRequest('', width, height, null), expected: () => base },
-  { name: 'film base after flat field', samples: samples.plain, request: packFilmBaseRequest('', width, height, flatField), expected: () => measureFilmBase(flattened, width, height, 3, 1) },
-  { name: 'film base, picture only', samples: samples.inside, request: packFilmBaseRequest('', insideWidth, insideHeight, null), expected: () => measureFilmBase(inside, insideWidth, insideHeight, 3, 1) },
+  { name: 'film base after flat field', samples: samples.plain, request: packFilmBaseRequest('', width, height, flatField), expected: () => measureFilmBase(flattened, width, height, 3) },
+  { name: 'film base, picture only', samples: samples.inside, request: packFilmBaseRequest('', insideWidth, insideHeight, null), expected: () => measureFilmBase(inside, insideWidth, insideHeight, 3) },
   dust('dust', {}),
   dust('dust, flat field, mirrored, cropped', { sensitivity: 80, maxRadius: 5, bounds: { x: 301, y: 207, width: width - 700, height: height - 555 } }, { data: mirrored, width, height, channels: 3 }, true),
-  dust('large spots, film base unknown', { mode: 'spots', maxRadius: 14, filmBase: null }),
-  dust('scratches, as a slide', { mode: 'scratches', isSlide: true }),
+  dust('large spots, film base unknown, known scanner dust', { mode: 'spots', maxRadius: 14, filmBase: null, scannerDust: [{ kind: 'spot', id: 's', source: 'auto', cx: 0.4, cy: 0.6, radius: 0.004 }] }),
+  dust('scratches, as a slide, in a turned crop', { mode: 'scratches', isSlide: true, view: { cosine: Math.cos(0.05), sine: Math.sin(0.05), rotatedWidth: width, rotatedHeight: height, x: width * 0.2, y: height * 0.1, width: width * 0.5, height: height * 0.6 } }),
   dust('dust, halved', {}, { data: cut, width: cutWidth, height: cutHeight, channels: 3 }),
 ];
 
@@ -92,8 +93,6 @@ for (let y = 0; y < rect.height; y++) for (let x = 0; x < rect.width; x++) {
 }
 
 // The previews, samples and dust trace of the desktop engine against the worker's.
-const { instance } = await WebAssembly.instantiate(readFileSync(kernelFile));
-const kernels = new ImageKernels(instance as WebAssembly.Instance);
 const sizes = getReducedPreviewSizes(width, height);
 function compareOverviews(name: string, source: Uint16Array, map: FlatFieldProfile | null, mirror: boolean) {
   const request = write(`overview${Number(mirror)}`, packOverviewRequest('', width, height, map, mirror, sizes));
@@ -106,7 +105,7 @@ function compareOverviews(name: string, source: Uint16Array, map: FlatFieldProfi
     if (Buffer.compare(new Uint8Array(actual.previews.get(size.maxDimension)!.data), new Uint8Array(expected)) !== 0) throw new Error(`${name}: the ${size.maxDimension} px picture differs`);
   }
   if (!isDeepStrictEqual(actual.samples, sampleScan(source, width, height, 3, 65535))) throw new Error(`${name}: the samples differ`);
-  if (!isDeepStrictEqual(actual.trace, traceScan({ data: source, width, height, channels: 3 }, table))) throw new Error(`${name}: the dust trace differs`);
+  if (!isDeepStrictEqual(actual.trace, traceScan({ data: source, width, height, channels: 3 }))) throw new Error(`${name}: the dust trace differs`);
   console.log(`${basename(temporary)} ${name}: same, ${sizes.length} pictures, samples and trace, ${reply.slice(0, reply.indexOf(' '))} ms`);
 }
 
@@ -134,7 +133,7 @@ try {
     const took = Math.round(performance.now() - start);
     const label = `${basename(temporary)} ${item.name}`;
     const difference = firstDifference(expected, plain(actual));
-    const found = expected?.proposals ? `${expected.proposals.length} proposals, ${expected.soft.length} soft` : expected?.kind;
+    const found = expected?.report ? `${expected.findings.proposals.length} proposals, ${expected.report.repair.length} repaired, ${expected.report.review.length} to check` : expected?.kind;
     if (difference) problems.push(`${label}: ${difference.slice(0, 300)}`);
     else console.log(`${label}: same, ${found}, ${reply.slice(0, reply.indexOf(' '))} ms${took > 1 ? ` instead of ${took}` : ''}`);
   }

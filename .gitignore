@@ -1,5 +1,5 @@
 node_modules/
-image-kernels/target/
+/target/
 build/
 dist/
 coverage/

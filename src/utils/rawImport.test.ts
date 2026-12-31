@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { createDefaultSettings, FILM_BASE_CONFIDENCE } from '../constants';
 import { processImageData } from './imagePipeline';
-import { unusedScanStops, applyFlatFieldToRawResult, isFilmBaseClipped, buildRawInitialSettings, createRawImportProfile, estimateStartupTone, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, normalizeRawIpcBuffer, estimateFilmBase, estimateFilmBase16, estimateFilmBaseSample, estimateFilmBaseSampleFromRgba, getFilmBaseChannelBalance, getFilmBaseCorrectionSettings, getFilmBaseExposure, mirrorFromExifOrientation, RAW_IMPORT_PROFILE_ID, rgb16ToRgba8, rgbToRgba, rotationFromExifOrientation } from './rawImport';
+import { unusedScanStops, applyFlatFieldToRawResult, isFilmBaseClipped, buildRawInitialSettings, createRawImportProfile, measureTone, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, normalizeRawIpcBuffer, estimateFilmBase, estimateFilmBase16, estimateFilmBaseSample, estimateFilmBaseSampleFromRgba, getFilmBaseChannelBalance, getFilmBaseCorrectionSettings, getFilmBaseExposure, mirrorFromExifOrientation, RAW_IMPORT_PROFILE_ID, rgb16ToRgba8, rgbToRgba, rotationFromExifOrientation } from './rawImport';
+import { sampleGrid } from './scanSamples';
+import type { FilmBaseEstimate } from '../types';
 import { rawIpcPayload } from '../test/rawIpcPayload';
 
 // Build an RGB Uint8Array by evaluating a per-pixel function. Pixel coordinates
@@ -97,6 +99,19 @@ function meanInnerChannels(imageData: ImageData, margin = 8) {
 }
 
 describe('rawImport', () => {
+  it('reads the lens from the header, and scans saved before it was there', () => {
+    const current = rawIpcPayload({ width: 1, height: 1, data: [1, 2, 3], optics: { lens: 'Micro 60 mm', focalLength: 60 }, camera: 'Nikon Z f' });
+    expect(decodeRawIpcPayload(current).camera).toBe('Nikon Z f');
+    expect(decodeRawIpcPayload(current).optics).toEqual({ lens: 'Micro 60 mm', focalLength: 60, aperture: null });
+
+    const old = new Uint8Array(68 + 6);
+    old.set(new Uint8Array(current, 0, 68));
+    old.set(new Uint8Array(current, 204), 68);
+    old[8] = 2;
+    expect(decodeRawIpcPayload(old)).toMatchObject({ optics: null, data: decodeRawIpcPayload(current).data });
+    expect(() => decodeRawIpcPayload(current.slice(0, 100))).toThrow(/truncated/);
+  });
+
   it('normalizes native binary response variants into transferable buffers without losing the header', () => {
     const payload = rawIpcPayload({ width: 1, height: 1, bitDepth: 16, data: [123, 456, 789] });
     expect(normalizeRawIpcBuffer(payload)).toBe(payload);
@@ -115,7 +130,7 @@ describe('rawImport', () => {
     const raw = decodeRawIpcPayload(payload);
     const request = createWorkerDecodeRequestFromRaw('owned', 'scan.nef', payload.byteLength, raw, true);
     expect(request.highDepthRawBuffer).toBe((raw.data as Uint16Array).buffer);
-    expect(request.highDepthRawByteOffset).toBe(68);
+    expect(request.highDepthRawByteOffset).toBe(204);
     expect(Array.from(new Uint16Array(request.highDepthRawBuffer!, request.highDepthRawByteOffset, 6))).toEqual(Array.from(raw.data));
     const copied = createWorkerDecodeRequestFromRaw('copied', 'scan.nef', payload.byteLength, raw);
     expect(copied.highDepthRawBuffer).not.toBe((raw.data as Uint16Array).buffer);
@@ -283,7 +298,7 @@ describe('rawImport', () => {
     });
   });
 
-  describe('estimateStartupTone', () => {
+  describe('startup tone', () => {
     const base = { r: 134, g: 149, b: 120 };
     const encode = (linear: number) => (linear <= 0.0031308 ? linear * 12.92 : 1.055 * linear ** (1 / 2.4) - 0.055);
     const decode = (encoded: number) => (encoded <= 0.04045 ? encoded / 12.92 : ((encoded + 0.055) / 1.055) ** 2.4);
@@ -308,9 +323,9 @@ describe('rawImport', () => {
       return { data, width, height };
     };
     const film = { sample: base, source: 'frame-rebate' as const, confidence: 0.9, rejectedCandidates: 0, clamped: false };
-    const estimate = (maxDensity: number, estimatedBase: Parameters<typeof estimateStartupTone>[5] = film, minDensity = 0) => {
+    const estimate = (maxDensity: number, estimatedBase: FilmBaseEstimate | null = film, minDensity = 0) => {
       const scene = createScene(maxDensity, minDensity);
-      return estimateStartupTone(scene.data, scene.width, scene.height, 3, 65535, estimatedBase);
+      return measureTone(sampleGrid(scene.data, scene.width, scene.height, 3, 65535), estimatedBase).startupTone;
     };
 
     it('brightens in proportion to how thin the negative is', () => {
@@ -337,7 +352,7 @@ describe('rawImport', () => {
         const start = ((y + 10) * scene.width + 10) * 3;
         data.set(scene.data.subarray(start, start + inner.width * 3), y * inner.width * 3);
       }
-      const cropped = estimateStartupTone(data, inner.width, inner.height, 3, 65535, film);
+      const cropped = measureTone(sampleGrid(data, inner.width, inner.height, 3, 65535), film).startupTone;
       expect(Math.abs(cropped.exposure - estimate(1.1).exposure)).toBeLessThanOrEqual(2);
     });
 

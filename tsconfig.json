@@ -8,6 +8,7 @@
       "DOM.Iterable"
     ],
     "moduleResolution": "bundler",
+    "resolveJsonModule": true,
     "isolatedModules": true,
     "moduleDetection": "force",
     "jsx": "react-jsx",
@@ -31,9 +32,10 @@
   "exclude": [
     "dist",
     "coverage",
-    "src-tauri/target",
+    "target",
     "src/utils/imageWorker.ts",
     "src/utils/calibrationWorker.ts",
-    "src/utils/conversionWorker.ts"
+    "src/utils/conversionWorker.ts",
+    "src/utils/rawReaderWorker.ts"
   ]
 }

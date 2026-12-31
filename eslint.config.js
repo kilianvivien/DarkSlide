@@ -12,7 +12,9 @@ export default tseslint.config(
       'dist/**',
       'eslint.config.js',
       'node_modules/**',
-      'src-tauri/target/**',
+      'target/**',
+      // Written by wasm-bindgen.
+      'src/utils/wasm/**',
     ],
   },
   js.configs.recommended,

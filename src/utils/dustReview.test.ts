@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_DUST_REMOVAL, resolveDustRemovalSettings } from '../constants';
 import type { DustMark } from '../types';
-import { applyDustRemoval16 } from './dustRemoval';
+import { applyDustRemoval16 } from './dustRepair';
 import { acceptMark, getRepairMarks, withAnswers, withDetectedMarks, withMarks } from './dustReview';
 
 const spot = (id: string, cx: number, extra: Partial<DustMark> = {}) => ({ id, kind: 'spot', cx, cy: 0.5, radius: 0.05, source: 'auto', ...extra }) as DustMark;

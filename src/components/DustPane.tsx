@@ -1,7 +1,7 @@
 import { memo, useCallback, useMemo } from 'react';
 import { Eraser, Paintbrush, Sparkles } from 'lucide-react';
 import { DustRemovalSettings } from '../types';
-import { DUST_LEVEL_SENSITIVITY, getDustLevel } from '../utils/dustEvidence';
+import { DUST_LEVEL_SENSITIVITY, getDustLevel } from '../utils/dustSearch';
 import { acceptMark, withMarks } from '../utils/dustReview';
 import { Slider } from './Slider';
 import { PANEL_BUTTON, PRIMARY_BUTTON, panelToggleButton, SECTION_TITLE, segmentTrack, segmentItem } from './ui';

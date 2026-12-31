@@ -3,6 +3,9 @@ import react from '@vitejs/plugin-react';
 import path from 'path';
 import { defineConfig } from 'vitest/config';
 
+// Tauri sets this for the commands it runs before a build.
+const isDesktopBuild = Boolean(process.env.TAURI_ENV_PLATFORM);
+
 export default defineConfig(() => {
   return {
     // Keep Vite 6's browser floor when upgrading the bundler.
@@ -10,9 +13,10 @@ export default defineConfig(() => {
     assetsInclude: ['**/*.wgsl'],
     plugins: [react(), tailwindcss()],
     resolve: {
-      alias: {
-        '@': path.resolve(import.meta.dirname, '.'),
-      },
+      alias: [
+        { find: '@', replacement: path.resolve(import.meta.dirname, '.') },
+        ...(isDesktopBuild ? [{ find: /^\.\/rawReader$/, replacement: path.resolve(import.meta.dirname, 'src/utils/rawReaderDesktop.ts') }] : []),
+      ],
     },
     server: {
       strictPort: true,
@@ -21,6 +25,8 @@ export default defineConfig(() => {
     test: {
       environment: 'jsdom',
       setupFiles: './vitest.setup.ts',
+      // Local experiments and private scans.
+      exclude: ['**/node_modules/**', '**/dist/**', 'target/**', 'Resources/**'],
     },
   };
 });

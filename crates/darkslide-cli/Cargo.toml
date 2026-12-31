@@ -1,0 +1,22 @@
+[package]
+name = "darkslide-cli"
+version = "0.1.0"
+description = "Converts scans of film from the command line, with DarkSlide's own engine."
+edition = "2021"
+rust-version = "1.90"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "darkslide"
+path = "src/main.rs"
+
+[dependencies]
+darkslide-core = { path = "../darkslide-core", features = ["parallel"] }
+darkslide-raw = { path = "../darkslide-raw" }
+rayon = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+# What compressed TIFF files need. The `tiff` crate has no infrared or odd layouts.
+flate2 = "1.1"
+weezl = "0.1.12"

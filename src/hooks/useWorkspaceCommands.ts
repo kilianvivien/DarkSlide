@@ -2,11 +2,14 @@ import React, { Dispatch, MutableRefObject, SetStateAction, useCallback, useEffe
 import { flushSync } from 'react-dom';
 import { MAX_OPEN_TABS, resolveLightSourceIdForProfile } from '../constants';
 import { useFileImport } from './useFileImport';
+import { useImportQueue } from './useImportQueue';
+import type { CloseEditedChoice } from '../components/CloseEditedModal';
 import { appendDiagnostic, getDiagnosticsReport } from '../utils/diagnostics';
 import { pushToast } from '../utils/toastStore';
 import {
   chooseApplicationPath,
   confirmDiscard,
+  downloadSettingsFile,
   isDesktopShell,
   openDirectory,
   openImageFolder,
@@ -23,7 +26,7 @@ import { savePreferences, UserPreferences } from '../utils/preferenceStore';
 import { saveMaxResidentDocs, MaxResidentDocs } from '../utils/residentDocsStore';
 import { notifyExportFinished, primeExportNotificationsPermission } from '../utils/exportNotifications';
 import { clamp } from '../utils/math';
-import { computeHighlightDensity, getInversionWorkingProfile, resolveDensityInversionParams } from '../utils/imagePipeline';
+import { computeHighlightDensity, resolveConversion, resolveDensityInversion } from '../utils/imagePipeline';
 import { getAutoFrameCrop } from '../utils/frameDetection';
 import { getFilmBaseCorrectionSettings } from '../utils/rawImport';
 import { buildProfileSettingsForDocument, createPresetRecipe, resolveProfileApplication } from '../utils/presetRecipe';
@@ -36,6 +39,7 @@ import {
   CropTab,
   DocumentHistoryEntry,
   DocumentTab,
+  ExportOptions,
   FilmProfile,
   LightSourceProfile,
   NotificationSettings,
@@ -48,8 +52,9 @@ import {
   Roll,
   EditorTool,
 } from '../types';
+import type { FlatFieldMatch } from '../utils/matchFlatField';
 import { buildSidecarFile, serializeSidecar } from '../utils/sidecarSettings';
-import { sanitizeFilenameBase } from '../utils/imagePipeline';
+import { sanitizeFilenameBase } from '../utils/fileNames';
 import { normalizeExportOptions } from '../utils/exportOptions';
 
 function createHistoryEntry(
@@ -209,7 +214,56 @@ type UseWorkspaceCommandsOptions = {
   pictureFrame: (document: WorkspaceDocument, isSavedEdit?: boolean) => Promise<void>;
   /** Called with the frames that opened after several scans were picked. */
   onFramesOpened: (documentIds: string[]) => Promise<void>;
+  /** Draws the frame again when only its analysis changed. */
+  invalidatePreview: () => void;
+  /** Says what the flat field of a scan that just opened is, or asks. */
+  announceFlatField: (document: WorkspaceDocument, match: FlatFieldMatch | null) => void;
+  /** Remembers the edit of a frame that is about to close. */
+  keepEdit: (document: WorkspaceDocument) => Promise<boolean>;
+  /** Browser only: asks what to do with edits that nothing else keeps. */
+  askBeforeClosing: (name: string) => Promise<CloseEditedChoice>;
+  /** RAWs that may be open at once in the browser. */
+  maxOpenRaws: number;
 };
+
+/** Everything a settings file says about a scan. */
+function describeEdits(
+  document: WorkspaceDocument,
+  settings: ConversionSettings,
+  profile: FilmProfile,
+  exportOptions: ExportOptions,
+  roll: Roll | null,
+) {
+  return buildSidecarFile({
+    sourceFile: {
+      name: document.source.name,
+      size: document.source.size,
+      dimensions: { width: document.source.width, height: document.source.height },
+    },
+    settings: structuredClone(settings),
+    profileId: profile.id,
+    profileName: profile.name,
+    isColor: !rendersMonochrome({ type: profile.type }, settings),
+    colorManagement: structuredClone(document.colorManagement),
+    exportOptions,
+    roll: roll ? {
+      name: roll.name,
+      filmStock: roll.filmStock,
+      camera: roll.camera,
+      date: roll.date,
+      notes: roll.notes,
+    } : undefined,
+    lightSourceProfileId: document.lightSourceId ?? null,
+    labStyleId: document.labStyleId ?? null,
+    flatField: document.flatField,
+    analysis: document.estimatedFilmBase ? {
+      filmBase: document.estimatedFilmBase,
+      densityBalance: document.estimatedDensityBalance ?? null,
+      flare: document.estimatedFlare ?? [0, 0, 0],
+      ...(document.conversionUpdate?.active === 'saved' ? { legacy: true as const } : {}),
+    } : undefined,
+  });
+}
 
 export function useWorkspaceCommands({
   tabs,
@@ -305,6 +359,11 @@ export function useWorkspaceCommands({
   getRollById,
   pictureFrame,
   onFramesOpened,
+  invalidatePreview,
+  announceFlatField,
+  keepEdit,
+  askBeforeClosing,
+  maxOpenRaws,
   isPickingFilmBase,
   activePointPicker,
 }: UseWorkspaceCommandsOptions) {
@@ -394,6 +453,7 @@ export function useWorkspaceCommands({
       findDocumentBySourcePath: (nativePath) => (
         tabsRef.current.find((tab) => tab.document.source.nativePath === nativePath) ?? null
       ),
+      getDocument: (documentId) => tabsRef.current.find((tab) => tab.id === documentId)?.document ?? null,
       removeDocument,
       evictOldestCleanTab,
     },
@@ -411,6 +471,8 @@ export function useWorkspaceCommands({
     resolveRollId,
     getRollById,
     pictureFrame,
+    invalidatePreview,
+    announceFlatField,
   });
 
   const handleSettingsChange = useCallback((newSettings: Partial<ConversionSettings>) => {
@@ -486,10 +548,6 @@ export function useWorkspaceCommands({
       crop: { x: 0, y: 0, width: 1, height: 1, aspectRatio: null },
       levelAngle: 0,
     });
-  }, [handleSettingsChange]);
-
-  const handleCropOverlayChange = useCallback((crop: ConversionSettings['crop']) => {
-    handleSettingsChange({ crop });
   }, [handleSettingsChange]);
 
   const handleExportOptionsChange = useCallback((options: Partial<WorkspaceDocument['exportOptions']>) => {
@@ -677,8 +735,24 @@ export function useWorkspaceCommands({
       return;
     }
 
-    if (tabToClose.document.dirty && !(await confirmDiscard())) {
-      return;
+    // Only an edit that could not be remembered would be lost.
+    if (!(await keepEdit(tabToClose.document))) {
+      if (isDesktopShell()) {
+        if (!(await confirmDiscard())) return;
+      } else {
+        const choice = await askBeforeClosing(tabToClose.document.source.name);
+        if (choice === 'cancel') return;
+        // It may have been edited or closed while the question was open.
+        const document = tabsRef.current.find((tab) => tab.id === documentId)?.document;
+        if (choice === 'save' && document) {
+          const profile = [document.rawImportProfile, ...persistedProfilesRef.current]
+            .find((candidate) => candidate?.id === document.profileId) ?? fallbackProfile;
+          downloadSettingsFile(
+            serializeSidecar(describeEdits(document, document.settings, profile, document.exportOptions, getRollById(document.rollId))),
+            document.source.name,
+          );
+        }
+      }
     }
 
     importSessionRef.current += 1;
@@ -718,11 +792,16 @@ export function useWorkspaceCommands({
     activeDocumentIdRef,
     activeRenderRequestRef,
     activeTabId,
+    keepEdit,
+    persistedProfilesRef,
     cancelPendingPreviewRetry,
     cancelScheduledInteractivePreview,
     clearCanvas,
+    askBeforeClosing,
     disposeDocument,
+    fallbackProfile,
     fileInputRef,
+    getRollById,
     importSessionRef,
     interactionJustEndedRef,
     pendingPreviewRef,
@@ -744,9 +823,30 @@ export function useWorkspaceCommands({
 
   // Opens several scans in a row, up to the number of frames DarkSlide keeps
   // open, and lands on the first one so a roll reads from its start.
+  const importQueue = useImportQueue({
+    tabs,
+    tabsRef,
+    limit: maxOpenRaws,
+    isRawFile,
+    importFile,
+    closeFrame: (documentId) => {
+      removeDocument(documentId);
+      void disposeDocument(documentId);
+    },
+    onMadeRoom: (name) => pushToast({ level: 'info', title: `Closed ${name}`, message: 'It had no edits, and made room for the next file.' }),
+    onFramesOpened: (documentIds) => void onFramesOpened(documentIds),
+    setActiveTabId,
+  });
+  const { add: addToQueue, running: isQueueRunning } = importQueue;
+
   const importFiles = useCallback(async (entries: Array<{ file: File; path?: string | null; size?: number }>) => {
     if (entries.length === 0) {
       setBlockingOverlay(null);
+      return;
+    }
+    if (!isDesktopShell() && (isQueueRunning || entries.some((entry) => isRawFile(entry.file)))) {
+      setBlockingOverlay(null);
+      addToQueue(entries);
       return;
     }
     if (entries.length === 1) {
@@ -771,7 +871,7 @@ export function useWorkspaceCommands({
         message: `DarkSlide keeps ${MAX_OPEN_TABS} frames open at a time. Convert Files and the Contact sheet can take the whole folder.`,
       });
     }
-  }, [importFile, onFramesOpened, setActiveTabId, setBlockingOverlay]);
+  }, [addToQueue, importFile, isQueueRunning, isRawFile, onFramesOpened, setActiveTabId, setBlockingOverlay]);
 
   const handleFileChange = useCallback(async (event: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.target.files ?? []);
@@ -997,41 +1097,10 @@ export function useWorkspaceCommands({
 
       if (saved.status === 'saved') {
         if (exportOptions.saveSidecar && saved.path && isDesktopShell()) {
-          const roll = getRollById(documentState.rollId);
-          const sidecar = buildSidecarFile({
-            sourceFile: {
-              name: documentState.source.name,
-              size: documentState.source.size,
-              dimensions: {
-                width: documentState.source.width,
-                height: documentState.source.height,
-              },
-            },
-            settings: structuredClone(exportSettings),
-            profileId: activeProfile.id,
-            profileName: activeProfile.name,
-            isColor: !rendersMonochrome({ type: activeProfile.type }, exportSettings),
-            colorManagement: structuredClone(documentState.colorManagement),
-            exportOptions: {
-              ...exportOptions,
-              filenameBase: sanitizeFilenameBase(result.filename),
-            },
-            roll: roll ? {
-              name: roll.name,
-              filmStock: roll.filmStock,
-              camera: roll.camera,
-              date: roll.date,
-              notes: roll.notes,
-            } : undefined,
-            lightSourceProfileId: documentState.lightSourceId ?? null,
-            labStyleId: documentState.labStyleId ?? null,
-            analysis: documentState.estimatedFilmBase ? {
-              filmBase: documentState.estimatedFilmBase,
-              densityBalance: documentState.estimatedDensityBalance ?? null,
-              flare: documentState.estimatedFlare ?? [0, 0, 0],
-              ...(documentState.conversionUpdate?.active === 'saved' ? { legacy: true as const } : {}),
-            } : undefined,
-          });
+          const sidecar = describeEdits(documentState, exportSettings, activeProfile, {
+            ...exportOptions,
+            filenameBase: sanitizeFilenameBase(result.filename),
+          }, getRollById(documentState.rollId));
           await writeSidecar(saved.path, serializeSidecar(sidecar));
         }
 
@@ -1067,7 +1136,7 @@ export function useWorkspaceCommands({
       void refreshRenderBackendDiagnostics();
     }
     return null;
-  }, [activeLabStyle, activeProfile.colorMatrix, activeProfile.filmType, activeProfile.lut, activeProfile.id, activeProfile.maskTuning, activeProfile.name, activeProfile.tonalCharacter, activeProfile.type, documentState, formatError, getLightSourceProfile, getRollById, notificationSettings.enabled, notificationSettings.exportComplete, refreshRenderBackendDiagnostics, setDocumentState, setError, showTransientNotice, workerClientRef]);
+  }, [activeLabStyle, activeProfile, documentState, formatError, getLightSourceProfile, getRollById, notificationSettings.enabled, notificationSettings.exportComplete, refreshRenderBackendDiagnostics, setDocumentState, setError, showTransientNotice, workerClientRef]);
 
   const handleDownload = useCallback(async () => {
     await runExport();
@@ -1343,8 +1412,10 @@ export function useWorkspaceCommands({
     if (isPickingFilmBase) {
       try {
         const inputProfileId = getResolvedInputProfileId(documentState.source, documentState.colorManagement);
-        const sampleProfileId = getInversionWorkingProfile(inputProfileId, documentState.colorManagement.outputProfileId,
-          activeProfile.filmType ?? 'negative', usesColorChannelPipeline(activeProfile), activeProfile.lut ?? null);
+        const sampleProfileId = resolveConversion({
+          inputProfileId, outputProfileId: documentState.colorManagement.outputProfileId,
+          filmType: activeProfile.filmType, isColor: usesColorChannelPipeline(activeProfile), cubeLut: activeProfile.lut,
+        }).inversionSpace;
         const sample = await workerClientRef.current.sampleFilmBase({
           documentId: documentState.id,
           settings: displaySettings,
@@ -1470,19 +1541,19 @@ export function useWorkspaceCommands({
           const isColor = usesColorChannelPipeline({ type: activeProfile.type });
           const inputProfileId = getResolvedInputProfileId(documentState.source, documentState.colorManagement);
           const outputProfileId = documentState.colorManagement.outputProfileId;
-          const filmBaseParams = resolveDensityInversionParams(
-            documentState.settings,
+          const filmBaseParams = resolveDensityInversion({
+            settings: documentState.settings,
             isColor,
-            activeProfile.filmType ?? 'negative',
-            activeProfile.id,
-            documentState.estimatedFilmBase ?? documentState.estimatedFilmBaseSample ?? null,
-            documentState.estimatedDensityBalance ?? null,
+            filmType: activeProfile.filmType,
+            profileId: activeProfile.id,
+            estimatedFilmBaseSample: documentState.estimatedFilmBase ?? documentState.estimatedFilmBaseSample,
+            estimatedDensityBalance: documentState.estimatedDensityBalance,
             inputProfileId,
             outputProfileId,
-            documentState.estimatedFlare ?? null,
-            (documentState.settings.flareCorrection ?? 50) / 100,
-            getLightSourceProfile(documentState.lightSourceId ?? null).spectralBias,
-          );
+            flareFloor: documentState.estimatedFlare,
+            lightSourceBias: getLightSourceProfile(documentState.lightSourceId ?? null).spectralBias,
+            cubeLut: activeProfile.lut,
+          });
           return {
             activePipeline: 'standard',
             profileType: activeProfile.type,
@@ -1552,6 +1623,7 @@ export function useWorkspaceCommands({
   return {
     importFile,
     importFiles,
+    importQueue,
     handleSettingsChange,
     handleLabStyleChange,
     handleSidebarTabChange,
@@ -1560,7 +1632,6 @@ export function useWorkspaceCommands({
     handleOpenSettingsModal,
     handleCropTabChange,
     handleResetCrop,
-    handleCropOverlayChange,
     handleExportOptionsChange,
     handleColorManagementChange,
     handleNotificationSettingsChange,

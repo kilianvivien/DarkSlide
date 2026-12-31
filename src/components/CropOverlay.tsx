@@ -2,7 +2,7 @@ import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { CropSettings } from '../types';
 import { formatAspectRatio } from '../utils/aspectRatio';
-import { getNormalizedAspectRatio } from '../utils/imagePipeline';
+import { getNormalizedAspectRatio } from '../utils/cropGeometry';
 import { clamp } from '../utils/math';
 
 interface CropOverlayProps {

@@ -7,7 +7,7 @@ import {
   getOrientedFrameCrop,
   stabilizeRollFrames,
 } from './frameDetection';
-import { rotateCropClockwise } from './imagePipeline';
+import { rotateCropClockwise } from './cropGeometry';
 
 function createImage(width: number, height: number, fill = 0) {
   const pixels = new Uint8ClampedArray(width * height * 4);

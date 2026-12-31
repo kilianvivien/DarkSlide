@@ -4,7 +4,7 @@ import { packRegion, readBands, readNative } from './nativeRegion';
 import type { PixelRect } from './highDepthGeometry';
 import { partOf, type ProgressReport } from './activityStore';
 import { convertInParallel } from './conversionPool';
-import { getImageKernels, loadImageKernels, recycleImageKernels } from './imageKernels';
+import { loadImageKernels, recycleImageKernels, requireImageKernels } from './imageKernels';
 /// <reference lib="webworker" />
 
 import { cubeLutSignature } from './cubeLut';
@@ -23,7 +23,6 @@ import {
   ConversionAnalysisResult,
   ConversionParametersDebug,
   ConversionSettings,
-  CubeLut,
   DecodeRequest,
   DensityBalance,
   DecodedImage,
@@ -57,63 +56,55 @@ import {
   WorkerMemoryDiagnostics,
 } from '../types';
 import {
+  accumulateHistogram,
   applyCrushGuard,
-  buildKernelRecipe,
-  applyInversionStage,
-  assertSupportedDimensions,
-  buildEmptyHistogram,
-  finishBytePreview,
-  computeResidualBaseOffset,
   asCameraMeasuredBalance,
+  buildEmptyHistogram,
   composeCameraColorMatrix,
   computeDensityBalance,
-  RASTER_BALANCE_LIMIT,
-  computeRawDensityBalance,
-  measureDensityBalance,
   computeHighlightDensity,
-  getExtensionFromFormat,
-  getFilmBaseBalance,
-  getInversionWorkingProfile,
-  getFileExtension,
-  getCropPixelBounds,
-  getTransformedDimensions,
-  normalizeCrop,
+  computeRawDensityBalance,
+  computeResidualBaseOffset,
+  measureDensityBalance,
+  measurePositive,
   normalizeFilmBaseEstimate,
   processImageData,
-  releaseScratchBuffers,
-  resolveDensityInversionParams,
-  resolveEffectiveSettings,
-  sanitizeFilenameBase,
-  selectPreviewLevel,
+  RASTER_BALANCE_LIMIT,
+  resolveDensityInversion,
+  toRecipeContent,
 } from './imagePipeline';
+import { assertSupportedDimensions, getCropPixelBounds, getTransformedDimensions, normalizeCrop, selectPreviewLevel } from './cropGeometry';
+import { getExtensionFromFormat, getFileExtension, sanitizeFilenameBase } from './fileNames';
 import { analyzeChannelFloors, analyzeColorBalance, analyzeExposure, analyzeMidtoneContrast } from './autoAnalysis';
 import { MAX_FILE_SIZE_BYTES, PREVIEW_LEVELS, RAW_EXTENSIONS, resolveDustRemovalSettings } from '../constants';
 import { decodeTiffRaster, TiffDecodeError } from './tiff';
-import { convertImageDataColorProfile, convertRgbBetweenProfiles, getColorProfileIdFromName, parseInputIccProfile } from './colorProfiles';
+import { convertImageDataColorProfile, getColorProfileIdFromName, parseInputIccProfile } from './colorProfiles';
 import { extractExifMetadata, extractRasterColorProfile } from './imageMetadata';
-import { densityTableOf, DustSource, dustDensityTable, filmBaseDensity, findDust } from './dustEvidence';
-import { findScannerDust, ScanTrace, traceScan } from './scannerDust';
+import { type DustScanOptions, type DustSource, findDust, getDustRequest } from './dustSearch';
+import { findScannerDust, type ScanTrace, traceScan } from './scannerDust';
+import { getPictureArea, type HorizonResult } from './autoLevel';
+import { shortenCaption } from './contactSheetLayout';
+import { findFilmFrame } from './filmFrame';
 import { detectFrame } from './frameDetection';
 import { getPreviewSize, getReducedPreviewSizes } from './previewLevels';
 import { readOverview } from './rawOverview';
 import { sampleGrid, sampleScan } from './scanSamples';
 import { estimateFlare } from './flareEstimation';
 import { estimateLegacyFilmBase, estimateLegacyFlare } from './legacyAnalysis';
-import { applyDustRemoval, applyDustRemoval16 } from './dustRemoval';
+import { applyDustRemoval, applyDustRemoval16 } from './dustRepair';
 import { copyQuarterTurn, getHighDepthGeometry } from './highDepthGeometry';
 import { flatFieldMatches, type FlatFieldProfile, getFlatFieldTables } from './flatField';
 import type { ConversionRecipe } from './imagePipeline';
 import type { NativeDustPlan } from './nativeAnalysis';
 import type { NativeExportPlan } from './nativeExport';
-import { getSourceBounds, getVisibleMarks, moveMarkToSquare, projectDustMarksToTransformedSpace, squareAround } from './dustGeometry';
+import { getDustView, getSourceBounds, moveMarkToSquare, projectDustMarksToTransformedSpace, squareAround } from './dustGeometry';
 import { getRepairMarks } from './dustReview';
 import {
   createRotationCacheKey,
   prepareGeometryCacheEntry,
 } from './workerGeometryCache';
-import { sampleCubeLut } from './cubeLut';
 import { clamp } from './math';
-import { decodeRawHeader, rgb16ToRgba8, applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, measureTone, computeBrightPercentileSample, estimateFilmBase, mirrorFromExifOrientation } from './rawImport';
+import { decodeRawHeader, rgb16ToRgba8, applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, measureTone, estimateFilmBase, mirrorFromExifOrientation } from './rawImport';
 import { usesColorChannelPipeline } from './pipelineIntent';
 import { encodeExportRaster, encodeHighDepthHead, getTargetDimensions } from './exportEncoder';
 import {
@@ -121,6 +112,7 @@ import {
   ContactSheetCellRequest,
   ContactSheetCellResult,
   ContactSheetLayoutRequest,
+  DetectHorizonPayload,
   LegacyAnalysisPayload,
   WorkerMessage,
   WorkerProgress,
@@ -169,6 +161,33 @@ interface StoredDocument {
 // frame's pixels are freed.
 const scanTraces = new Map<string, ScanTrace>();
 const batchTraces = new Map<string, ScanTrace>();
+
+// The small pictures and the analysis of frames whose pixels were freed: enough
+// for a contact sheet, at a few MB each.
+const SLEEPING_PREVIEW_MAX = 1024;
+const sleepingDocuments = new Map<string, StoredDocument>();
+
+function forgetSleeping(documentId: string) {
+  sleepingDocuments.get(documentId)?.previews.forEach((preview) => releaseCanvas(preview.canvas));
+  sleepingDocuments.delete(documentId);
+}
+
+/** Moves the small pictures out of a document that is about to be freed. */
+function keepSmallPreviews(documentId: string, document: StoredDocument) {
+  const isSmall = (preview: StoredPreview) => (
+    preview.canvas !== document.sourceCanvas && !preview.fitted && preview.level.maxDimension <= SLEEPING_PREVIEW_MAX
+  );
+  const small = document.previews.filter(isSmall);
+  if (small.length === 0) return;
+  sleepingDocuments.set(documentId, {
+    ...document, sourceCanvas: undefined, highDepthSource: undefined, previews: small, rotationCache: new Map(), cropCache: new Map(),
+  });
+  document.previews = document.previews.filter((preview) => !isSmall(preview));
+}
+
+function getDocumentOrSleeping(documentId: string) {
+  return documents.has(documentId) ? getStoredDocument(documentId) : sleepingDocuments.get(documentId) ?? getStoredDocument(documentId);
+}
 
 function requireCanvas(document: StoredDocument) {
   if (!document.sourceCanvas) throw new Error('The original scan is held by the desktop engine.');
@@ -268,8 +287,7 @@ function keepScanTrace(documentId: string, trace?: ScanTrace) {
     scanTraces.set(documentId, trace);
     return;
   }
-  const source = getDustSource(getStoredDocument(documentId));
-  scanTraces.set(documentId, traceScan(source, dustDensityTable(source.data)));
+  scanTraces.set(documentId, traceScan(getDustSource(getStoredDocument(documentId))));
 }
 
 // Canvas identity survives job cancellation but changes on source/geometry
@@ -455,9 +473,7 @@ function guardFilmBaseAgainstCrush(
   if (!estimate) {
     return { estimate, densityBalance: priorDensityBalance };
   }
-
-  const conservative = () => computeBrightPercentileSample(imageData.data, imageData.width, imageData.height, 4);
-  return applyCrushGuard(estimate, imageData, conservative, priorDensityBalance, inputProfile, balanceLimit);
+  return applyCrushGuard(estimate, imageData, priorDensityBalance, inputProfile, balanceLimit);
 }
 
 function decodeTiff(buffer: ArrayBuffer) {
@@ -493,8 +509,7 @@ function reduceScan({ scan, made }: ScanForPreviews, maxDimension: number) {
   if (width === scan.width && height === scan.height) return null;
   const ready = made?.get(maxDimension);
   if (ready) return ready;
-  const pixels = getImageKernels()?.downscale(scan.data, scan.width, scan.height, width, height);
-  return pixels ? new ImageData(pixels, width, height) : null;
+  return new ImageData(requireImageKernels().downscale(scan.data, scan.width, scan.height, width, height), width, height);
 }
 
 function buildPreviewCanvas(source: OffscreenCanvas, maxDimension: number, fromScan?: ScanForPreviews) {
@@ -702,19 +717,47 @@ function getPinnedResidualBaseOffset(
 
   const offset = computeResidualBaseOffset(
     context.getImageData(0, 0, preview.canvas.width, preview.canvas.height),
-    settings,
-    isColor,
-    filmType,
-    inputProfileId,
-    outputProfileId,
-    lightSourceBias,
-    flareFloor,
-    profileId,
-    document.estimatedFilmBase,
-    document.estimatedDensityBalance,
+    {
+      settings, isColor, filmType, inputProfileId, outputProfileId, lightSourceBias, flareFloor, profileId,
+      estimatedFilmBaseSample: document.estimatedFilmBase, estimatedDensityBalance: document.estimatedDensityBalance,
+    },
   );
 
   return rememberAnalysisResult(document.residualBaseCache, cacheKey, offset);
+}
+
+/** The recipe for a frame, from what the interface chose and what was measured on it. */
+function describeConversion(
+  document: StoredDocument,
+  payload: Omit<ConversionAnalysisRequest, 'documentId'>,
+  residualBaseOffset: [number, number, number] | null,
+  highlightDensityEstimate: number,
+  comparisonMode: ConversionRecipe['comparisonMode'] = 'processed',
+): ConversionRecipe {
+  return {
+    settings: payload.settings,
+    isColor: payload.isColor,
+    comparisonMode,
+    maskTuning: payload.maskTuning,
+    colorMatrix: payload.colorMatrix,
+    tonalCharacter: payload.tonalCharacter,
+    labStyleToneCurve: payload.labStyleToneCurve,
+    labStyleChannelCurves: payload.labStyleChannelCurves,
+    labTonalCharacterOverride: payload.labTonalCharacterOverride,
+    labSaturationBias: payload.labSaturationBias,
+    labTemperatureBias: payload.labTemperatureBias,
+    highlightDensityEstimate,
+    inputProfileId: payload.inputProfileId,
+    outputProfileId: payload.outputProfileId,
+    profileId: payload.profileId,
+    filmType: payload.filmType,
+    residualBaseOffset,
+    flareFloor: payload.flareFloor,
+    lightSourceBias: payload.lightSourceBias,
+    estimatedFilmBaseSample: document.estimatedFilmBase,
+    estimatedDensityBalance: document.estimatedDensityBalance,
+    cubeLut: payload.cubeLut,
+  };
 }
 
 // Pinned highlight-density analysis: replaces the previous feedback loop
@@ -773,33 +816,11 @@ function getPinnedHighlightDensity(
   const analysisImageData = context.getImageData(0, 0, transformed.width, transformed.height);
   releaseCanvas(transformed.canvas);
 
-  const histogram = processImageData(
-    analysisImageData,
-    {
-      settings: analysisSettings,
-      isColor: payload.isColor,
-      comparisonMode: 'processed',
-      maskTuning: payload.maskTuning ? { ...payload.maskTuning, highlightProtectionBias: 0 } : undefined,
-      colorMatrix: payload.colorMatrix,
-      tonalCharacter: payload.tonalCharacter,
-      labStyleToneCurve: payload.labStyleToneCurve,
-      labStyleChannelCurves: payload.labStyleChannelCurves,
-      labTonalCharacterOverride: payload.labTonalCharacterOverride,
-      labSaturationBias: payload.labSaturationBias ?? 0,
-      labTemperatureBias: payload.labTemperatureBias ?? 0,
-      highlightDensityEstimate: 0,
-      inputProfileId: payload.inputProfileId ?? 'srgb',
-      outputProfileId: payload.outputProfileId ?? 'srgb',
-      profileId: payload.profileId ?? null,
-      filmType: payload.filmType ?? 'negative',
-      residualBaseOffset,
-      flareFloor: payload.flareFloor ?? null,
-      lightSourceBias: payload.lightSourceBias ?? [1, 1, 1],
-      estimatedFilmBaseSample: document.estimatedFilmBase,
-      estimatedDensityBalance: document.estimatedDensityBalance,
-      cubeLut: payload.cubeLut ?? null,
-    },
-  );
+  const histogram = processImageData(analysisImageData, describeConversion(document, {
+    ...payload,
+    settings: analysisSettings,
+    maskTuning: payload.maskTuning ? { ...payload.maskTuning, highlightProtectionBias: 0 } : undefined,
+  }, residualBaseOffset, 0));
 
   return rememberAnalysisResult(document.highlightDensityCache, cacheKey, computeHighlightDensity(histogram));
 }
@@ -810,20 +831,7 @@ function buildConversionParametersDebug(
   residualBaseOffset: [number, number, number] | null,
   highlightDensity: number,
 ): ConversionParametersDebug {
-  const densityInversion = resolveDensityInversionParams(
-    payload.settings,
-    payload.isColor,
-    payload.filmType ?? 'negative',
-    payload.profileId ?? null,
-    document.estimatedFilmBase,
-    document.estimatedDensityBalance,
-    payload.inputProfileId ?? 'srgb',
-    getInversionWorkingProfile(payload.inputProfileId ?? 'srgb', payload.outputProfileId ?? 'srgb',
-      payload.filmType ?? 'negative', payload.isColor, payload.cubeLut ?? null),
-    payload.flareFloor ?? null,
-    (payload.settings.flareCorrection ?? 50) / 100,
-    payload.lightSourceBias ?? [1, 1, 1],
-  );
+  const densityInversion = resolveDensityInversion(describeConversion(document, payload, residualBaseOffset, highlightDensity));
 
   return {
     baseSampleSource: densityInversion.baseSampleSource,
@@ -881,23 +889,6 @@ function mirrorHighDepthSource(source: HighDepthSource): HighDepthSource {
   return { ...source, data };
 }
 
-function sampleHighDepth(source: HighDepthSource, x: number, y: number, channel: number) {
-  if (x < 0 || y < 0 || x > source.width - 1 || y > source.height - 1) {
-    return 0;
-  }
-
-  const x0 = clamp(Math.floor(x), 0, source.width - 1);
-  const y0 = clamp(Math.floor(y), 0, source.height - 1);
-  const x1 = clamp(x0 + 1, 0, source.width - 1);
-  const y1 = clamp(y0 + 1, 0, source.height - 1);
-  const fx = x - x0;
-  const fy = y - y0;
-  const sample = (sampleX: number, sampleY: number) => source.data[(sampleY * source.width + sampleX) * 3 + channel] / 65_535;
-  const top = sample(x0, y0) * (1 - fx) + sample(x1, y0) * fx;
-  const bottom = sample(x0, y1) * (1 - fx) + sample(x1, y1) * fx;
-  return top * (1 - fy) + bottom * fy;
-}
-
 function transformHighDepthSource(source: HighDepthSource, settings: ConversionSettings) {
   const { rotation, rotatedWidth, rotatedHeight, crop: cropBounds, cosine, sine } = getHighDepthGeometry(source.width, source.height, settings);
   const copied = copyQuarterTurn(source.data, source.width, source.height, rotation, cropBounds);
@@ -905,24 +896,8 @@ function transformHighDepthSource(source: HighDepthSource, settings: ConversionS
     return { width: cropBounds.width, height: cropBounds.height, data: copied, channels: 3 as const };
   }
 
-  const kernels = getImageKernels();
-  const data = kernels
-    ? kernels.transform(source.data, source.width, source.height, cropBounds.width, cropBounds.height,
-      [cropBounds.x, cropBounds.y, rotatedWidth, rotatedHeight, cosine, sine, 0])
-    : new Float32Array(cropBounds.width * cropBounds.height * 3);
-  for (let y = 0; !kernels && y < cropBounds.height; y += 1) {
-    for (let x = 0; x < cropBounds.width; x += 1) {
-      const rotatedX = cropBounds.x + x + 0.5 - rotatedWidth / 2;
-      const rotatedY = cropBounds.y + y + 0.5 - rotatedHeight / 2;
-      const sourceX = cosine * rotatedX + sine * rotatedY + source.width / 2 - 0.5;
-      const sourceY = -sine * rotatedX + cosine * rotatedY + source.height / 2 - 0.5;
-      const targetIndex = (y * cropBounds.width + x) * 3;
-      data[targetIndex] = sampleHighDepth(source, sourceX, sourceY, 0);
-      data[targetIndex + 1] = sampleHighDepth(source, sourceX, sourceY, 1);
-      data[targetIndex + 2] = sampleHighDepth(source, sourceX, sourceY, 2);
-    }
-  }
-
+  const data = requireImageKernels().transform(source.data, source.width, source.height, cropBounds.width, cropBounds.height,
+    [cropBounds.x, cropBounds.y, rotatedWidth, rotatedHeight, cosine, sine, 0]);
   return {
     width: cropBounds.width,
     height: cropBounds.height,
@@ -1072,6 +1047,10 @@ function estimateMemoryBytes() {
     total += job.width * job.height * 4;
   }
 
+  for (const document of sleepingDocuments.values()) {
+    for (const { canvas } of document.previews) total += canvas.width * canvas.height * 4;
+  }
+
   if (rotateCanvas) total += rotateCanvas.width * rotateCanvas.height * 4;
   if (outputCanvas) total += outputCanvas.width * outputCanvas.height * 4;
 
@@ -1107,6 +1086,7 @@ function handleDispose(documentId: string, asleep = false, keepBatchTrace = fals
   if (keepBatchTrace && trace) batchTraces.set(documentId, trace);
   if (!keepBatchTrace && !asleep) batchTraces.delete(documentId);
   if (!asleep) scanTraces.delete(documentId);
+  forgetSleeping(documentId);
   const document = documents.get(documentId);
   if (!document) {
     return { disposed: true } as const;
@@ -1128,6 +1108,7 @@ function handleDispose(documentId: string, asleep = false, keepBatchTrace = fals
   }
 
   documents.delete(documentId);
+  if (asleep) keepSmallPreviews(documentId, document);
 
   for (const preview of document.previews) {
     if (preview.canvas !== document.sourceCanvas) {
@@ -1149,7 +1130,6 @@ function handleDispose(documentId: string, asleep = false, keepBatchTrace = fals
       releaseCanvas(previewPresentationCanvas);
       previewPresentationCanvas = null;
     }
-    releaseScratchBuffers();
   }
 
   return { disposed: true } as const;
@@ -1208,9 +1188,9 @@ function handleEvictPreviews(payload: { documentId: string }) {
   return { evicted: true } as const;
 }
 
-function readAnalysisPreview(documentId: string) {
+function readAnalysisPreview(documentId: string, maxDimension = 1024) {
   const document = getStoredDocument(documentId);
-  const preview = getOrCreatePreviewByMaxDimension(document, 1024);
+  const preview = getOrCreatePreviewByMaxDimension(document, maxDimension);
   const context = preview.canvas.getContext('2d', { willReadFrequently: true });
   if (!context) {
     throw new Error('Could not read analysis preview.');
@@ -1220,12 +1200,20 @@ function readAnalysisPreview(documentId: string) {
 }
 
 function handleDetectFrame(documentId: string) {
-  const start = performance.now();
+  const document = getStoredDocument(documentId);
+  const filmBase = document.estimatedFilmBase?.sample;
+  if (filmBase) {
+    const large = readAnalysisPreview(documentId, 2048);
+    const found = findFilmFrame(large, filmBase, resolveStoredInputProfileId(document, 'auto', 'srgb'));
+    if (found) return found;
+  }
   const preview = readAnalysisPreview(documentId);
-  const detected = detectFrame(preview.data, preview.width, preview.height);
-  const durationMs = performance.now() - start;
-  void durationMs;
-  return detected;
+  return detectFrame(preview.data, preview.width, preview.height);
+}
+
+function handleDetectHorizon({ documentId, framing }: DetectHorizonPayload) {
+  const { data, width, height } = readAnalysisPreview(documentId, 2048);
+  return requireImageKernels().ask({ ask: 'horizon', width, height, area: getPictureArea(framing, width, height) }, data) as HorizonResult | null;
 }
 
 function handleComputeFlare(documentId: string) {
@@ -1310,98 +1298,6 @@ function createDustRemovedCanvas(sourceCanvas: OffscreenCanvas, settings: Conver
   return canvas;
 }
 
-interface AnalysisInversionOptions {
-  settings: ConversionSettings;
-  isColor: boolean;
-  profileId?: string | null;
-  filmType?: FilmProfileType;
-  cubeLut?: CubeLut | null;
-  flareFloor?: [number, number, number] | null;
-  lightSourceBias?: [number, number, number];
-  colorMatrix?: ColorMatrix;
-}
-
-// Shared front-half of the conversion pipeline for analysis passes (auto
-// white balance, dust detection). Mirrors processImageData up to the
-// channel-balance stage so analysis sees the same positives as rendering.
-function applyAnalysisInversionStage(
-  imageData: ImageData,
-  options: AnalysisInversionOptions,
-  inputProfileId: InputProfileSpec,
-  outputProfileId: ColorProfileId,
-  document: StoredDocument,
-  residualBaseOffset: [number, number, number] | null,
-  preserveRange = false,
-) {
-  const { data } = imageData;
-  const output = preserveRange ? new Float64Array(data.length) : data;
-  const filmType = options.filmType ?? 'negative';
-  const filmBaseBalance = getFilmBaseBalance(options.settings.filmBaseSample);
-  const lightSourceBias = options.lightSourceBias ?? [1, 1, 1];
-  const flareStrength = (options.settings.flareCorrection ?? 50) / 100;
-  const flareFloorNormalized: [number, number, number] = options.flareFloor
-    ? [options.flareFloor[0] / 255, options.flareFloor[1] / 255, options.flareFloor[2] / 255]
-    : [0, 0, 0];
-  const inversionProfile = getInversionWorkingProfile(inputProfileId, outputProfileId, filmType, options.isColor, options.cubeLut ?? null);
-  const densityInversion = resolveDensityInversionParams(
-    options.settings,
-    options.isColor,
-    filmType,
-    options.profileId ?? null,
-    document.estimatedFilmBase,
-    document.estimatedDensityBalance,
-    inputProfileId,
-    inversionProfile,
-    options.flareFloor ?? null,
-    flareStrength,
-    lightSourceBias,
-  );
-  // Respect a disabled colour group, as the render pipeline does.
-  const balance = resolveEffectiveSettings(options.settings);
-
-  for (let index = 0; index < data.length; index += 4) {
-    let r = data[index] / 255;
-    let g = data[index + 1] / 255;
-    let b = data[index + 2] / 255;
-    [r, g, b] = convertRgbBetweenProfiles(r, g, b, inputProfileId, inversionProfile);
-
-    // Keep analysis in step with rendering: a profile LUT replaces the whole
-    // inversion stage there, so it must replace it here too.
-    [r, g, b] = options.cubeLut
-      ? sampleCubeLut(options.cubeLut, r, g, b)
-      : applyInversionStage(
-        r,
-        g,
-        b,
-        filmType,
-        inversionProfile,
-        filmBaseBalance,
-        densityInversion,
-        flareFloorNormalized,
-        flareStrength,
-        lightSourceBias,
-        residualBaseOffset,
-      );
-
-    if (inversionProfile !== outputProfileId) [r, g, b] = convertRgbBetweenProfiles(r, g, b, inversionProfile, outputProfileId);
-    if (options.colorMatrix) {
-      const m = options.colorMatrix;
-      [r, g, b] = [m[0] * r + m[1] * g + m[2] * b, m[3] * r + m[4] * g + m[5] * b, m[6] * r + m[7] * g + m[8] * b];
-    }
-    if (options.isColor) {
-      r *= balance.redBalance;
-      g *= balance.greenBalance;
-      b *= balance.blueBalance;
-    }
-
-    output[index] = preserveRange ? r * 255 : clamp(Math.round(r * 255), 0, 255);
-    output[index + 1] = preserveRange ? g * 255 : clamp(Math.round(g * 255), 0, 255);
-    output[index + 2] = preserveRange ? b * 255 : clamp(Math.round(b * 255), 0, 255);
-    output[index + 3] = data[index + 3];
-  }
-  return output;
-}
-
 // Dust is looked for on the scan itself, at full depth where there is one, so
 // the answer does not depend on the conversion.
 function prepareDustSearch(payload: DustDetectRequest) {
@@ -1416,40 +1312,36 @@ function prepareDustSearch(payload: DustDetectRequest) {
   const scannerDust = trace && payload.mode !== 'scratches'
     ? findScannerDust(trace, peers, maxRadius)
     : [];
-  const options = {
+  const options: DustScanOptions = {
     sensitivity: payload.sensitivity,
     maxRadius: payload.maxRadius,
     mode: payload.mode,
     filmBase: document.estimatedFilmBaseSample ?? null,
     isSlide: payload.filmType === 'slide',
     bounds: getSourceBounds(payload.settings, width, height),
+    view: getDustView(payload.settings, width, height),
+    scannerDust,
   };
-  return { document, width, height, options, scannerDust };
+  return { document, options };
 }
 
 function handleDustDetect(payload: DustDetectRequest, report: ProgressReport) {
   report('Searching the scan');
-  const { document, width, height, options, scannerDust } = prepareDustSearch(payload);
-  const found = findDust(getDustSource(document), options,
-    (done, total) => report(`Checking mark ${done + 1} of ${total}`, 0.5 + (done / total) * 0.5), scannerDust);
-  return { type: 'dust-detect', detectedMarks: getVisibleMarks(found, payload.settings, width, height) } as const;
+  const { document, options } = prepareDustSearch(payload);
+  return { type: 'dust-detect', detectedMarks: findDust(getDustSource(document), options, report) } as const;
 }
 
 /** What the desktop engine needs to look for dust, or null when this worker has to. */
 function handleNativeDustPlan(payload: DustDetectRequest): NativeDustPlan | null {
-  const { document, options, scannerDust } = prepareDustSearch(payload);
+  const { document, options } = prepareDustSearch(payload);
   const { nativeSource, metadata } = document;
   if (!nativeSource || metadata.sourceBitDepth !== 16) return null;
   const { path, mirror, flatField } = nativeSource;
   const { width, height } = metadata;
-  const density = densityTableOf(65536);
   return {
     scan: { path, width, height, mirror, flatField: flatField && { gridWidth: flatField.gridWidth, gridHeight: flatField.gridHeight } },
     flatFieldTables: flatField && getFlatFieldTables(flatField),
-    density,
-    base: options.filmBase && filmBaseDensity(density, options.filmBase),
-    options,
-    scannerDust,
+    request: getDustRequest(metadata, options),
   };
 }
 
@@ -1500,33 +1392,7 @@ async function handleDustCrops(payload: DustCropsRequest): Promise<DustCropsResu
       smallCtx.drawImage(upright, 0, 0, size, size);
       const image = smallCtx.getImageData(0, 0, size, size);
       releaseCanvas(small);
-      processImageData(
-        image,
-        {
-          settings,
-          isColor: payload.isColor,
-          comparisonMode: 'processed',
-          maskTuning: payload.maskTuning,
-          colorMatrix: payload.colorMatrix,
-          tonalCharacter: payload.tonalCharacter,
-          labStyleToneCurve: payload.labStyleToneCurve,
-          labStyleChannelCurves: payload.labStyleChannelCurves,
-          labTonalCharacterOverride: payload.labTonalCharacterOverride,
-          labSaturationBias: payload.labSaturationBias ?? 0,
-          labTemperatureBias: payload.labTemperatureBias ?? 0,
-          highlightDensityEstimate: highlightDensity,
-          inputProfileId: payload.inputProfileId ?? 'srgb',
-          outputProfileId: payload.outputProfileId ?? 'srgb',
-          profileId: payload.profileId ?? null,
-          filmType: payload.filmType ?? 'negative',
-          residualBaseOffset,
-          flareFloor: payload.flareFloor ?? null,
-          lightSourceBias: payload.lightSourceBias ?? [1, 1, 1],
-          estimatedFilmBaseSample: document.estimatedFilmBase,
-          estimatedDensityBalance: document.estimatedDensityBalance,
-          cubeLut: payload.cubeLut ?? null,
-        },
-      );
+      processImageData(image, describeConversion(document, payload, residualBaseOffset, highlightDensity));
       return image;
     };
 
@@ -1657,6 +1523,7 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
       ...(highDepthSource || nativeOnly ? { sourceBitDepth: 16 as const } : {}),
     };
 
+    forgetSleeping(payload.documentId);
     documents.set(payload.documentId, {
       metadata,
       sourceCanvas: canvas,
@@ -1696,7 +1563,7 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
 
   const extension = getFileExtension(payload.fileName);
   if (RAW_EXTENSIONS.includes(extension as typeof RAW_EXTENSIONS[number])) {
-    throw createError('RAW_UNSUPPORTED', 'RAW import is reserved for the future desktop decode path. Use TIFF, JPEG, PNG, or WebP in the browser build.');
+    throw createError('RAW_UNSUPPORTED', 'This RAW file has not been decoded. Open the file again.');
   }
 
   const isTiff = extension === '.tif' || extension === '.tiff' || payload.mime === 'image/tiff';
@@ -1775,6 +1642,7 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
     ...((unsupportedColorProfileName ?? declaredUnsupportedColorProfileName) ? { unsupportedColorProfileName: unsupportedColorProfileName ?? declaredUnsupportedColorProfileName } : {}),
   };
 
+  forgetSleeping(payload.documentId);
   documents.set(payload.documentId, {
     metadata,
     sourceCanvas: decodedCanvas,
@@ -1968,8 +1836,7 @@ async function sampleRegionFromTransformedCanvas(
       payload.lightSourceBias ?? [1, 1, 1], payload.flareFloor ?? null, payload.profileId ?? null);
     // Rendering applies WB before clipping matrix/gain output. Keep that same
     // range in the small sampled patch, including negative and over-white RGB.
-    area = applyAnalysisInversionStage(imageData, { ...payload, isColor: payload.isColor ?? true },
-      payload.inputProfileId ?? 'srgb', payload.outputProfileId ?? 'srgb', document, residual, true);
+    area = measurePositive(imageData, describeConversion(document, { ...payload, isColor: payload.isColor ?? true }, residual, 0));
   } else {
     convertImageDataColorProfile(imageData, payload.inputProfileId ?? 'srgb', payload.outputProfileId ?? 'srgb');
     area = imageData.data;
@@ -2020,44 +1887,10 @@ function handleAutoAnalyze(payload: AutoAnalyzeRequest) {
     payload.profileId ?? null,
   );
   const pinnedHighlightDensity = getPinnedHighlightDensity(document, payload, residualBaseOffset);
-  const toneHistogram = processImageData(
-    toneImageData,
-    {
-      settings: payload.settings,
-      isColor: payload.isColor,
-      comparisonMode: 'processed',
-      maskTuning: payload.maskTuning,
-      colorMatrix: payload.colorMatrix,
-      tonalCharacter: payload.tonalCharacter,
-      labStyleToneCurve: payload.labStyleToneCurve,
-      labStyleChannelCurves: payload.labStyleChannelCurves,
-      labTonalCharacterOverride: payload.labTonalCharacterOverride,
-      labSaturationBias: payload.labSaturationBias ?? 0,
-      labTemperatureBias: payload.labTemperatureBias ?? 0,
-      highlightDensityEstimate: pinnedHighlightDensity,
-      inputProfileId: payload.inputProfileId ?? 'srgb',
-      outputProfileId: payload.outputProfileId ?? 'srgb',
-      profileId: payload.profileId ?? null,
-      filmType: payload.filmType ?? 'negative',
-      residualBaseOffset,
-      flareFloor: payload.flareFloor ?? null,
-      lightSourceBias: payload.lightSourceBias ?? [1, 1, 1],
-      estimatedFilmBaseSample: document.estimatedFilmBase,
-      estimatedDensityBalance: document.estimatedDensityBalance,
-      cubeLut: payload.cubeLut ?? null,
-    },
-  );
-
+  const recipe = describeConversion(document, payload, residualBaseOffset, pinnedHighlightDensity);
+  const toneHistogram = processImageData(toneImageData, recipe);
   const whiteBalanceImageData = ctx.getImageData(0, 0, transformed.width, transformed.height);
-  const whiteBalanceData = applyAnalysisInversionStage(
-    whiteBalanceImageData,
-    payload,
-    payload.inputProfileId ?? 'srgb',
-    payload.outputProfileId ?? 'srgb',
-    document,
-    residualBaseOffset,
-    true,
-  );
+  const whiteBalanceData = measurePositive(whiteBalanceImageData, recipe);
 
   const isColorNegative = payload.isColor && (payload.filmType ?? 'negative') === 'negative';
   const colorBalance = payload.isColor && !payload.settings.blackAndWhite.enabled
@@ -2083,18 +1916,17 @@ function handleAutoAnalyze(payload: AutoAnalyzeRequest) {
 }
 
 async function convertPreview(image: ImageData, args: ConversionRecipe, native?: boolean) {
-  const recipe = native && buildKernelRecipe(args);
-  if (recipe) {
-    const { parameters, curves } = recipe;
+  if (native) {
     try {
-      const preview = packNativeRequest({}, { parameters, curves, pixels: image.data });
+      const { width, data } = image;
+      const preview = packNativeRequest({ recipe: toRecipeContent(args), width }, { lut: args.cubeLut?.data ?? new Float32Array(), pixels: data });
       const pixels = await readNative({ preview });
-      if (pixels.byteLength !== image.data.byteLength) throw new Error('Incomplete preview.');
-      image.data.set(new Uint8Array(pixels));
-    } catch {
-      return processImageData(image, args);
-    }
-    return finishBytePreview(image, resolveEffectiveSettings(args.settings, args.maskTuning), args.comparisonMode);
+      if (pixels.byteLength !== data.byteLength) throw new Error('Incomplete preview.');
+      data.set(new Uint8Array(pixels));
+      const histogram = buildEmptyHistogram();
+      accumulateHistogram(histogram, data);
+      return histogram;
+    } catch { /* made here instead */ }
   }
   return processImageData(image, args);
 }
@@ -2141,49 +1973,15 @@ async function handleRender(payload: RenderRequest & { nativePreview?: boolean }
   const pinnedHighlightDensity = usesProcessedPipeline
     ? getPinnedHighlightDensity(document, payload, residualBaseOffset)
     : 0;
+  const recipe = describeConversion(document, payload, residualBaseOffset, pinnedHighlightDensity, payload.comparisonMode);
   const histogram = payload.skipProcessing
     ? buildEmptyHistogram()
-    : await convertPreview(imageData, {
-      settings: payload.settings,
-      isColor: payload.isColor,
-      comparisonMode: payload.comparisonMode,
-      maskTuning: payload.maskTuning,
-      colorMatrix: payload.colorMatrix,
-      tonalCharacter: payload.tonalCharacter,
-      labStyleToneCurve: payload.labStyleToneCurve,
-      labStyleChannelCurves: payload.labStyleChannelCurves,
-      labTonalCharacterOverride: payload.labTonalCharacterOverride,
-      labSaturationBias: payload.labSaturationBias ?? 0,
-      labTemperatureBias: payload.labTemperatureBias ?? 0,
-      highlightDensityEstimate: pinnedHighlightDensity,
-      inputProfileId: payload.inputProfileId ?? 'srgb',
-      outputProfileId: payload.outputProfileId ?? 'srgb',
-      profileId: payload.profileId ?? null,
-      filmType: payload.filmType ?? 'negative',
-      residualBaseOffset,
-      flareFloor: payload.flareFloor ?? null,
-      lightSourceBias: payload.lightSourceBias ?? [1, 1, 1],
-      estimatedFilmBaseSample: document.estimatedFilmBase,
-      estimatedDensityBalance: document.estimatedDensityBalance,
-      cubeLut: payload.cubeLut ?? null,
-    }, payload.nativePreview);
+    : await convertPreview(imageData, recipe, payload.nativePreview);
   const highlightDensity = usesProcessedPipeline ? pinnedHighlightDensity : computeHighlightDensity(histogram);
 
-  // Resolve the base provenance/confidence the render actually used so the main
-  // thread can raise a one-time low-confidence notice without recomputing.
-  const densityInversion = resolveDensityInversionParams(
-    payload.settings,
-    payload.isColor,
-    payload.filmType ?? 'negative',
-    payload.profileId ?? null,
-    document.estimatedFilmBase,
-    document.estimatedDensityBalance,
-    payload.inputProfileId ?? 'srgb',
-    payload.outputProfileId ?? 'srgb',
-    payload.flareFloor ?? null,
-    (payload.settings.flareCorrection ?? 50) / 100,
-    payload.lightSourceBias ?? [1, 1, 1],
-  );
+  // The evidence the render used, so the main thread can raise a one-time
+  // notice when it is weak.
+  const densityInversion = resolveDensityInversion(recipe);
 
   return {
     documentId: payload.documentId,
@@ -2256,7 +2054,6 @@ function handleReestimateFilmBase(payload: ReestimateFilmBaseRequest): Reestimat
     ? applyCrushGuard(
       rawEstimate,
       imageData,
-      () => computeBrightPercentileSample(imageData.data, imageData.width, imageData.height, 4),
       priorDensityBalance,
       resolveStoredInputProfileId(document, 'auto', 'srgb'),
       balanceLimit,
@@ -2274,7 +2071,7 @@ function handleReestimateFilmBase(payload: ReestimateFilmBaseRequest): Reestimat
 }
 
 function handleApplyFilmBaseEstimate(payload: ApplyFilmBaseEstimateRequest): ReestimateFilmBaseResult {
-  const document = getStoredDocument(payload.documentId);
+  const document = getDocumentOrSleeping(payload.documentId);
   document.estimatedFilmBase = payload.estimatedFilmBase;
   document.estimatedFilmBaseSample = payload.estimatedFilmBase.sample;
   document.estimatedDensityBalance = payload.estimatedDensityBalance;
@@ -2352,30 +2149,7 @@ function getConversionRecipe(document: StoredDocument, payload: ExportRequest): 
   const lightSourceBias = payload.lightSourceBias ?? [1, 1, 1];
   const residualBaseOffset = getPinnedResidualBaseOffset(document, payload.settings, payload.isColor, payload.filmType ?? 'negative',
     inputProfileId, outputProfileId, lightSourceBias, payload.flareFloor ?? null, payload.profileId ?? null);
-  return {
-    settings: payload.settings,
-    isColor: payload.isColor,
-    comparisonMode: 'processed',
-    maskTuning: payload.maskTuning,
-    colorMatrix: payload.colorMatrix,
-    tonalCharacter: payload.tonalCharacter,
-    labStyleToneCurve: payload.labStyleToneCurve,
-    labStyleChannelCurves: payload.labStyleChannelCurves,
-    labTonalCharacterOverride: payload.labTonalCharacterOverride,
-    labSaturationBias: payload.labSaturationBias ?? 0,
-    labTemperatureBias: payload.labTemperatureBias ?? 0,
-    highlightDensityEstimate: getPinnedHighlightDensity(document, payload, residualBaseOffset),
-    inputProfileId,
-    outputProfileId,
-    profileId: payload.profileId ?? null,
-    filmType: payload.filmType ?? 'negative',
-    residualBaseOffset,
-    flareFloor: payload.flareFloor ?? null,
-    lightSourceBias,
-    estimatedFilmBaseSample: document.estimatedFilmBase,
-    estimatedDensityBalance: document.estimatedDensityBalance,
-    cubeLut: payload.cubeLut ?? null,
-  };
+  return describeConversion(document, payload, residualBaseOffset, getPinnedHighlightDensity(document, payload, residualBaseOffset));
 }
 
 /**
@@ -2392,8 +2166,6 @@ async function handleNativeExportPlan(payload: ExportRequest): Promise<NativeExp
   const { crop, turns, rotatedWidth, rotatedHeight, cosine, sine } = getHighDepthGeometry(width, height, payload.settings);
   const target = getTargetDimensions(crop.width, crop.height, payload.options.targetMaxDimension);
   if (target.width !== crop.width || target.height !== crop.height) return null;
-  const recipe = buildKernelRecipe(getConversionRecipe(document, payload));
-  if (!recipe) return null;
   const { path, mirror, flatField } = nativeSource;
   return {
     description: {
@@ -2405,9 +2177,9 @@ async function handleNativeExportPlan(payload: ExportRequest): Promise<NativeExp
       flatField: flatField && { gridWidth: flatField.gridWidth, gridHeight: flatField.gridHeight },
       marks: getRepairMarks(payload.settings.dustRemoval),
       geometry: { crop, turns, rotatedWidth, rotatedHeight, cosine, sine },
-      spatial: recipe.spatial,
+      recipe: toRecipeContent(getConversionRecipe(document, payload)),
     },
-    recipe,
+    cubeLut: payload.cubeLut ?? null,
     flatFieldTables: flatField && getFlatFieldTables(flatField),
     ...encodeHighDepthHead(crop, payload.options),
     filename: getExportFilename(payload.options),
@@ -2505,7 +2277,10 @@ async function handleExport(payload: ExportRequest, report: ProgressReport) {
 /** One frame of the sheet. Separate requests let a roll load frame by frame. */
 function handleContactSheetCell(payload: ContactSheetCellRequest): ContactSheetCellResult {
   const { documentId, cellMaxDimension, outputProfileId, settings, profile, colorManagement } = payload;
-  const document = getStoredDocument(documentId);
+  const document = getDocumentOrSleeping(documentId);
+  if (!documents.has(documentId) && document.previews.every((preview) => preview.level.maxDimension < cellMaxDimension)) {
+    throw new Error('The image document is no longer available.');
+  }
   const level = selectPreviewLevel(
     document.previews.map((preview) => preview.level),
     cellMaxDimension,
@@ -2554,66 +2329,36 @@ function handleContactSheetCell(payload: ContactSheetCellRequest): ContactSheetC
     profile.id,
   );
   const cellHighlightDensity = getPinnedHighlightDensity(document, cellAnalysisArgs, residualBaseOffset);
-  processImageData(
-    imageData,
-    {
-      settings,
-      isColor: cellAnalysisArgs.isColor,
-      comparisonMode: 'processed',
-      maskTuning: profile.maskTuning,
-      colorMatrix: cellAnalysisArgs.colorMatrix,
-      tonalCharacter: profile.tonalCharacter,
-      labStyleToneCurve: payload.labStyleToneCurve,
-      labStyleChannelCurves: payload.labStyleChannelCurves,
-      labTonalCharacterOverride: payload.labTonalCharacterOverride,
-      labSaturationBias: payload.labSaturationBias ?? 0,
-      labTemperatureBias: payload.labTemperatureBias ?? 0,
-      highlightDensityEstimate: cellHighlightDensity,
-      inputProfileId: cellInputProfileId,
-      outputProfileId,
-      profileId: profile.id,
-      filmType: profile.filmType ?? 'negative',
-      residualBaseOffset,
-      flareFloor: payload.flareFloor ?? null,
-      lightSourceBias: payload.lightSourceBias ?? [1, 1, 1],
-      estimatedFilmBaseSample: document.estimatedFilmBase,
-      estimatedDensityBalance: document.estimatedDensityBalance,
-      cubeLut: profile.lut ?? null,
-    },
-  );
+  processImageData(imageData, describeConversion(document, cellAnalysisArgs, residualBaseOffset, cellHighlightDensity));
 
   return { imageData };
 }
 
 async function handleContactSheet(payload: ContactSheetLayoutRequest, report: ProgressReport) {
-  const columns = clamp(Math.round(payload.columns), 1, 8);
-  const rows = Math.max(1, Math.ceil(payload.images.length / columns));
-  const captionHeight = payload.showCaptions ? payload.captionFontSize + 8 : 0;
-  const totalWidth = columns * payload.cellMaxDimension + (columns + 1) * payload.margin;
-  const totalHeight = rows * (payload.cellMaxDimension + captionHeight) + (rows + 1) * payload.margin;
-  const canvas = new OffscreenCanvas(totalWidth, totalHeight);
+  const { page } = payload;
+  const canvas = new OffscreenCanvas(page.width, page.height);
   const context = canvas.getContext('2d', { willReadFrequently: true });
   if (!context) {
     throw new Error('Could not create contact sheet canvas.');
   }
 
   context.fillStyle = `rgb(${payload.backgroundColor[0]} ${payload.backgroundColor[1]} ${payload.backgroundColor[2]})`;
-  context.fillRect(0, 0, totalWidth, totalHeight);
+  context.fillRect(0, 0, page.width, page.height);
   context.textAlign = 'center';
   context.textBaseline = 'top';
-  context.font = `${payload.captionFontSize}px monospace`;
+  context.font = `${page.captionFontSize}px monospace`;
   context.fillStyle = payload.backgroundColor[0] + payload.backgroundColor[1] + payload.backgroundColor[2] > 382 ? '#111111' : '#f4f4f5';
+  // A cell on paper has the size that was asked for, even when the scan is smaller.
+  const most = page.ppi === null ? 1 : Infinity;
+  if (page.ppi !== null) context.imageSmoothingQuality = 'high';
 
   for (const [index, imageData] of payload.images.entries()) {
-    const col = index % columns;
-    const row = Math.floor(index / columns);
-    const cellX = payload.margin + col * (payload.cellMaxDimension + payload.margin);
-    const cellY = payload.margin + row * (payload.cellMaxDimension + captionHeight + payload.margin);
-    const scale = Math.min(payload.cellMaxDimension / imageData.width, payload.cellMaxDimension / imageData.height, 1);
+    const origin = page.origins[index];
+    const scale = Math.min(page.cellSize / imageData.width, page.cellSize / imageData.height, most);
     const drawWidth = Math.max(1, Math.round(imageData.width * scale));
     const drawHeight = Math.max(1, Math.round(imageData.height * scale));
-    const drawX = cellX + Math.round((payload.cellMaxDimension - drawWidth) / 2);
-    const drawY = cellY + Math.round((payload.cellMaxDimension - drawHeight) / 2);
+    const drawX = origin.x + Math.round((page.cellSize - drawWidth) / 2);
+    const drawY = origin.y + Math.round((page.cellSize - drawHeight) / 2);
 
     const cellCanvas = new OffscreenCanvas(imageData.width, imageData.height);
     const cellContext = cellCanvas.getContext('2d', { willReadFrequently: true });
@@ -2625,10 +2370,10 @@ async function handleContactSheet(payload: ContactSheetLayoutRequest, report: Pr
 
     if (payload.showCaptions) {
       context.fillText(
-        payload.labels[index],
-        cellX + payload.cellMaxDimension / 2,
-        cellY + payload.cellMaxDimension + 8,
-        payload.cellMaxDimension,
+        shortenCaption(payload.labels[index], page),
+        origin.x + page.cellSize / 2,
+        origin.y + page.cellSize + page.captionGap,
+        page.cellSize,
       );
     }
   }
@@ -2641,8 +2386,8 @@ async function handleContactSheet(payload: ContactSheetLayoutRequest, report: Pr
 
   return {
     blob,
-    width: totalWidth,
-    height: totalHeight,
+    width: page.width,
+    height: page.height,
     filename: `${sanitizeFilenameBase(payload.exportOptions.filenameBase)}.${getExtensionFromFormat(payload.exportOptions.format)}`,
   } satisfies ContactSheetResult;
 }
@@ -2698,6 +2443,9 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
       case 'detect-frame':
         reply(request, handleDetectFrame(request.payload.documentId));
         return;
+      case 'detect-horizon':
+        reply(request, handleDetectHorizon(request.payload));
+        return;
       case 'compute-flare':
         reply(request, handleComputeFlare(request.payload.documentId));
         return;
@@ -2713,7 +2461,8 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
       }
       case 'dust-detect':
         await restoreSource(getStoredDocument(request.payload.documentId));
-        reply(request, handleDustDetect(request.payload, reportTo(request)));
+        try { reply(request, handleDustDetect(request.payload, reportTo(request))); }
+        finally { recycleImageKernels(); }
         return;
       case 'native-dust-plan':
         reply(request, handleNativeDustPlan(request.payload));

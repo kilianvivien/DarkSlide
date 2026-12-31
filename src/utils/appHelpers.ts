@@ -14,7 +14,7 @@ import {
   SourceMetadata,
   TonalCharacter,
 } from '../types';
-import { getFileExtension } from './imagePipeline';
+import { getFileExtension } from './fileNames';
 import { supportsDisplayP3Canvas } from './colorProfiles';
 import { isRawExtension } from './rawImport';
 
@@ -216,6 +216,8 @@ export type SuggestionNoticeState = {
   message: string;
   actionLabel: string;
   onAction: () => void;
+  /** The same for every frame of the roll. */
+  rollAction?: { label: string; onAction: () => void };
 };
 
 export function formatMemoryBadge(bytes: number | null) {

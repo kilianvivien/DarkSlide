@@ -1,24 +1,28 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultSettings, DEFAULT_DUST_REMOVAL } from '../constants';
 import type { DustMark, ExportResult, AutoAnalyzeResult, ColorProfileId, ConversionAnalysisRequest, ConversionAnalysisResult, DecodedImage, FilmBaseSample, PreparedTileJobResult, RenderResult } from '../types';
 import { rawIpcPayload } from '../test/rawIpcPayload';
 import { tiffFile } from '../test/tiffFile';
 import { decodeTiffRaster } from './tiff';
-import { applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, estimateStartupTone } from './rawImport';
-import { applyDustRemoval } from './dustRemoval';
+import { applyFlatFieldToRawResult, createWorkerDecodeRequestFromRaw, decodeRawIpcPayload, measureTone } from './rawImport';
+import { applyDustRemoval } from './dustRepair';
 import { neutralWhiteBalance } from './autoAnalysis';
 import type { WorkerMessage, WorkerResponse } from './workerProtocol';
 import { computeResidualBaseOffset } from './imagePipeline';
+import { sampleGrid } from './scanSamples';
 
 vi.mock('./imagePipeline', async (importOriginal) => {
   const original = await importOriginal<typeof import('./imagePipeline')>();
   return { ...original, computeResidualBaseOffset: vi.fn(original.computeResidualBaseOffset) };
 });
 
-vi.mock('./dustRemoval', async (importOriginal) => {
-  const original = await importOriginal<typeof import('./dustRemoval')>();
+vi.mock('./dustRepair', async (importOriginal) => {
+  const original = await importOriginal<typeof import('./dustRepair')>();
   return { ...original, applyDustRemoval: vi.fn(original.applyDustRemoval) };
 });
+
+const engine = new WebAssembly.Module(readFileSync(`${import.meta.dirname}/wasm/darkslide_core.wasm`));
 
 // These tests exercise worker requests with uniform pixels. Geometry is neutral;
 // the canvas stand-in only copies samples between source and analysis surfaces.
@@ -73,6 +77,7 @@ describe('worker conversion analysis consistency', () => {
     const scope = { postMessage: posted, onmessage: null };
     vi.stubGlobal('self', scope);
     vi.resetModules();
+    (await import('./imageKernels')).setImageModule(engine);
     // Keep the worker's WebWorker globals out of the app's DOM type-check.
     const workerModulePath: string = './imageWorker';
     await import(workerModulePath);
@@ -91,10 +96,10 @@ describe('worker conversion analysis consistency', () => {
     const prepared = createWorkerDecodeRequestFromRaw('binary', 'scan.nef', 100, reference);
     const decoded = await request<DecodedImage>({ type: 'decode', payload: { documentId: 'binary', buffer, fileName: 'scan.nef', mime: 'image/x-raw-ipc', size: 100, rawFlatField: flatField, rawNativeMs: 10 } });
     expect(decoded.rawImport).toMatchObject({ flatField: 'applied', filmBase: prepared.precomputedFilmBase, timings: { nativeMs: 10 } });
-    expect(decoded.startupTone).toEqual(estimateStartupTone(reference.data, size, size, 3, 65535, prepared.precomputedFilmBase ?? null));
+    expect(decoded.startupTone).toEqual(measureTone(sampleGrid(reference.data, size, size, 3, 65535), prepared.precomputedFilmBase ?? null).startupTone);
     const sampled = await request<FilmBaseSample>({ type: 'sample-film-base', payload: { documentId: 'binary', settings: createDefaultSettings(), targetMaxDimension: 1024, x: 0.5, y: 0.5 } });
     expect(sampled.r).toBe(Math.round(reference.data[0] / 257));
-    expect(buffer.byteLength).toBe(68 + size * size * 6);
+    expect(buffer.byteLength).toBe(204 + size * size * 6);
   });
 
   it('exports a 16-bit TIFF at 16 bits, with dust repair', async () => {

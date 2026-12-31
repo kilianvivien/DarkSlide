@@ -6,11 +6,13 @@ import {
   RotateCw,
   Ruler,
   ScanLine,
+  WandSparkles,
 } from 'lucide-react';
-import { ASPECT_RATIOS } from '../constants';
 import { CropSettings, CropTab } from '../types';
+import type { LevelProposal } from '../utils/autoLevel';
 import { formatAspectRatio } from '../utils/aspectRatio';
-import { createCenteredAspectCrop, rotateCropClockwise } from '../utils/imagePipeline';
+import { matchCropFormat, type Orientation, RATIO_GROUPS, type RatioGroup } from '../utils/cropFormats';
+import { createCenteredAspectCrop, rotateCropClockwise } from '../utils/cropGeometry';
 import { Slider } from './Slider';
 import { ARMED, SECTION_TITLE, segmentTrack, segmentItem, PRIMARY_BUTTON } from './ui';
 
@@ -27,62 +29,8 @@ function RatioShape({ aspect }: { aspect: number }) {
   );
 }
 
-type Orientation = 'landscape' | 'portrait';
-
-// A free or auto crop within this relative error of a preset is shown as that
-// preset, so the pane reflects what the crop already is.
-const CROP_RATIO_MATCH_TOLERANCE = 0.035;
-
-type RatioGroup = {
-  key: string;
-  label: string;
-  category: CropTab;
-  gauge?: '35mm' | 'Medium Format';
-  portrait: number;
-  landscape: number;
-  square: boolean;
-};
-
 const CROP_TABS: CropTab[] = ['Film', 'Print', 'Social', 'Digital'];
 const FILM_GAUGES: Array<'35mm' | 'Medium Format'> = ['35mm', 'Medium Format'];
-
-function buildRatioGroups() {
-  const groups: RatioGroup[] = [];
-  const seenKeys = new Set<string>();
-
-  for (const ratio of ASPECT_RATIOS) {
-    if (ratio.value === null || !ratio.category) {
-      continue;
-    }
-
-    const key = ratio.category === 'Film'
-      ? `Film:${ratio.gauge}:${ratio.format}`
-      : `${ratio.category}:${Math.min(ratio.value, 1 / ratio.value).toFixed(5)}`;
-
-    if (seenKeys.has(key)) {
-      continue;
-    }
-
-    const square = Math.abs(ratio.value - 1) < 0.0001;
-    const landscape = square ? 1 : Math.max(ratio.value, 1 / ratio.value);
-    const portrait = square ? 1 : Math.min(ratio.value, 1 / ratio.value);
-
-    groups.push({
-      key,
-      label: ratio.format ?? ratio.name,
-      category: ratio.category,
-      gauge: ratio.gauge,
-      portrait,
-      landscape,
-      square,
-    });
-    seenKeys.add(key);
-  }
-
-  return groups;
-}
-
-const RATIO_GROUPS = buildRatioGroups();
 
 interface CropPaneProps {
   crop: CropSettings;
@@ -100,6 +48,12 @@ interface CropPaneProps {
   straightenActive?: boolean;
   onStraightenActiveChange?: (active: boolean) => void;
   onRedetectFrame?: () => void;
+  /** Shown on the picture, not applied yet. */
+  levelProposal?: LevelProposal | null;
+  isFindingLevel?: boolean;
+  onFindLevel?: () => void;
+  onApplyLevel?: () => void;
+  onDismissLevel?: () => void;
   onDone: () => void;
   onResetCrop: () => void;
 }
@@ -120,6 +74,11 @@ export const CropPane = memo(function CropPane({
   straightenActive = false,
   onStraightenActiveChange,
   onRedetectFrame,
+  levelProposal,
+  isFindingLevel = false,
+  onFindLevel,
+  onApplyLevel,
+  onDismissLevel,
   onDone,
   onResetCrop,
 }: CropPaneProps) {
@@ -143,40 +102,14 @@ export const CropPane = memo(function CropPane({
     return grouped;
   }, []);
 
-  const currentCropAspect = useMemo(() => {
-    const cropWidth = crop.width * imageWidth;
-    const cropHeight = crop.height * imageHeight;
-    return cropHeight > 0 ? cropWidth / cropHeight : null;
-  }, [crop.height, crop.width, imageHeight, imageWidth]);
-
-  // Only crops DarkSlide set or the user drew (not the untouched full frame)
-  // are matched to a preset.
-  const selectedCurrentRatioGroup = useMemo(() => {
-    if (!cropSource || !currentCropAspect) return null;
-
-    let closest: { group: RatioGroup; orientation: Orientation; error: number } | null = null;
-    for (const group of ratioGroupsByTab[cropTab]) {
-      const candidates: Array<{ orientation: Orientation; value: number }> = group.square
-        ? [{ orientation: 'landscape', value: 1 }]
-        : [
-          { orientation: 'landscape', value: group.landscape },
-          { orientation: 'portrait', value: group.portrait },
-        ];
-
-      for (const candidate of candidates) {
-        const error = Math.abs(currentCropAspect - candidate.value) / candidate.value;
-        if (!closest || error < closest.error) {
-          closest = { group, orientation: candidate.orientation, error };
-        }
-      }
-    }
-
-    return closest && closest.error <= CROP_RATIO_MATCH_TOLERANCE ? closest : null;
-  }, [cropSource, cropTab, currentCropAspect, ratioGroupsByTab]);
+  const selectedCurrentRatioGroup = useMemo(
+    () => matchCropFormat(crop, cropSource, imageWidth, imageHeight, cropTab),
+    [crop, cropSource, cropTab, imageHeight, imageWidth],
+  );
 
   const handleRotate = () => {
     const nextRotation = (rotation + 90) % 360;
-    onRotate(nextRotation, rotateCropClockwise(crop));
+    onRotate(nextRotation, rotateCropClockwise(selectedCurrentRatioGroup ? { ...crop, aspectRatio: selectedCurrentRatioGroup.value } : crop));
   };
 
   const handleAspectChange = (aspect: number | null) => {
@@ -323,6 +256,18 @@ export const CropPane = memo(function CropPane({
                 Draw along a horizon or vertical edge in the photo to level it.
               </p>
             </div>
+            <div className="flex shrink-0 gap-1.5">
+            {onFindLevel && (
+              <button
+                type="button"
+                aria-label="Level automatically"
+                disabled={isFindingLevel}
+                onClick={onFindLevel}
+                className="flex shrink-0 items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-400 transition-colors hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-200 disabled:cursor-default disabled:opacity-60"
+              >
+                <WandSparkles size={12} /> {isFindingLevel ? 'Looking…' : 'Auto'}
+              </button>
+            )}
             {onStraightenActiveChange && (
               <button
                 type="button"
@@ -337,7 +282,19 @@ export const CropPane = memo(function CropPane({
                 <Ruler size={12} /> {straightenActive ? 'Drawing' : 'Draw line'}
               </button>
             )}
+            </div>
           </div>
+          {levelProposal && (
+            <div role="status" className="mb-3 rounded-md border border-zinc-700 bg-zinc-900 p-2.5">
+              <p className="text-[11px] text-zinc-300">
+                Level to <span className="font-mono tabular-nums">{levelProposal.levelAngle.toFixed(1)}°</span>? The picture shows the result.
+              </p>
+              <div className="mt-2 flex gap-2">
+                <button type="button" onClick={onDismissLevel} className="flex-1 rounded-md border border-zinc-800 px-2 py-1 text-[11px] text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-200">Cancel</button>
+                <button type="button" onClick={onApplyLevel} className={`${PRIMARY_BUTTON} flex-1 rounded-md px-2 py-1 text-[11px]`}>Apply level</button>
+              </div>
+            </div>
+          )}
           <Slider
             label="Level"
             value={levelAngle}

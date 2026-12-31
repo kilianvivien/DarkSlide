@@ -1,14 +1,13 @@
-import { createDefaultSettings, DENSITY_TO_POSITIVE_GAMMA, FILM_BASE_CONFIDENCE, MAX_HIGH_DEPTH_RAW_PIXELS, RAW_EXTENSIONS } from '../constants';
-import { ColorMatrix, ConversionSettings, DecodeRequest, FilmBaseEstimate, FilmBaseSample, FilmProfile, InputProfileSpec, RawDecodeResult, StartupTone, ToneRange } from '../types';
+import { FILM_BASE_CONFIDENCE, MAX_HIGH_DEPTH_RAW_PIXELS, RAW_EXTENSIONS } from '../constants';
+import { ColorMatrix, ConversionSettings, DecodeRequest, FilmBaseEstimate, FilmBaseSample, FilmProfile, InputProfileSpec, RawDecodeResult, RawOptics, StartupTone, ToneRange } from '../types';
 import { IS_LITTLE_ENDIAN } from './binaryEncoding';
-import { decodeProfileChannel, encodeProfileChannel, getColorProfileIdFromName } from './colorProfiles';
+import { decodeProfileChannel, getColorProfileIdFromName } from './colorProfiles';
 import { applyFlatField, type FlatFieldProfile } from './flatField';
 import { clamp } from './math';
-import { HOLDER_STEP, measurePictureArea } from './pictureArea';
-import { type SampleGrid, sampleGrid } from './scanSamples';
+import { requireImageKernels } from './imageKernels';
+import type { SampleGrid } from './scanSamples';
 import { type FilmBaseMeasure, findFilmBase, type PixelBox, toFilmBaseEstimate } from './filmBaseFinder';
 import { preserveProfileCalibration } from './presetRecipe';
-import { EXPOSURE_UNITS_PER_STOP } from './whiteBalance';
 
 export const RAW_IMPORT_PROFILE_ID = 'raw-import-result';
 
@@ -83,10 +82,10 @@ export function rgb16ToRgba8(rgb: ArrayLike<number>, width: number, height: numb
   return rgba;
 }
 
-// Binary RAW transport; keep in sync with decode_raw_binary in src-tauri/src/lib.rs.
+// Binary RAW transport; keep in sync with crates/darkslide-raw/src/payload.rs.
 const RAW_IPC_MAGIC = 'DSRIPC01';
-const RAW_IPC_VERSION = 2;
-const RAW_IPC_HEADER_BYTES = 68;
+// Version 2 had no lens and version 3 no camera. The bench keeps scans saved that way.
+const RAW_IPC_HEADER_BYTES: Record<number, number> = { 2: 68, 3: 140, 4: 204 };
 const RAW_IPC_COLOR_SPACE_SRGB = 0;
 const RAW_IPC_COLOR_SPACE_CAMERA = 1;
 // Refuse to allocate for anything larger than any real sensor produces.
@@ -107,13 +106,29 @@ export function normalizeRawIpcBuffer(payload: unknown): ArrayBuffer {
   return bytes.slice().buffer;
 }
 
+function readName(bytes: Uint8Array, start: number): string | null {
+  const name = bytes.subarray(start, start + 64);
+  const end = name.indexOf(0);
+  return new TextDecoder().decode(end < 0 ? name : name.subarray(0, end)) || null;
+}
+
+/** What the camera noted about its lens. Null for what it did not say. */
+function readOptics(bytes: Uint8Array, view: DataView): RawOptics {
+  const known = (value: number) => (Number.isFinite(value) && value > 0 ? value : null);
+  return {
+    focalLength: known(view.getFloat32(68, true)),
+    aperture: known(view.getFloat32(72, true)),
+    lens: readName(bytes, 76),
+  };
+}
+
 /**
  * Validates and unpacks a binary RAW payload. Every field is checked before
  * any allocation so a truncated or corrupted payload fails cleanly.
  */
 export function decodeRawHeader(payload: unknown) {
   const bytes = toRawIpcBytes(payload);
-  if (bytes.byteLength < RAW_IPC_HEADER_BYTES) {
+  if (bytes.byteLength < RAW_IPC_HEADER_BYTES[2]) {
     throw new Error('RAW decode payload is truncated.');
   }
   const magic = String.fromCharCode(...bytes.subarray(0, 8));
@@ -123,8 +138,12 @@ export function decodeRawHeader(payload: unknown) {
 
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const version = view.getUint16(8, true);
-  if (version !== RAW_IPC_VERSION) {
+  const headerBytes = RAW_IPC_HEADER_BYTES[version];
+  if (!headerBytes) {
     throw new Error(`RAW decode payload version ${version} is not supported by this build.`);
+  }
+  if (bytes.byteLength < headerBytes) {
+    throw new Error('RAW decode payload is truncated.');
   }
   const bitDepth = view.getUint16(10, true);
   const width = view.getUint32(12, true);
@@ -144,7 +163,7 @@ export function decodeRawHeader(payload: unknown) {
   if (sampleCount !== width * height * 3) {
     throw new Error(`RAW decode payload has ${sampleCount} samples for a ${width}x${height} image.`);
   }
-  if (bytes.byteLength !== RAW_IPC_HEADER_BYTES && bytes.byteLength !== RAW_IPC_HEADER_BYTES + sampleCount * 2) {
+  if (bytes.byteLength !== headerBytes && bytes.byteLength !== headerBytes + sampleCount * 2) {
     throw new Error('RAW decode payload length does not match its header.');
   }
 
@@ -160,24 +179,26 @@ export function decodeRawHeader(payload: unknown) {
   return {
     width, height, color_space: 'sRGB', bitDepth: 16 as const, transfer: 'srgb' as const,
     orientation: orientation === 0 ? null : orientation, cameraColorMatrix,
-    headerOnly: bytes.byteLength === RAW_IPC_HEADER_BYTES,
+    optics: version < 3 ? null : readOptics(bytes, view),
+    camera: version < 4 ? null : readName(bytes, 140),
+    headerBytes, headerOnly: bytes.byteLength === headerBytes,
   };
 }
 
 export function decodeRawIpcPayload(payload: unknown): RawDecodeResult {
-  const { headerOnly, ...header } = decodeRawHeader(payload);
+  const { headerOnly, headerBytes, ...header } = decodeRawHeader(payload);
   if (headerOnly) throw new Error('RAW decode payload length does not match its header.');
   const bytes = toRawIpcBytes(payload);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const sampleCount = header.width * header.height * 3;
-  const dataOffset = bytes.byteOffset + RAW_IPC_HEADER_BYTES;
+  const dataOffset = bytes.byteOffset + headerBytes;
   let data: Uint16Array;
   if (IS_LITTLE_ENDIAN && dataOffset % 2 === 0) {
     data = new Uint16Array(bytes.buffer, dataOffset, sampleCount);
   } else {
     data = new Uint16Array(sampleCount);
     for (let index = 0; index < sampleCount; index += 1) {
-      data[index] = view.getUint16(RAW_IPC_HEADER_BYTES + index * 2, true);
+      data[index] = view.getUint16(headerBytes + index * 2, true);
     }
   }
 
@@ -280,8 +301,6 @@ export function unusedScanStops(estimate: FilmBaseEstimate | null): number | nul
   return peak > 0 && peak <= 0.25 ? Math.floor(-Math.log2(peak)) : null;
 }
 
-const ANALYSIS_MAX_SAMPLES = 260_000;  // bound per-import pixel reads
-
 export function estimateFilmBase(
   pixels: ArrayLike<number>,
   width: number,
@@ -289,39 +308,8 @@ export function estimateFilmBase(
   stride: 3 | 4,
   picture: PixelBox | null = null,
 ): FilmBaseEstimate | null {
-  return findFilmBase(pixels, width, height, stride, 257, picture);
-}
-
-// Conservative bright-percentile base over the whole frame (not just the
-// border): guarantees a high transmittance reference so the density inversion
-// cannot collapse the image to black. Used when the crush guard demotes an
-// estimate. Bounded to ANALYSIS_MAX_SAMPLES reads regardless of resolution.
-export function computeBrightPercentileSample(
-  pixels: ArrayLike<number>,
-  width: number,
-  height: number,
-  stride: 3 | 4,
-  percentile = 0.995,
-): FilmBaseSample {
-  const valuesR: number[] = [];
-  const valuesG: number[] = [];
-  const valuesB: number[] = [];
-  const pixelStep = Math.max(1, Math.round(Math.sqrt((width * height) / ANALYSIS_MAX_SAMPLES)));
-  for (let y = 0; y < height; y += pixelStep) {
-    for (let x = 0; x < width; x += pixelStep) {
-      const index = (y * width + x) * stride;
-      valuesR.push(pixels[index] ?? 0);
-      valuesG.push(pixels[index + 1] ?? 0);
-      valuesB.push(pixels[index + 2] ?? 0);
-    }
-  }
-  const pick = (values: number[]) => {
-    if (values.length === 0) return 1;
-    values.sort((left, right) => left - right);
-    const idx = clamp(Math.floor(values.length * percentile), 0, values.length - 1);
-    return clamp(Math.round(values[idx]), 1, 255);
-  };
-  return { r: pick(valuesR), g: pick(valuesG), b: pick(valuesB) };
+  const codes = pixels instanceof Uint8Array || pixels instanceof Uint8ClampedArray ? pixels : Uint8Array.from(pixels);
+  return findFilmBase(codes, width, height, stride, picture);
 }
 
 // 16-bit RGB analysis path (stride 3).
@@ -330,7 +318,7 @@ export function estimateFilmBase16(
   width: number,
   height: number,
 ): FilmBaseEstimate | null {
-  return findFilmBase(rgb, width, height, 3, 1);
+  return findFilmBase(rgb instanceof Uint16Array ? rgb : Uint16Array.from(rgb), width, height, 3);
 }
 
 export function estimateFilmBaseSample(rgb: ArrayLike<number>, width: number, height: number): FilmBaseSample | null {
@@ -401,104 +389,16 @@ export function buildRawInitialSettings(
   } satisfies ConversionSettings;
 }
 
-const NEUTRAL_STARTUP_TONE: StartupTone = { exposure: 0, blackPoint: 0 };
-// Where the picture's 1st and 99th percentile should land after exposure and
-// levels, before the preset's own contrast and shoulder.
-const STARTUP_SHADOW = 0.08;
-const STARTUP_HIGHLIGHT = 0.82;
-// Limits keep a foggy morning foggy and a night scene dark. Well-exposed
-// negatives need up to about 30; only thin ones reach further.
-const STARTUP_EXPOSURE_RANGE = [-10, 72] as const;
-const STARTUP_BLACK_POINT_MAX = 40;
-// A thin negative holds the picture in a small density range. Stretching that
-// to a full tone range stretches grain and colour differences just as much, so
-// part of it is taken back. Starts above what a well-exposed negative needs,
-// also when no clear film is visible and the base is only estimated (37).
-const THIN_EXPOSURE = [40, 55] as const;
-// Softer contrast darkens the highlights, so exposure goes up with it, and
-// further on the very thinnest film.
-const THIN_EXTRA_EXPOSURE = 12;
-const THIN_EXTRA_EXPOSURE_MAX = 22;
+/** Contrast of the thinnest film, as in `measure.rs`. */
 export const THIN_CONTRAST = -24;
-const THIN_SATURATION = -20;
-const CLEAR_FILM_STEP = 0.03;
-
-// Fits the starting exposure and black point to the density range of the
-// picture, measured on green: it carries most of the brightness and is the
-// channel the others are balanced to. Clear film, bare light and the holder
-// are left out. Only starting values are chosen, so every one can be changed.
-export function estimateStartupTone(
-  pixels: ArrayLike<number>,
-  width: number,
-  height: number,
-  stride: 3 | 4,
-  channelMax: number,
-  estimatedFilmBase: FilmBaseEstimate | null,
-  profileId: InputProfileSpec = 'srgb',
-): StartupTone {
-  return measureTone(sampleGrid(pixels, width, height, stride, channelMax), estimatedFilmBase, profileId).startupTone;
-}
 
 /** The density range of the picture, and the starting tone fitted to it. */
-export function measureTone(samples: SampleGrid, filmBase: FilmBaseEstimate | null, profileId: InputProfileSpec = 'srgb'): { toneRange: ToneRange | null; startupTone: StartupTone } {
-  const toneRange = filmBase && measureToneRange(samples, filmBase.sample.g, profileId);
-  return { toneRange, startupTone: isTrustedForTone(filmBase) ? fitStartupTone(toneRange) : NEUTRAL_STARTUP_TONE };
+export function measureTone({ grid, columns, rows, channelMax }: SampleGrid, filmBase: FilmBaseEstimate | null, profile: InputProfileSpec = 'srgb') {
+  const question = { ask: 'tone', columns, rows, white: channelMax, filmBase, profile };
+  return requireImageKernels().ask(question, new Uint16Array(), grid) as { toneRange: ToneRange | null; startupTone: StartupTone };
 }
 
-function isTrustedForTone(estimate: FilmBaseEstimate | null): estimate is FilmBaseEstimate {
-  return estimate !== null && estimate.source !== 'low-confidence' && estimate.confidence >= FILM_BASE_CONFIDENCE.reject;
-}
-
-/** Green densities above the film base between which the picture lies. */
-function measureToneRange(
-  samples: SampleGrid,
-  filmBaseGreen: number,
-  profileId: InputProfileSpec = 'srgb',
-): ToneRange | null {
-  const { columns } = samples;
-  const { densities, left, right, top, bottom } = measurePictureArea(samples, filmBaseGreen, profileId);
-  const picture: number[] = [];
-  for (let row = top; row <= bottom; row += 1) {
-    for (let column = left; column <= right; column += 1) {
-      const density = densities[row * columns + column];
-      if (density > CLEAR_FILM_STEP && density < HOLDER_STEP) picture.push(density);
-    }
-  }
-  if (picture.length < 100) return null;
-  picture.sort((first, second) => first - second);
-  const at = (share: number) => picture[Math.floor((picture.length - 1) * share)];
-  return { low: at(0.01), high: at(0.99) };
-}
-
-export function fitStartupTone(range: ToneRange | null): StartupTone {
-  if (!range) return NEUTRAL_STARTUP_TONE;
-  const positiveAt = (density: number) => 1 - 10 ** (-density / DENSITY_TO_POSITIVE_GAMMA);
-  const shadow = decodeProfileChannel('srgb', positiveAt(range.low));
-  const highlight = decodeProfileChannel('srgb', positiveAt(range.high));
-  if (highlight <= 0) return NEUTRAL_STARTUP_TONE;
-
-  const { blackPoint: defaultBlack, whitePoint: defaultWhite } = createDefaultSettings();
-  let exposure = 0;
-  let blackPoint = 0;
-  // Raising the black point lowers the highlights a little and the other way
-  // round, so settle the two together.
-  for (let pass = 0; pass < 4; pass += 1) {
-    const black = (defaultBlack + blackPoint) / 255;
-    const target = black + STARTUP_HIGHLIGHT * (defaultWhite / 255 - black);
-    exposure = clamp(
-      EXPOSURE_UNITS_PER_STOP * Math.log2(decodeProfileChannel('srgb', target) / highlight),
-      ...STARTUP_EXPOSURE_RANGE,
-    );
-    const shadowLevel = encodeProfileChannel('srgb', shadow * 2 ** (exposure / EXPOSURE_UNITS_PER_STOP));
-    const wanted = (shadowLevel - STARTUP_SHADOW * (defaultWhite / 255)) / (1 - STARTUP_SHADOW);
-    blackPoint = clamp(wanted * 255 - defaultBlack, 0, STARTUP_BLACK_POINT_MAX);
-  }
-  const beyond = Math.max(0, (exposure - THIN_EXPOSURE[0]) / (THIN_EXPOSURE[1] - THIN_EXPOSURE[0]));
-  const thinness = Math.min(1, beyond);
-  const tone: StartupTone = { exposure: Math.min(100, Math.round(exposure + Math.min(THIN_EXTRA_EXPOSURE * beyond, THIN_EXTRA_EXPOSURE_MAX))), blackPoint: Math.round(blackPoint) };
-  if (thinness === 0) return tone;
-  return { ...tone, contrast: Math.round(THIN_CONTRAST * thinness), saturation: Math.round(THIN_SATURATION * thinness) };
-}
+export function fitStartupTone(range: ToneRange) { return requireImageKernels().ask({ ask: 'fitTone', range }) as StartupTone; }
 
 export function createRawImportProfile(baseProfile: FilmProfile, settings: ConversionSettings): FilmProfile {
   return {

@@ -25,15 +25,15 @@ The lockfiles are part of the change; image 0.25 and UTIF 3.1 remain in place.
   missing native measurements, scans up to 2048 pixels on the long side and
   scans over the 60 MP worker high-depth limit. An unavailable native command
   can also trigger a worker fallback.
-- Without WebGPU the desktop worker sends RGBA previews and a conversion
-  recipe to the native Rust kernel. It applies the byte-based spatial filters
-  and measures the histogram after conversion.
-- Rust WebAssembly kernels handle high-depth geometry, per-pixel conversion,
-  and flat-field correction inside the worker. Built-in profiles use the kernels;
-  parsed ICC curves and cube LUTs retain the TypeScript reference path.
-  Failed WASM loading uses the reference pipeline. Spatial noise reduction and
-  sharpening retain their existing order. Large WASM instances are released after
-  export because linear memory cannot shrink.
+- The interface describes a conversion once, as a recipe in JSON: settings,
+  film, lab style, analysis and colour spaces. `Recipe::resolve` in Rust turns it
+  into the 93 numbers and curve tables that the desktop app, the browser and the
+  WebGPU shader all use. The main thread loads the same module when the app opens.
+- Rust does the whole conversion, LUTs, embedded ICC profiles, noise reduction,
+  sharpening and histogram included. There is no TypeScript version. Without
+  WebAssembly the app says so. Large WASM instances are released after export
+  because linear memory cannot shrink.
+- Without WebGPU the desktop worker sends RGBA previews and the recipe to Rust.
 - Tone edits reuse immutable preview pixels and the GPU source upload. Worker
   epochs, document identities, geometry, and dust marks invalidate the relevant
   caches. Dust repair survives tone changes; analysis caches evict oldest entries.
@@ -42,7 +42,7 @@ The lockfiles are part of the change; image 0.25 and UTIF 3.1 remain in place.
   JSON array of every byte. JPEG and 8-bit PNG retain browser-native encoding.
 - Settings and batch dialogs load on first use and remain mounted afterward.
   Production main JavaScript is approximately 903 KB, with separate 47 KB settings
-  and 31 KB batch chunks. The worker includes a separate 44 KB WASM asset.
+  and 31 KB batch chunks. The Rust core is a separate WASM asset of 918 KB (301 KB gzip).
 
 ## TIFF correctness
 
@@ -163,18 +163,23 @@ After changing the Rust kernels, rebuild and run parity tests:
 
 ```sh
 rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
 npm run build:kernels
 npm run test -- src/utils/imageKernels.test.ts
-cargo test --locked --manifest-path image-kernels/Cargo.toml
+cargo test --locked -p darkslide-core
+cargo test --locked -p darkslide-core --all-features
 ```
 
 CI rebuilds the kernels before type checking and JavaScript tests so source and
-binary cannot silently drift. The module has no third-party Rust dependencies.
+binary cannot silently drift. The core depends on `libm`, `serde` and `serde_json`, and on `rayon` for the desktop.
+Rust is one workspace: `darkslide-core` (pixels), `darkslide-raw` (camera files),
+`darkslide-wasm` (the browser module), `darkslide-raw-wasm` (the browser's RAW reader) and `src-tauri` (the desktop app). All are
+built into `target/` at the root.
 
 To measure native RAW stages and save the exact worker payload:
 
 ```sh
-cargo run --locked --release --manifest-path src-tauri/Cargo.toml \
+cargo run --locked --release -p darkslide \
   --example raw_performance -- Resources/Realscans/Img1875.nef /tmp/darkslide-Img1875.rawipc
 ```
 
@@ -310,15 +315,35 @@ Measured in a desktop build on an M4 Pro, 8 frames of 24 MP, second of two runs.
 | Roll, per frame: open, crop, dust, 16-bit TIFF | 2.2 s | 1.0 s |
 
 - The desktop app measures both on the RAW it has just decoded, on every core
-  (`film_base.rs`, `dust_search.rs`). TypeScript still decides which marks to
-  repair, so there is one set of rules.
+  (`film_base.rs`, `dust_search.rs`).
 - All 16 exported files are the same byte for byte. `npm run bench:analysis`
   compares every number of 8 searches on each bench scan.
-- The browser, TIFF scans and any failure in Rust use the TypeScript as before.
+- In 1.4 the browser, TIFF scans and any failure in Rust used TypeScript. Since
+  1.5 they run the same Rust, see below.
+
+## Film base and dust in Rust, in the browser too
+
+Median over the 24 bench scans of 24 MP, one core, in Node on an M4 Pro.
+
+| | TypeScript | WebAssembly |
+| --- | ---: | ---: |
+| Film base search | 236 ms | 46 ms |
+| Trace for scanner dust | 88 ms | 30 ms |
+| Dust search, first and next ones | 1280 ms | 440 and 276 ms |
+| Repair of about 15 marks | 69 ms | 33 ms |
+
+- From the button to the marks on screen a search takes 0.8 s in Chromium, Firefox
+  and WebKit, and at most 1.9 s on a 120 MP JPEG.
+- Marks, verdicts and repaired pixels are those of 1.4.0 on every scan, in 16 bits,
+  reduced to 8 bits and as a JPEG. So are 16 exports of a packaged desktop build.
+- The film base and the trace read a scan a few rows at a time, and a repair only
+  the part around its mark. Only a dust search copies the whole scan; the memory
+  is given back afterwards.
+- The module the browser loads grew from 53 to 463 KB (165 KB compressed).
 
 ## Previews of a RAW in Rust
 
-- Rust makes the smaller pictures of a RAW (`image-kernels/src/preview.rs`), in
+- Rust makes the smaller pictures of a RAW (`crates/darkslide-core/src/preview.rs`), in
   about 18 ms with the transfer. The worker runs the same code as WebAssembly
   when Rust cannot, and gives the same pixels.
 - Up to 1024 px they equal WebKit's own on every pixel, so crop, flare, film
@@ -349,3 +374,87 @@ Before tagging a release, run `npm run bench:release` from the project root on t
 Commit the generated `evaluation/bench/release-check.json` with the tested sources. Run `node evaluation/bench/release.mjs --verify` to check the record without access to the private files. The release workflow checks the version, scan count and source digest before creating or updating a release. This guards against a stale run. CI relies on the local report because the private scans stay on the test machine. Keep the negatives, full reports and rendered images private.
 
 The desktop roll test remains separate. Run it on an otherwise idle machine. File batches with automatic spot detection read three additional files before the first export to establish the four-frame reference for stationary dust. Only the small traces are kept after each file closes. A batch with fewer than four files or only scratch detection skips this extra work.
+
+## A RAW in the browser
+
+Measured on 31 December 2026 on an M4 Pro with 24 MP lossless NEFs.
+
+The demosaic now reads the sensor row by row and makes the picture in bands. The
+output is the same bit for bit on 24 scans. On the desktop, developing went from
+about 230 to 145 ms, and peak memory from 1005 to 321 MB.
+
+The browser runs the same reader as WebAssembly, on one core:
+
+| | Chromium 161 | Firefox 157 | WebKit 27.2 |
+| --- | --- | --- | --- |
+| Read the file | 2.2 s | 2.3 s | 2.0 s |
+| First preview (1024 px) | 2.9 s | 3.0 s | 2.6 s |
+| Reader's WebAssembly memory | 358 MB | 358 MB | 358 MB |
+
+- On all 24 scans (run in Node) samples are at most 1 of 65,535 away from the
+  desktop's; memory was 349 to 363 MB.
+- For one scan, in each engine, the exported 16-bit TIFF is at most 17 of 65,535
+  away, and no 256 px tile differs on average.
+- The browser needs a table for the sRGB curve: WebAssembly has no power
+  function, and the replacement took almost half the time.
+- Each file is read in a worker that is then ended, so its memory comes back.
+
+## A roll in the browser
+
+Measured on 31 December 2026 on an M4 Pro with 24 GB, with 24 MP lossless NEFs.
+Memory is the resident memory of all the browser's processes, in MB.
+
+At rest, with every frame at full size and with one:
+
+| Open RAWs | Chromium 161 | Firefox 157 | WebKit 27.2 |
+| --- | --- | --- | --- |
+| 1 | 1021 | 1659 | 1310 |
+| 2 | 1376 | 2052 | 2705 |
+| 4 | 2139 | 2710 | 3490 |
+| 8 | 3185 | 3835 | 4905 |
+| 8, one at full size | 1492 | 1869 | 3864 |
+
+Each engine ran its rows one after the other in one browser, and WebKit gives
+little memory back in between. Its last row grew by 74 MB from its own start.
+
+So a browser keeps one frame at full size and opens at most 8 RAWs; further files
+wait in a queue. The others sleep: they keep their edits, their analysis and the
+pictures up to 1024 px, which also make the contact sheet. A sleeping frame's
+sheet and 16-bit export are the same, byte for byte, as when it was awake.
+
+A 36-frame roll with a broken file in the middle, all three engines at once:
+
+| | Chromium 161 | Firefox 157 | WebKit 27.2 |
+| --- | --- | --- | --- |
+| Opened two at a time | 128 s, up to 1420 MB | 149 s, up to 2470 MB | 103 s, up to 2743 MB |
+| Convert Files, JPEG | 140 s, up to 1673 MB | 158 s, up to 2654 MB | 116 s, up to 3943 MB |
+
+All 36 came out in order, none missing or double. The broken file was reported and
+did not stop the rest, and a retry made no finished file again.
+
+WebKit here is Playwright's build. In Safari 27.3.1 on the same Mac, a roll was opened
+and converted by hand; nothing was measured there.
+
+Not tested: Windows, Linux, phones, and computers with less memory. The limits are a guess for those.
+
+Reproduce with `npm run build`, then `npm run bench:roll` and
+`npm run bench:browser -- memory`.
+
+## Conversion in Rust only
+
+Measured on 31 December 2026 with `npm run bench:speed`: a synthetic 24 MP negative,
+Node 24, one thread. Every result has the same hash as before, so the pixels are equal.
+
+| Stage | Before | After |
+| --- | ---: | ---: |
+| Import: density balance | 38 ms | 14 ms |
+| Import: starting tone | 9 ms | 3 ms |
+| 16-bit export: colour | 1370 ms | 1357 ms |
+| 16-bit export: colour, noise reduction, sharpening | 2600 ms | 2033 ms |
+| 8-bit preview without WebGPU, 2048 px | 182 ms | 153 ms |
+| The same with noise reduction and sharpening | 404 ms | 257 ms |
+
+Conversions with a LUT or an embedded ICC profile used TypeScript in 1.4.0 and now
+read the same tables as all others. In 1,500 random edits they differ from 1.4.0 by at
+most 1 of 255 in 8 bits, and by up to 3 where strong sharpening enlarges it. Linear
+16-bit output differs by up to 110 of 65535 in a few dark or steep samples.

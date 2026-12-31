@@ -1,5 +1,5 @@
 import type { ConversionSettings } from '../types';
-import { getCropPixelBounds, getTransformedDimensions, normalizeAngle, normalizeCrop } from './imagePipeline';
+import { getCropPixelBounds, getTransformedDimensions, normalizeAngle, normalizeCrop } from './cropGeometry';
 
 export interface PixelRect { x: number; y: number; width: number; height: number }
 

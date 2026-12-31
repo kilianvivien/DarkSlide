@@ -13,7 +13,7 @@ export function packRegion(source: RegionSource, width: number, height: number, 
   const grid = flatField && { gridWidth: flatField.gridWidth, gridHeight: flatField.gridHeight };
   return packNativeRequest({
     id: 'region', path, width, height, mirror, flatField: grid, region: { ...rect, turns, reduced },
-  }, { ...flatFieldParts(flatField && getFlatFieldTables(flatField)), density: new Float32Array() });
+  }, flatFieldParts(flatField && getFlatFieldTables(flatField)));
 }
 
 // A one-shot reply port keeps concurrent reads independent, including across
@@ -44,9 +44,8 @@ export async function readBands(
   const grid = flatField && { gridWidth: flatField.gridWidth, gridHeight: flatField.gridHeight };
   const prepare = packNativeRequest({
     id, path, width, height, geometry, marks, mirror, flatField: grid, format: 'tiff',
-    spatial: { noiseReduction: 0, sharpenRadius: 0, sharpenAmount: 0 },
   }, {
-    parameters: new Float64Array(), curves: new Float32Array(), head: new Uint8Array(),
+    lut: new Float32Array(), head: new Uint8Array(),
     ...flatFieldParts(flatField && getFlatFieldTables(flatField)),
   });
   const { crop } = geometry;

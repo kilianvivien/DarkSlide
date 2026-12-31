@@ -13,6 +13,7 @@ export interface Toast {
   message?: string;
   diagnosticId?: string;
   action?: { label: string; run: () => void };
+  secondAction?: { label: string; run: () => void };
   // Wall-clock timestamp the toast was pushed (used for sort + auto-dismiss).
   createdAt: number;
 }
@@ -45,12 +46,15 @@ export function subscribeToasts(listener: Listener) {
   };
 }
 
-export function pushToast(input: {
+export function pushToast({ dismissAfterMs, ...input }: {
   level: ToastLevel;
   title: string;
   message?: string;
   diagnosticId?: string;
   action?: Toast['action'];
+  secondAction?: Toast['action'];
+  /** For a choice that cannot be made any other way later. */
+  dismissAfterMs?: number;
 }): Toast {
   const toast: Toast = {
     id: crypto.randomUUID(),
@@ -61,7 +65,7 @@ export function pushToast(input: {
   notify();
 
   // Leave time to read a notice and decide.
-  const dismissAfter = toast.action ? 12_000 : AUTO_DISMISS_MS[toast.level];
+  const dismissAfter = dismissAfterMs ?? (toast.action ? 12_000 : AUTO_DISMISS_MS[toast.level]);
   if (dismissAfter !== undefined) {
     setTimeout(() => dismissToast(toast.id), dismissAfter);
   }

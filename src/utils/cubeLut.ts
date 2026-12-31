@@ -150,63 +150,6 @@ export function parseCubeLut(text: string): CubeLut {
 }
 
 /**
- * Samples a 3D LUT with trilinear interpolation. Inputs outside the domain are
- * clamped to the edge of the cube, matching how .cube LUTs are applied by
- * Resolve and Premiere.
- */
-export function sampleCubeLut(
-  lut: CubeLut,
-  r: number,
-  g: number,
-  b: number,
-): [number, number, number] {
-  const { size, data, domainMin, domainMax } = lut;
-  const last = size - 1;
-
-  const normalizedR = clamp((r - domainMin[0]) / (domainMax[0] - domainMin[0]), 0, 1) * last;
-  const normalizedG = clamp((g - domainMin[1]) / (domainMax[1] - domainMin[1]), 0, 1) * last;
-  const normalizedB = clamp((b - domainMin[2]) / (domainMax[2] - domainMin[2]), 0, 1) * last;
-
-  const r0 = Math.min(Math.floor(normalizedR), last);
-  const g0 = Math.min(Math.floor(normalizedG), last);
-  const b0 = Math.min(Math.floor(normalizedB), last);
-  const r1 = Math.min(r0 + 1, last);
-  const g1 = Math.min(g0 + 1, last);
-  const b1 = Math.min(b0 + 1, last);
-
-  const fr = normalizedR - r0;
-  const fg = normalizedG - g0;
-  const fb = normalizedB - b0;
-
-  // Red is the fastest-varying axis in .cube ordering.
-  const planeStride = size * size;
-  const base000 = (r0 + g0 * size + b0 * planeStride) * 3;
-  const base100 = (r1 + g0 * size + b0 * planeStride) * 3;
-  const base010 = (r0 + g1 * size + b0 * planeStride) * 3;
-  const base110 = (r1 + g1 * size + b0 * planeStride) * 3;
-  const base001 = (r0 + g0 * size + b1 * planeStride) * 3;
-  const base101 = (r1 + g0 * size + b1 * planeStride) * 3;
-  const base011 = (r0 + g1 * size + b1 * planeStride) * 3;
-  const base111 = (r1 + g1 * size + b1 * planeStride) * 3;
-
-  const out: [number, number, number] = [0, 0, 0];
-
-  for (let channel = 0; channel < 3; channel += 1) {
-    const c00 = data[base000 + channel] * (1 - fr) + data[base100 + channel] * fr;
-    const c10 = data[base010 + channel] * (1 - fr) + data[base110 + channel] * fr;
-    const c01 = data[base001 + channel] * (1 - fr) + data[base101 + channel] * fr;
-    const c11 = data[base011 + channel] * (1 - fr) + data[base111 + channel] * fr;
-
-    const c0 = c00 * (1 - fg) + c10 * fg;
-    const c1 = c01 * (1 - fg) + c11 * fg;
-
-    out[channel] = c0 * (1 - fb) + c1 * fb;
-  }
-
-  return out;
-}
-
-/**
  * A short content signature, used to keep render caches keyed by profile id
  * honest when a preset is overwritten with a different LUT under the same id.
  * FNV-1a over a strided sample of the table — cheap enough to run per render.
@@ -228,7 +171,7 @@ export function cubeLutSignature(lut: CubeLut): string {
  * negative-to-positive conversion LUT.
  */
 export function isInvertingCubeLut(lut: CubeLut) {
-  const [r, g, b] = sampleCubeLut(lut, lut.domainMin[0], lut.domainMin[1], lut.domainMin[2]);
+  const [r, g, b] = lut.data;
   return (r + g + b) / 3 > 0.5;
 }
 

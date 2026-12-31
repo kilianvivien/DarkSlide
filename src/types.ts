@@ -1,3 +1,4 @@
+import type { ContactSheetPage } from './utils/contactSheetLayout';
 import type { ExportFile } from './utils/nativeExport';
 
 export type FilmType = 'color' | 'bw';
@@ -378,6 +379,8 @@ export interface SidecarFile {
   labStyleId?: string | null;
   // Missing in files written by 1.3 and earlier.
   analysis?: ConversionAnalysis;
+  // Missing in files written by 1.4 and earlier.
+  flatField?: FlatFieldChoice | null;
 }
 
 /**
@@ -479,6 +482,10 @@ export interface SourceMetadata {
   decoderColorProfileId?: ColorProfileId | null;
   unsupportedColorProfileName?: string | null;
   nativePath?: string | null;
+  // When the file last changed, as it was opened. Null or missing when unknown.
+  modifiedMs?: number | null;
+  // Only for RAW files.
+  capture?: CaptureSetup;
 }
 
 // What the app measured on a negative. Saved with an edit, so a later version
@@ -533,6 +540,30 @@ export interface RawDecodeResult {
   // Set when `data` is camera-native RGB: camera -> sRGB, applied after
   // inversion (see decode_raw_pixels in src-tauri/src/lib.rs).
   cameraColorMatrix?: ColorMatrix | null;
+  optics?: RawOptics | null;
+  camera?: string | null;
+}
+
+export interface RawOptics {
+  lens: string | null;
+  /** In millimetres. */
+  focalLength: number | null;
+  /** As an f-number. */
+  aperture: number | null;
+}
+
+/** What a scan was taken with. Null for what the camera did not note. */
+export interface CaptureSetup {
+  camera: string | null;
+  lens: string | null;
+  focalMm: number | null;
+  aperture: number | null;
+}
+
+/** A flat-field reference as it was when it was chosen. */
+export interface FlatFieldChoice {
+  id: string;
+  revision: number;
 }
 
 export interface WorkspaceDocument {
@@ -554,6 +585,9 @@ export interface WorkspaceDocument {
   // Set when a 1.3 edit was reopened: its own analysis and today's, so the
   // user can switch between the two.
   conversionUpdate?: { saved: ConversionAnalysis; current: ConversionAnalysis; active: 'saved' | 'current'; savedGains?: Pick<ConversionSettings, 'redBalance' | 'greenBalance' | 'blueBalance'> } | null;
+  // What the pixels were corrected with. Null for none; missing when the file
+  // is not a RAW, or in an edit from before 1.5.
+  flatField?: FlatFieldChoice | null;
   lightSourceId?: string | null;
   cropSource?: CropSource | null;
   rawImportProfile?: FilmProfile | null;
@@ -565,6 +599,8 @@ export interface WorkspaceDocument {
   renderRevision: number;
   status: 'idle' | 'loading' | 'ready' | 'processing' | 'exporting' | 'error';
   dirty: boolean;
+  // Opened with the edit DarkSlide remembered for this scan.
+  restoredEdit?: true;
   errorCode?: string;
 }
 
@@ -719,13 +755,11 @@ export interface ContactSheetCell {
 }
 
 export interface ContactSheetRequest {
+  /** As many as `page` has places. */
   cells: ContactSheetCell[];
-  columns: number;
-  cellMaxDimension: number;
-  margin: number;
+  page: ContactSheetPage;
   backgroundColor: [number, number, number];
   showCaptions: boolean;
-  captionFontSize: number;
   exportOptions: ExportOptions;
   settingsPerCell: ConversionSettings[];
   profilePerCell: FilmProfile[];

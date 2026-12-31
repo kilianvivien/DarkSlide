@@ -45,8 +45,10 @@ export async function primeExportNotificationsPermission() {
     return;
   }
 
+  // Not awaited: the export must not stand still behind a question that the
+  // user may not see or answer.
   try {
-    await Notification.requestPermission();
+    void Promise.resolve(Notification.requestPermission()).catch(() => undefined);
   } catch {
     // Ignore browser permission failures.
   }

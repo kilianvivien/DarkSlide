@@ -1,5 +1,6 @@
 import { ConversionSettings, DustMark } from '../types';
-import { getCropPixelBounds, getTransformedDimensions, normalizeCrop } from './imagePipeline';
+import { getCropPixelBounds, getTransformedDimensions, normalizeCrop } from './cropGeometry';
+import type { DustView } from './dustSearch';
 import { clamp } from './math';
 
 function rotatePoint(x: number, y: number, radians: number) {
@@ -239,8 +240,9 @@ export function getSourceBounds(settings: ConversionSettings, imageWidth: number
   };
 }
 
-/** Leaves out marks outside the crop. The bounds of a rotated crop reach past its corners. */
-export function getVisibleMarks(marks: DustMark[], settings: ConversionSettings, imageWidth: number, imageHeight: number) {
-  const visible = new Set(projectDustMarksToTransformedSpace(marks, settings, imageWidth, imageHeight).map((mark) => mark.id));
-  return marks.filter((mark) => visible.has(mark.id));
+/** The crop, for leaving out marks outside it. The bounds of a rotated one reach past its corners. */
+export function getDustView(settings: ConversionSettings, imageWidth: number, imageHeight: number): DustView {
+  const { cropBounds, rotatedWidth, rotatedHeight, radians } = getDustGeometry(settings, imageWidth, imageHeight);
+  const { x, y, width, height } = cropBounds;
+  return { cosine: Math.cos(radians), sine: Math.sin(radians), rotatedWidth, rotatedHeight, x, y, width, height };
 }
