@@ -213,7 +213,7 @@ describe('CropPane', () => {
     expect(screen.getByRole('button', { name: /^free/i })).not.toHaveClass('bg-zinc-100');
   });
 
-  it('highlights 35mm for a manually edited 3:2 crop and shows its size', () => {
+  it('shows a crop drawn without a format as Free, even when it is close to one', () => {
     renderCropPane({
       cropSource: 'manual',
       crop: { x: 0.2, y: 0.2, width: 742 / 1200, height: 495 / 800, aspectRatio: null },
@@ -222,8 +222,8 @@ describe('CropPane', () => {
     });
 
     const format35mm = screen.getAllByRole('button', { name: /^35mm/i })[0];
-    expect(format35mm.parentElement).toHaveClass('bg-zinc-100');
-    expect(screen.getByRole('button', { name: /^free/i })).not.toHaveClass('bg-zinc-100');
+    expect(format35mm.parentElement).not.toHaveClass('bg-zinc-100');
+    expect(screen.getByRole('button', { name: /^free/i })).toHaveClass('bg-zinc-100');
     expect(screen.getByTestId('crop-current-size')).toHaveTextContent('742 × 495 px');
   });
 

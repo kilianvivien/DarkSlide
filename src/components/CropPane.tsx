@@ -7,9 +7,9 @@ import {
   Ruler,
   ScanLine,
 } from 'lucide-react';
-import { ASPECT_RATIOS } from '../constants';
 import { CropSettings, CropTab } from '../types';
 import { formatAspectRatio } from '../utils/aspectRatio';
+import { matchCropFormat, type Orientation, RATIO_GROUPS, type RatioGroup } from '../utils/cropFormats';
 import { createCenteredAspectCrop, rotateCropClockwise } from '../utils/cropGeometry';
 import { Slider } from './Slider';
 import { ARMED, SECTION_TITLE, segmentTrack, segmentItem, PRIMARY_BUTTON } from './ui';
@@ -27,62 +27,8 @@ function RatioShape({ aspect }: { aspect: number }) {
   );
 }
 
-type Orientation = 'landscape' | 'portrait';
-
-// A free or auto crop within this relative error of a preset is shown as that
-// preset, so the pane reflects what the crop already is.
-const CROP_RATIO_MATCH_TOLERANCE = 0.035;
-
-type RatioGroup = {
-  key: string;
-  label: string;
-  category: CropTab;
-  gauge?: '35mm' | 'Medium Format';
-  portrait: number;
-  landscape: number;
-  square: boolean;
-};
-
 const CROP_TABS: CropTab[] = ['Film', 'Print', 'Social', 'Digital'];
 const FILM_GAUGES: Array<'35mm' | 'Medium Format'> = ['35mm', 'Medium Format'];
-
-function buildRatioGroups() {
-  const groups: RatioGroup[] = [];
-  const seenKeys = new Set<string>();
-
-  for (const ratio of ASPECT_RATIOS) {
-    if (ratio.value === null || !ratio.category) {
-      continue;
-    }
-
-    const key = ratio.category === 'Film'
-      ? `Film:${ratio.gauge}:${ratio.format}`
-      : `${ratio.category}:${Math.min(ratio.value, 1 / ratio.value).toFixed(5)}`;
-
-    if (seenKeys.has(key)) {
-      continue;
-    }
-
-    const square = Math.abs(ratio.value - 1) < 0.0001;
-    const landscape = square ? 1 : Math.max(ratio.value, 1 / ratio.value);
-    const portrait = square ? 1 : Math.min(ratio.value, 1 / ratio.value);
-
-    groups.push({
-      key,
-      label: ratio.format ?? ratio.name,
-      category: ratio.category,
-      gauge: ratio.gauge,
-      portrait,
-      landscape,
-      square,
-    });
-    seenKeys.add(key);
-  }
-
-  return groups;
-}
-
-const RATIO_GROUPS = buildRatioGroups();
 
 interface CropPaneProps {
   crop: CropSettings;
@@ -143,40 +89,14 @@ export const CropPane = memo(function CropPane({
     return grouped;
   }, []);
 
-  const currentCropAspect = useMemo(() => {
-    const cropWidth = crop.width * imageWidth;
-    const cropHeight = crop.height * imageHeight;
-    return cropHeight > 0 ? cropWidth / cropHeight : null;
-  }, [crop.height, crop.width, imageHeight, imageWidth]);
-
-  // Only crops DarkSlide set or the user drew (not the untouched full frame)
-  // are matched to a preset.
-  const selectedCurrentRatioGroup = useMemo(() => {
-    if (!cropSource || !currentCropAspect) return null;
-
-    let closest: { group: RatioGroup; orientation: Orientation; error: number } | null = null;
-    for (const group of ratioGroupsByTab[cropTab]) {
-      const candidates: Array<{ orientation: Orientation; value: number }> = group.square
-        ? [{ orientation: 'landscape', value: 1 }]
-        : [
-          { orientation: 'landscape', value: group.landscape },
-          { orientation: 'portrait', value: group.portrait },
-        ];
-
-      for (const candidate of candidates) {
-        const error = Math.abs(currentCropAspect - candidate.value) / candidate.value;
-        if (!closest || error < closest.error) {
-          closest = { group, orientation: candidate.orientation, error };
-        }
-      }
-    }
-
-    return closest && closest.error <= CROP_RATIO_MATCH_TOLERANCE ? closest : null;
-  }, [cropSource, cropTab, currentCropAspect, ratioGroupsByTab]);
+  const selectedCurrentRatioGroup = useMemo(
+    () => matchCropFormat(crop, cropSource, imageWidth, imageHeight, cropTab),
+    [crop, cropSource, cropTab, imageHeight, imageWidth],
+  );
 
   const handleRotate = () => {
     const nextRotation = (rotation + 90) % 360;
-    onRotate(nextRotation, rotateCropClockwise(crop));
+    onRotate(nextRotation, rotateCropClockwise(selectedCurrentRatioGroup ? { ...crop, aspectRatio: selectedCurrentRatioGroup.value } : crop));
   };
 
   const handleAspectChange = (aspect: number | null) => {

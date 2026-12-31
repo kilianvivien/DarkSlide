@@ -58,6 +58,7 @@ import { computePanTranslate, PanGeometry, WheelZoomOptions } from '../hooks/use
 import { ToolRail } from './ToolRail';
 import { InspectorHeader } from './InspectorHeader';
 import { CanvasToolbar } from './CanvasToolbar';
+import { withShownFormat } from '../utils/cropFormats';
 import { rotateCropClockwise } from '../utils/cropGeometry';
 import { Filmstrip } from './Filmstrip';
 import { FilmStripArt } from './FilmStripArt';
@@ -588,6 +589,9 @@ export function AppShell({
     };
   }, [fitScale, logicalPreviewSize.height, logicalPreviewSize.width, panGeometryRef, viewportRef]);
 
+  const overlayCrop = useMemo(() => documentState && withShownFormat(
+    documentState.settings.crop, documentState.cropSource, cropImageSize.width, cropImageSize.height, cropTab,
+  ), [cropImageSize.height, cropImageSize.width, cropTab, documentState]);
   const panTransformStyle = useMemo(() => {
     const viewportWidth = viewportRef.current?.clientWidth ?? 1;
     const viewportHeight = viewportRef.current?.clientHeight ?? 1;
@@ -1049,7 +1053,7 @@ export function AppShell({
                           )}
                           {isCropOverlayVisible && comparisonMode === 'processed' && (
                             <CropOverlay
-                              crop={documentState.settings.crop}
+                              crop={overlayCrop ?? documentState.settings.crop}
                               imageWidth={cropImageSize.width}
                               imageHeight={cropImageSize.height}
                               levelAngle={documentState.settings.levelAngle}
