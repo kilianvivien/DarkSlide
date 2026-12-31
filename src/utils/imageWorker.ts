@@ -83,6 +83,7 @@ import { extractExifMetadata, extractRasterColorProfile } from './imageMetadata'
 import { type DustScanOptions, type DustSource, findDust, getDustRequest } from './dustSearch';
 import { findScannerDust, type ScanTrace, traceScan } from './scannerDust';
 import { getPictureArea, type HorizonResult } from './autoLevel';
+import { shortenCaption } from './contactSheetLayout';
 import { findFilmFrame } from './filmFrame';
 import { detectFrame } from './frameDetection';
 import { getPreviewSize, getReducedPreviewSizes } from './previewLevels';
@@ -2334,34 +2335,30 @@ function handleContactSheetCell(payload: ContactSheetCellRequest): ContactSheetC
 }
 
 async function handleContactSheet(payload: ContactSheetLayoutRequest, report: ProgressReport) {
-  const columns = clamp(Math.round(payload.columns), 1, 8);
-  const rows = Math.max(1, Math.ceil(payload.images.length / columns));
-  const captionHeight = payload.showCaptions ? payload.captionFontSize + 8 : 0;
-  const totalWidth = columns * payload.cellMaxDimension + (columns + 1) * payload.margin;
-  const totalHeight = rows * (payload.cellMaxDimension + captionHeight) + (rows + 1) * payload.margin;
-  const canvas = new OffscreenCanvas(totalWidth, totalHeight);
+  const { page } = payload;
+  const canvas = new OffscreenCanvas(page.width, page.height);
   const context = canvas.getContext('2d', { willReadFrequently: true });
   if (!context) {
     throw new Error('Could not create contact sheet canvas.');
   }
 
   context.fillStyle = `rgb(${payload.backgroundColor[0]} ${payload.backgroundColor[1]} ${payload.backgroundColor[2]})`;
-  context.fillRect(0, 0, totalWidth, totalHeight);
+  context.fillRect(0, 0, page.width, page.height);
   context.textAlign = 'center';
   context.textBaseline = 'top';
-  context.font = `${payload.captionFontSize}px monospace`;
+  context.font = `${page.captionFontSize}px monospace`;
   context.fillStyle = payload.backgroundColor[0] + payload.backgroundColor[1] + payload.backgroundColor[2] > 382 ? '#111111' : '#f4f4f5';
+  // A cell on paper has the size that was asked for, even when the scan is smaller.
+  const most = page.ppi === null ? 1 : Infinity;
+  if (page.ppi !== null) context.imageSmoothingQuality = 'high';
 
   for (const [index, imageData] of payload.images.entries()) {
-    const col = index % columns;
-    const row = Math.floor(index / columns);
-    const cellX = payload.margin + col * (payload.cellMaxDimension + payload.margin);
-    const cellY = payload.margin + row * (payload.cellMaxDimension + captionHeight + payload.margin);
-    const scale = Math.min(payload.cellMaxDimension / imageData.width, payload.cellMaxDimension / imageData.height, 1);
+    const origin = page.origins[index];
+    const scale = Math.min(page.cellSize / imageData.width, page.cellSize / imageData.height, most);
     const drawWidth = Math.max(1, Math.round(imageData.width * scale));
     const drawHeight = Math.max(1, Math.round(imageData.height * scale));
-    const drawX = cellX + Math.round((payload.cellMaxDimension - drawWidth) / 2);
-    const drawY = cellY + Math.round((payload.cellMaxDimension - drawHeight) / 2);
+    const drawX = origin.x + Math.round((page.cellSize - drawWidth) / 2);
+    const drawY = origin.y + Math.round((page.cellSize - drawHeight) / 2);
 
     const cellCanvas = new OffscreenCanvas(imageData.width, imageData.height);
     const cellContext = cellCanvas.getContext('2d', { willReadFrequently: true });
@@ -2373,10 +2370,10 @@ async function handleContactSheet(payload: ContactSheetLayoutRequest, report: Pr
 
     if (payload.showCaptions) {
       context.fillText(
-        payload.labels[index],
-        cellX + payload.cellMaxDimension / 2,
-        cellY + payload.cellMaxDimension + 8,
-        payload.cellMaxDimension,
+        shortenCaption(payload.labels[index], page),
+        origin.x + page.cellSize / 2,
+        origin.y + page.cellSize + page.captionGap,
+        page.cellSize,
       );
     }
   }
@@ -2389,8 +2386,8 @@ async function handleContactSheet(payload: ContactSheetLayoutRequest, report: Pr
 
   return {
     blob,
-    width: totalWidth,
-    height: totalHeight,
+    width: page.width,
+    height: page.height,
     filename: `${sanitizeFilenameBase(payload.exportOptions.filenameBase)}.${getExtensionFromFormat(payload.exportOptions.format)}`,
   } satisfies ContactSheetResult;
 }

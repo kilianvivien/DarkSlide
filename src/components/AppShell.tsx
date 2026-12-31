@@ -1150,7 +1150,7 @@ export function AppShell({
 
               {showContactSheetPreview && (
                 <div className="absolute inset-0 z-30 flex items-center justify-center bg-zinc-950 px-8 pb-6 pt-8">
-                  <ContactSheetPreview cells={contactSheetCells} layout={contactSheet.layout} />
+                  <ContactSheetPreview cells={contactSheetCells} layout={contactSheet.layout} pages={contactSheet.pages} />
                 </div>
               )}
 

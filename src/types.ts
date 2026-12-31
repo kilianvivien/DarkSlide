@@ -1,3 +1,4 @@
+import type { ContactSheetPage } from './utils/contactSheetLayout';
 import type { ExportFile } from './utils/nativeExport';
 
 export type FilmType = 'color' | 'bw';
@@ -754,13 +755,11 @@ export interface ContactSheetCell {
 }
 
 export interface ContactSheetRequest {
+  /** As many as `page` has places. */
   cells: ContactSheetCell[];
-  columns: number;
-  cellMaxDimension: number;
-  margin: number;
+  page: ContactSheetPage;
   backgroundColor: [number, number, number];
   showCaptions: boolean;
-  captionFontSize: number;
   exportOptions: ExportOptions;
   settingsPerCell: ConversionSettings[];
   profilePerCell: FilmProfile[];

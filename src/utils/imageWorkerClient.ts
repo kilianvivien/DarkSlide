@@ -112,9 +112,13 @@ type DocumentCalibration = {
 
 /** The part of a contact sheet request that one frame needs. */
 function getContactSheetCell(sheet: ContactSheetRequest, index: number): ContactSheetCellRequest {
+  const { page } = sheet;
+  // On paper a cropped picture must still fill its cell with pixels of its own.
+  const { crop } = sheet.settingsPerCell[index];
+  const shown = page.ppi === null ? 1 : Math.max(0.05, Math.min(crop.width, crop.height, 1));
   return {
     documentId: sheet.cells[index].documentId,
-    cellMaxDimension: sheet.cellMaxDimension,
+    cellMaxDimension: Math.ceil(page.cellSize / shown),
     outputProfileId: sheet.exportOptions.outputProfileId,
     settings: sheet.settingsPerCell[index],
     profile: sheet.profilePerCell[index],
@@ -2196,17 +2200,14 @@ export class ImageWorkerClient {
         images.push(imageData);
       }
       const result = await this.request<ContactSheetResult>('contact-sheet', {
-        columns: payload.columns,
-        cellMaxDimension: payload.cellMaxDimension,
-        margin: payload.margin,
+        page: payload.page,
         backgroundColor: payload.backgroundColor,
         showCaptions: payload.showCaptions,
-        captionFontSize: payload.captionFontSize,
         exportOptions: payload.exportOptions,
         labels: payload.cells.map((cell) => cell.label),
         images,
       }, images.map((image) => image.data.buffer), partOf(onProgress, 0.9, 1));
-      return finalizeExportBlob(result, payload.exportOptions);
+      return finalizeExportBlob(result, payload.exportOptions, undefined, payload.page.ppi);
     } finally {
       this.noteExportStateChange(-1);
       await releaseActivity();

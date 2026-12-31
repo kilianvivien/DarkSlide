@@ -982,10 +982,10 @@ describe('App import and preview pipeline', () => {
     await flushMicrotasks();
 
     expect(workerState.contactSheet).toHaveBeenCalledTimes(1);
-    const request = workerState.contactSheet.mock.calls[0]?.[0] as { cells: Array<{ label: string }>; settingsPerCell: unknown[]; columns: number };
+    const request = workerState.contactSheet.mock.calls[0]?.[0] as { cells: Array<{ label: string }>; settingsPerCell: unknown[]; page: { columns: number } };
     expect(request.cells.map((cell) => cell.label)).toEqual(['scan-300x200.tiff', 'scan-320x200.tiff']);
     expect(request.settingsPerCell).toHaveLength(2);
-    expect(request.columns).toBe(2);
+    expect(request.page.columns).toBe(2);
     expect(fileBridgeState.saveExportBlob).toHaveBeenCalledWith(expect.any(Blob), 'contact_sheet.jpg', 'image/jpeg');
   });
 

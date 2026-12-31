@@ -1,6 +1,6 @@
-import { memo } from 'react';
-import { LayoutGrid } from 'lucide-react';
-import { ContactSheetLayout, getContactSheetCaptionColor, getContactSheetGeometry } from '../utils/contactSheetLayout';
+import { memo, useState } from 'react';
+import { ChevronLeft, ChevronRight, LayoutGrid } from 'lucide-react';
+import { ContactSheetLayout, ContactSheetPage, getContactSheetCaptionColor, PAPER_SIZES, shortenCaption } from '../utils/contactSheetLayout';
 
 export interface ContactSheetPreviewCell {
   id: string;
@@ -11,13 +11,15 @@ export interface ContactSheetPreviewCell {
 interface ContactSheetPreviewProps {
   cells: ContactSheetPreviewCell[];
   layout: ContactSheetLayout;
+  pages: ContactSheetPage[];
 }
 
 /**
- * Live preview of the contact sheet in the canvas, drawn at the sheet's own
- * pixel geometry (the same as the worker's compositor) and scaled to fit.
+ * Live preview of the contact sheet in the canvas, drawn from the geometry that
+ * the worker's compositor gets and scaled to fit. One page at a time.
  */
-export const ContactSheetPreview = memo(function ContactSheetPreview({ cells, layout }: ContactSheetPreviewProps) {
+export const ContactSheetPreview = memo(function ContactSheetPreview({ cells, layout, pages }: ContactSheetPreviewProps) {
+  const [wantedPage, setWantedPage] = useState(0);
   if (cells.length === 0) {
     return (
       <div className="flex flex-col items-center gap-3 text-center">
@@ -28,22 +30,25 @@ export const ContactSheetPreview = memo(function ContactSheetPreview({ cells, la
     );
   }
 
-  const geometry = getContactSheetGeometry(layout, cells.length);
-  const cell = layout.cellMaxDimension;
+  const pageIndex = Math.min(wantedPage, pages.length - 1);
+  const page = pages[pageIndex];
+  const cell = page.cellSize;
+  const firstCell = pages.slice(0, pageIndex).reduce((sum, { origins }) => sum + origins.length, 0);
+  const paper = layout.paper && PAPER_SIZES[layout.paper.size].label;
   const captionColor = getContactSheetCaptionColor(layout.background);
 
   return (
     <div className="flex h-full w-full flex-col items-center justify-center gap-3">
       <svg
         role="img"
-        aria-label={`Contact sheet preview, ${cells.length} frames in ${geometry.columns} columns`}
-        viewBox={`0 0 ${geometry.width} ${geometry.height}`}
+        aria-label={`Contact sheet preview, ${cells.length} frames in ${page.columns} columns${pages.length > 1 ? `, page ${pageIndex + 1} of ${pages.length}` : ''}`}
+        viewBox={`0 0 ${page.width} ${page.height}`}
         preserveAspectRatio="xMidYMid meet"
         className="min-h-0 w-full flex-1 drop-shadow-[0_20px_40px_rgba(0,0,0,0.55)]"
       >
-        <rect width={geometry.width} height={geometry.height} fill={layout.background} />
-        {cells.map((entry, index) => {
-          const origin = geometry.cellOrigin(index);
+        <rect width={page.width} height={page.height} fill={layout.background} />
+        {cells.slice(firstCell, firstCell + page.origins.length).map((entry, index) => {
+          const origin = page.origins[index];
           return (
             <g key={entry.id}>
               {entry.thumbnailUrl ? (
@@ -61,23 +66,34 @@ export const ContactSheetPreview = memo(function ContactSheetPreview({ cells, la
               {layout.showCaptions && (
                 <text
                   x={origin.x + cell / 2}
-                  y={origin.y + cell + 8}
+                  y={origin.y + cell + page.captionGap}
                   fill={captionColor}
                   fontFamily="monospace"
-                  fontSize={layout.captionFontSize}
+                  fontSize={page.captionFontSize}
                   textAnchor="middle"
                   dominantBaseline="hanging"
                 >
-                  {entry.label}
+                  {shortenCaption(entry.label, page)}
                 </text>
               )}
             </g>
           );
         })}
       </svg>
-      <p className="shrink-0 font-mono text-[11px] tabular-nums text-zinc-500">
-        {geometry.width} × {geometry.height} px · {cells.length} {cells.length === 1 ? 'frame' : 'frames'}
-      </p>
+      <div className="flex shrink-0 items-center gap-3 font-mono text-[11px] tabular-nums text-zinc-500">
+        {pages.length > 1 && (
+          <span className="flex items-center gap-1">
+            <button type="button" aria-label="Previous page" disabled={pageIndex === 0} onClick={() => setWantedPage(pageIndex - 1)} className="grid h-6 w-6 place-items-center rounded text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-30">
+              <ChevronLeft size={13} />
+            </button>
+            Page {pageIndex + 1} of {pages.length}
+            <button type="button" aria-label="Next page" disabled={pageIndex === pages.length - 1} onClick={() => setWantedPage(pageIndex + 1)} className="grid h-6 w-6 place-items-center rounded text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-30">
+              <ChevronRight size={13} />
+            </button>
+          </span>
+        )}
+        <span>{paper ? `${paper} · ` : ''}{page.width} × {page.height} px · {cells.length} {cells.length === 1 ? 'frame' : 'frames'}</span>
+      </div>
     </div>
   );
 });

@@ -1,5 +1,6 @@
 // Runs in a real browser: reads a RAW, compares it with the desktop engine's
 // pixels, and exports both as 16-bit TIFFs. Started by browser.mjs.
+import { getContactSheetPages } from '../../src/utils/contactSheetLayout';
 import UTIF from 'utif';
 import { createDefaultSettings, DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS, FILM_PROFILES } from '../../src/constants';
 import { readBlobBytes } from '../../src/utils/binaryEncoding';
@@ -119,7 +120,8 @@ const bench = {
     const exported = async () => digest((await client.export({ documentId: 'frame-0', settings, isColor: true, profileId: profile.id, filmType: 'negative', options })).blob as Blob);
     const sheet = async () => digest((await client.contactSheet({
       cells: [0, 1].map((index) => ({ documentId: `frame-${index}`, label: `${index}` })),
-      columns: 2, cellMaxDimension: 512, margin: 8, backgroundColor: [0, 0, 0], showCaptions: false, captionFontSize: 12,
+      page: getContactSheetPages({ paper: null, columns: 2, cellMaxDimension: 512, margin: 8, showCaptions: false, captionFontSize: 12 }, 2)[0],
+      backgroundColor: [0, 0, 0], showCaptions: false,
       exportOptions: { ...options, format: 'image/png', bitDepth: 8 },
       settingsPerCell: [settings, settings], profilePerCell: [profile, profile],
       colorManagementPerCell: [0, 1].map(() => ({ ...DEFAULT_COLOR_MANAGEMENT })),

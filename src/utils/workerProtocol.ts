@@ -57,6 +57,7 @@ export interface EvictPreviewsPayload {
 /** One frame of a contact sheet, converted at cell size. */
 export interface ContactSheetCellRequest {
   documentId: string;
+  /** The picture is made from the smallest preview whose long side has this many pixels. */
   cellMaxDimension: number;
   outputProfileId: ColorProfileId;
   settings: ConversionSettings;
@@ -75,7 +76,7 @@ export interface ContactSheetCellResult { imageData: ImageData }
 
 export type ContactSheetLayoutRequest = Pick<
   ContactSheetRequest,
-  'columns' | 'cellMaxDimension' | 'margin' | 'backgroundColor' | 'showCaptions' | 'captionFontSize' | 'exportOptions'
+  'page' | 'backgroundColor' | 'showCaptions' | 'exportOptions'
 > & { labels: string[]; images: ImageData[] };
 
 export interface DetectFramePayload {

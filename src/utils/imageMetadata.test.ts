@@ -100,6 +100,26 @@ describe('image metadata helpers', () => {
     expect(await finalized.blob.arrayBuffer()).toEqual(await sourceBlob.arrayBuffer());
   });
 
+  it('says how large a page prints, with and without other metadata', async () => {
+    for (const embedMetadata of [true, false]) {
+      const options = { format: 'image/jpeg' as const, bitDepth: 8 as const, quality: 0.9, filenameBase: 'x', embedMetadata, outputProfileId: 'srgb' as const, embedOutputProfile: true, saveSidecar: false, targetMaxDimension: null };
+      const jpeg = await finalizeExportBlob({ blob: new Blob([base64ToUint8Array(JPEG_BASE64)], { type: 'image/jpeg' }) }, options, undefined, 300);
+      const bytes = new Uint8Array(await jpeg.blob.arrayBuffer());
+      expect([...bytes.slice(0, 18)]).toEqual([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 1, 1, 44, 1, 44]);
+      if (embedMetadata) {
+        const loaded = piexif.load(await blobToBinaryString(jpeg.blob));
+        expect(loaded['0th'][piexif.ImageIFD.XResolution]).toEqual([300, 1]);
+        expect(loaded['0th'][piexif.ImageIFD.ResolutionUnit]).toBe(2);
+      }
+
+      const png = await finalizeExportBlob({ blob: new Blob([base64ToUint8Array(PNG_BASE64)], { type: 'image/png' }) }, { ...options, format: 'image/png' }, undefined, 300);
+      const text = await blobToBinaryString(png.blob);
+      const at = text.indexOf('pHYs');
+      expect(at).toBe(37);
+      expect(text.slice(at + 4, at + 13)).toBe('\0\0\x2e\x23\0\0\x2e\x23\x01');
+    }
+  });
+
   it('injects a PNG Software text chunk for metadata-enabled exports', async () => {
     const blob = new Blob([base64ToUint8Array(PNG_BASE64)], { type: 'image/png' });
     const injected = await injectPngTextChunk(blob, 'Software', 'DarkSlide');

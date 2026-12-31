@@ -3,7 +3,7 @@ import { Download, FileImage, FolderOpen, LayoutGrid, Loader2, Minus, Palette, P
 import { BROWSER_FILE_TYPES } from '../constants';
 import { ContactSheetController } from '../hooks/useContactSheet';
 import { getColorProfileDescription } from '../utils/colorProfiles';
-import { CONTACT_SHEET_MAX_COLUMNS, ContactSheetCellSize } from '../utils/contactSheetLayout';
+import { CONTACT_SHEET_MAX_COLUMNS, ContactSheetCellSize, ContactSheetPaper, DEFAULT_CONTACT_SHEET_PAPER, PAPER_SIZES, PaperSize, screenToMm } from '../utils/contactSheetLayout';
 import { isDesktopShell } from '../utils/fileBridge';
 import { ColorProfileId } from '../types';
 import { Slider } from './Slider';
@@ -14,6 +14,14 @@ const CELL_SIZES: Array<{ label: string; value: ContactSheetCellSize }> = [
   { label: 'Medium', value: 512 },
   { label: 'Large', value: 1024 },
 ];
+
+const SHEET_SIZES: Array<{ label: string; value: PaperSize | null }> = [
+  { label: 'Pixels', value: null },
+  { label: PAPER_SIZES.a4.label, value: 'a4' },
+  { label: PAPER_SIZES.letter.label, value: 'letter' },
+];
+
+const PRINT_PPI = [150, 300];
 
 const BACKGROUNDS = [
   { label: 'Black', value: '#000000' },
@@ -36,6 +44,8 @@ export const ContactSheetPane = memo(function ContactSheetPane({ sheet }: Contac
   const desktopShell = isDesktopShell();
   const { layout, setLayout } = sheet;
   const busy = sheet.isGenerating;
+  const { paper } = layout;
+  const setPaper = (patch: Partial<ContactSheetPaper>) => setLayout({ paper: { ...(paper ?? DEFAULT_CONTACT_SHEET_PAPER), ...patch } });
   const isCustomBackground = !BACKGROUNDS.some((swatch) => swatch.value === layout.background.toLowerCase());
 
   return (
@@ -161,6 +171,39 @@ export const ContactSheetPane = memo(function ContactSheetPane({ sheet }: Contac
             <h2 className={SECTION_TITLE}>
               <Settings2 size={12} /> Layout
             </h2>
+            <p className={`mb-1.5 ${FIELD_LABEL}`}>Sheet Size</p>
+            <div role="radiogroup" aria-label="Sheet size" {...segmentTrack(SHEET_SIZES.length, SHEET_SIZES.findIndex((option) => option.value === (paper?.size ?? null)), 'mb-3')}>
+              {SHEET_SIZES.map((option) => (
+                <button
+                  key={option.label}
+                  type="button"
+                  role="radio"
+                  aria-checked={(paper?.size ?? null) === option.value}
+                  onClick={() => (option.value ? setPaper({ size: option.value }) : setLayout({ paper: null }))}
+                  className={segmentItem((paper?.size ?? null) === option.value)}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+            {paper && (
+              <div className="mb-3 grid grid-cols-[1.3fr_1fr] gap-2">
+                <div role="radiogroup" aria-label="Page orientation" {...segmentTrack(2, paper.landscape ? 1 : 0)}>
+                  {[false, true].map((landscape) => (
+                    <button key={String(landscape)} type="button" role="radio" aria-checked={paper.landscape === landscape} onClick={() => setPaper({ landscape })} className={segmentItem(paper.landscape === landscape)}>
+                      {landscape ? 'Landscape' : 'Portrait'}
+                    </button>
+                  ))}
+                </div>
+                <div role="radiogroup" aria-label="Print resolution" {...segmentTrack(PRINT_PPI.length, PRINT_PPI.indexOf(paper.ppi))}>
+                  {PRINT_PPI.map((ppi) => (
+                    <button key={ppi} type="button" role="radio" aria-checked={paper.ppi === ppi} onClick={() => setPaper({ ppi })} className={segmentItem(paper.ppi === ppi)}>
+                      {ppi} ppi
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <div className="mb-3 flex items-center justify-between">
               <span className={FIELD_LABEL}>Columns</span>
               <div className="flex items-center rounded-md border border-zinc-800 bg-zinc-900/60">
@@ -185,6 +228,8 @@ export const ContactSheetPane = memo(function ContactSheetPane({ sheet }: Contac
                 </button>
               </div>
             </div>
+            {!paper && (
+            <>
             <p className={`mb-1.5 ${FIELD_LABEL}`}>Cell Size</p>
             <div role="radiogroup" aria-label="Cell size" {...segmentTrack(CELL_SIZES.length, CELL_SIZES.findIndex((option) => option.value === layout.cellMaxDimension), 'mb-3')}>
               {CELL_SIZES.map((option) => (
@@ -200,7 +245,20 @@ export const ContactSheetPane = memo(function ContactSheetPane({ sheet }: Contac
                 </button>
               ))}
             </div>
-            <Slider label="Margin" value={layout.margin} min={0} max={64} unit="px" onChange={(margin) => setLayout({ margin })} />
+            </>
+            )}
+            {paper && (
+              <Slider label="Page Margin" value={paper.marginMm} min={0} max={30} unit=" mm" onChange={(marginMm) => setPaper({ marginMm })} />
+            )}
+            <Slider
+              label={paper ? 'Gap' : 'Margin'}
+              value={layout.margin}
+              min={0}
+              max={64}
+              unit="px"
+              valueLabel={paper ? `${screenToMm(layout.margin).toFixed(1)} mm` : undefined}
+              onChange={(margin) => setLayout({ margin })}
+            />
           </section>
 
           <section>
@@ -246,7 +304,7 @@ export const ContactSheetPane = memo(function ContactSheetPane({ sheet }: Contac
               Show file names
             </label>
             {layout.showCaptions && (
-              <Slider label="Caption Size" value={layout.captionFontSize} min={12} max={24} unit="px" onChange={(captionFontSize) => setLayout({ captionFontSize })} />
+              <Slider label="Caption Size" value={layout.captionFontSize} min={12} max={24} unit="px" valueLabel={paper ? `${layout.captionFontSize * 0.75} pt` : undefined} onChange={(captionFontSize) => setLayout({ captionFontSize })} />
             )}
           </section>
 
@@ -330,7 +388,7 @@ export const ContactSheetPane = memo(function ContactSheetPane({ sheet }: Contac
               ? 'Building sheet…'
               : sheet.cells.length === 0
                 ? (sheet.source === 'files' ? 'Add files to lay out' : 'No frames to lay out')
-                : `Export sheet of ${sheet.cells.length} ${sheet.cells.length === 1 ? 'frame' : 'frames'}`}
+                : `Export ${sheet.pages.length > 1 ? `${sheet.pages.length} pages` : 'sheet'} of ${sheet.cells.length} ${sheet.cells.length === 1 ? 'frame' : 'frames'}`}
           </span>
         </button>
       </div>

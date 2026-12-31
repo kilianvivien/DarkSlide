@@ -9,6 +9,7 @@ const fileBridgeState = vi.hoisted(() => ({
   isDesktopShell: vi.fn(() => false),
   saveExportBlob: vi.fn(async () => 'saved' as const),
   saveToDirectory: vi.fn(),
+  openDirectory: vi.fn(),
   openMultipleImageFiles: vi.fn(),
   openImageFolder: vi.fn(),
 }));
@@ -118,5 +119,44 @@ describe('useContactSheet', () => {
     expect(request.settingsPerCell[0]).toMatchObject({ exposure: 15, rotation: 0, crop: { width: 1 } });
     // The temporary decode is released after the sheet is written.
     expect(worker.disposeDocument).toHaveBeenCalledWith(request.cells[0]?.documentId);
+  });
+
+  it('writes one file per page, in the order of the filmstrip', async () => {
+    fileBridgeState.saveExportBlob.mockClear();
+    const tabs = Array.from({ length: 40 }, (_, index) => createTab(`f${index}`));
+    const { result, worker, onSaved } = setup(tabs);
+    act(() => result.current.setLayout({ paper: { size: 'a4', landscape: false, marginMm: 10, ppi: 300 } }));
+    const perPage = result.current.pages.map((page) => page.origins.length);
+    expect(perPage.length).toBeGreaterThan(1);
+    worker.contactSheet.mockImplementation(async (request: unknown) => ({
+      blob: new Blob(['x']), width: 10, height: 10,
+      filename: `${(request as { exportOptions: { filenameBase: string } }).exportOptions.filenameBase}.jpg`,
+    }));
+
+    await act(async () => { await result.current.generate(); });
+
+    const requests = worker.contactSheet.mock.calls.map(([request]) => request as { cells: Array<{ documentId: string }>; exportOptions: { filenameBase: string } });
+    expect(requests.map((request) => request.cells.length)).toEqual(perPage);
+    expect(requests.flatMap((request) => request.cells.map((cell) => cell.documentId))).toEqual(tabs.map((tab) => tab.id));
+    expect(requests[1].exportOptions.filenameBase).toBe('contact_sheet-02');
+    expect(fileBridgeState.saveExportBlob).toHaveBeenCalledTimes(perPage.length);
+    expect(onSaved).toHaveBeenCalledWith(`Saved ${perPage.length} pages, contact_sheet-01.jpg to contact_sheet-0${perPage.length}.jpg.`);
+  });
+
+  it('asks for the folder once on the desktop, and stops when none is chosen', async () => {
+    fileBridgeState.isDesktopShell.mockReturnValue(true);
+    try {
+      const { result, worker } = setup(Array.from({ length: 40 }, (_, index) => createTab(`f${index}`)));
+      act(() => result.current.setLayout({ paper: { size: 'letter', landscape: true, marginMm: 10, ppi: 300 } }));
+      fileBridgeState.openDirectory.mockReset().mockResolvedValueOnce(null).mockResolvedValue('/sheets');
+      await act(async () => { await result.current.generate(); });
+      expect(worker.contactSheet).not.toHaveBeenCalled();
+      await act(async () => { await result.current.generate(); });
+      expect(fileBridgeState.openDirectory).toHaveBeenCalledTimes(2);
+      expect(fileBridgeState.saveToDirectory).toHaveBeenCalledTimes(result.current.pages.length);
+      expect(fileBridgeState.saveToDirectory).toHaveBeenLastCalledWith(expect.any(Blob), expect.any(String), '/sheets');
+    } finally {
+      fileBridgeState.isDesktopShell.mockReturnValue(false);
+    }
   });
 });
