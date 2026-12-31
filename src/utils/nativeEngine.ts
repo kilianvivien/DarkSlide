@@ -1,18 +1,17 @@
-import type { DustDetectRequest, DustMark } from '../types';
+import type { DustMark } from '../types';
 import { MAX_HIGH_DEPTH_RAW_PIXELS } from '../constants';
 import type { ProgressReport } from './activityStore';
 import { appendDiagnostic } from './diagnostics';
-import { judgeDust } from './dustEvidence';
-import { getVisibleMarks } from './dustGeometry';
+import { type DustReport, toDustMarks } from './dustSearch';
 import type { FilmBaseMeasure } from './filmBaseFinder';
 import type { FlatFieldProfile } from './flatField';
-import { nameFindings, type NativeDustFindings, type NativeDustPlan, packDustRequest, packFilmBaseRequest, packOverviewRequest } from './nativeAnalysis';
+import { type NativeDustPlan, packDustRequest, packFilmBaseRequest, packOverviewRequest } from './nativeAnalysis';
 import { getReducedPreviewSizes } from './previewLevels';
 import { decodeRawHeader, mirrorFromExifOrientation, normalizeRawIpcBuffer } from './rawImport';
 import { getOverviewBytes, type RawOverview } from './rawOverview';
 
 // Sends requests to the desktop engine. The analysis functions return
-// `undefined` when it cannot do them; the worker then measures the same numbers.
+// `undefined` when it cannot do them; the worker then runs the same code through WebAssembly.
 
 function noteFallback(step: string, error: unknown) {
   appendDiagnostic({
@@ -67,11 +66,10 @@ export async function readOverviewNatively(path: string, payload: ArrayBuffer, f
   }
 }
 
-export async function findDustNatively(plan: NativeDustPlan, settings: DustDetectRequest['settings'], report: ProgressReport): Promise<DustMark[] | undefined> {
+export async function findDustNatively(plan: NativeDustPlan, report: ProgressReport): Promise<DustMark[] | undefined> {
   try {
     const id = crypto.randomUUID();
-    const findings = nameFindings(await invokeWithProgress<NativeDustFindings>('search_dust', id, packDustRequest(id, plan), report));
-    return getVisibleMarks(judgeDust(plan.scan, plan.options, findings, plan.scannerDust), settings, plan.scan.width, plan.scan.height);
+    return toDustMarks(await invokeWithProgress<DustReport>('search_dust', id, packDustRequest(id, plan), report));
   } catch (error) {
     noteFallback('dust', error);
     return undefined;

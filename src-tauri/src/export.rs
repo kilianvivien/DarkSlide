@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use darkslide_core::repair::{Mark, Repair, Shape};
+use darkslide_core::repair::{Mark, Repair};
 use darkslide_core::spatial::Spatial;
-use darkslide_core::{flat_field as flat_field_rows, quarter_turn, transform, Conversion};
+use darkslide_core::{flat_field as flat_field_rows, quarter_turn, transform, Channels, Conversion, Pixels};
 use flate2::{Compress, Compression, FlushCompress, Status};
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -152,29 +152,6 @@ impl FinishedExports {
 pub enum Format { Tiff, Png }
 
 #[derive(Deserialize)]
-struct JobPoint { x: f64, y: f64 }
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", tag = "kind")]
-enum JobMark {
-    #[serde(rename_all = "camelCase")]
-    Spot { cx: f64, cy: f64, radius: f64, source: String, #[serde(default)] suggested: bool },
-    #[serde(rename_all = "camelCase")]
-    Path { points: Vec<JobPoint>, radius: f64, source: String, #[serde(default)] suggested: bool, #[serde(default)] width_along_path: Vec<f64> },
-}
-
-impl From<JobMark> for Mark {
-    fn from(mark: JobMark) -> Self {
-        let (shape, radius, source, suggested) = match mark {
-            JobMark::Spot { cx, cy, radius, source, suggested } => (Shape::Spot { center: (cx, cy) }, radius, source, suggested),
-            JobMark::Path { points, radius, source, suggested, width_along_path } => (
-                Shape::Path { points: points.iter().map(|p| (p.x, p.y)).collect(), widths: width_along_path }, radius, source, suggested),
-        };
-        Mark { shape, radius, manual: source == "manual", detected: source == "auto" || suggested }
-    }
-}
-
-#[derive(Deserialize)]
 struct Crop { x: usize, y: usize, width: usize, height: usize }
 
 #[derive(Deserialize)]
@@ -224,7 +201,7 @@ struct Description {
     height: usize,
     mirror: bool,
     flat_field: Option<FlatFieldGrid>,
-    marks: Vec<JobMark>,
+    marks: Vec<Mark>,
     geometry: Geometry,
     spatial: JobSpatial,
     lengths: Lengths,
@@ -275,7 +252,7 @@ impl Job {
             head: take(bytes, d.lengths.head, 1)?.to_vec(),
             flat_field: FlatField::take(bytes, d.flat_field, [d.lengths.gains, d.lengths.decode, d.lengths.encode])?,
             id: d.id, path: d.path, format: d.format, width: d.width, height: d.height, mirror: d.mirror,
-            marks: d.marks.into_iter().map(Mark::from).collect(),
+            marks: d.marks,
             geometry: d.geometry,
             spatial: Spatial { noise_reduction: d.spatial.noise_reduction, sharpen_radius: d.spatial.sharpen_radius, sharpen_amount: d.spatial.sharpen_amount },
         })
@@ -311,7 +288,8 @@ fn prepare<'a>(job: &Job, scan: &'a Scan, report: &(dyn Fn(&str, f64) + Sync)) -
         let mut repaired = original.to_vec();
         for (index, mark) in marks.iter().enumerate() {
             report(&format!("Repairing dust and hairs, {} of {}", index + 1, marks.len()), 0.3 * index as f64 / marks.len() as f64);
-            let Some(repair) = Repair::new(&original, scan.width, scan.height, mark) else { continue };
+            let pixels = Pixels::new(&original, scan.width, scan.height, Channels::Rgb).map_err(|error| error.to_string())?;
+            let Some(repair) = Repair::new(pixels, mark) else { continue };
             repaired[repair.top * stride..(repair.bottom + 1) * stride].par_chunks_mut(stride).enumerate()
                 .for_each(|(row, pixels)| repair.row(repair.top + row, pixels));
         }

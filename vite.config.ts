@@ -25,6 +25,8 @@ export default defineConfig(() => {
     test: {
       environment: 'jsdom',
       setupFiles: './vitest.setup.ts',
+      // Local experiments and private scans.
+      exclude: ['**/node_modules/**', '**/dist/**', 'target/**', 'Resources/**'],
     },
   };
 });

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { dustDensityTable, findDust, type DustSource } from './dustEvidence';
-import { findScannerDust, likeness, traceScan } from './scannerDust';
+import { type DustSource, findDust } from './dustSearch';
+import { findScannerDust, traceScan } from './scannerDust';
 
 const WIDTH = 480;
 const HEIGHT = 360;
@@ -34,7 +34,7 @@ function frame(seed: number, extra: Extra = () => 0, busy = 0.02): DustSource {
   return { data, width: WIDTH, height: HEIGHT, channels: 3 };
 }
 
-const trace = (source: DustSource) => traceScan(source, dustDensityTable(source.data));
+const trace = (source: DustSource) => traceScan(source);
 const roll = (extra: (index: number) => Extra | undefined, count = 8) => (
   Array.from({ length: count }, (_, index) => trace(frame(index + 1, extra(index))))
 );
@@ -73,7 +73,6 @@ describe('findScannerDust', () => {
 
   it('does not take the same picture, scanned again and again, for dust', () => {
     const again = Array.from({ length: 6 }, () => trace(frame(1, speck(400, 100))));
-    expect(likeness(again[0], again[1])).toBeGreaterThan(0.9);
     expect(findScannerDust(again[0], again)).toEqual([]);
   });
 
@@ -91,8 +90,8 @@ describe('findScannerDust', () => {
     const known = findScannerDust(trace(source), roll(() => speck(400, 100)));
     const options = { sensitivity: 50, maxRadius: 20, mode: 'both' as const, filmBase: null };
     expect(known).toHaveLength(1);
-    expect(findDust(source, options, undefined, known)).toHaveLength(1);
-    expect(findDust(source, { ...options, sensitivity: 20 }, undefined, known)).toHaveLength(1);
-    expect(findDust(source, { ...options, mode: 'scratches' }, undefined, known)).toEqual([]);
+    expect(findDust(source, { ...options, scannerDust: known })).toHaveLength(1);
+    expect(findDust(source, { ...options, sensitivity: 20, scannerDust: known })).toHaveLength(1);
+    expect(findDust(source, { ...options, mode: 'scratches', scannerDust: known })).toEqual([]);
   });
 });

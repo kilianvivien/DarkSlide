@@ -1,6 +1,5 @@
 // @vitest-environment node
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { densityTableOf } from './dustEvidence';
 import { getOverviewBytes, readOverview } from './rawOverview';
 import { sampleGrid, sampleScan } from './scanSamples';
 import { traceScan } from './scannerDust';
@@ -16,7 +15,7 @@ describe('readOverview', () => {
     const levels = [{ maxDimension: 4, width: 4, height: 3 }, { maxDimension: 8, width: 8, height: 6 }];
     const pictures = Uint8Array.from({ length: 48 + 192 }, (_, i) => i);
     const samples = sampleScan(data, width, height, 3, 65535);
-    const trace = traceScan({ data, width, height, channels: 3 }, densityTableOf(65536));
+    const trace = traceScan({ data, width, height, channels: 3 });
     const parts = [pictures, samples.even, samples.grid, trace.detail, trace.spread].map((part) => Buffer.from(part.buffer, part.byteOffset, part.byteLength));
     const buffer = Uint8Array.from(Buffer.concat(parts)).buffer;
     expect(buffer.byteLength).toBe(getOverviewBytes(width, height, levels));

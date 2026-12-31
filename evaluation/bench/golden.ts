@@ -12,11 +12,8 @@ import type {
   ColorMatrix, ConversionAnalysis, ConversionSettings, CubeLut, DustMark, FilmProfile, InputProfileSpec, ParsedInputProfile, StartupTone,
 } from '../../src/types';
 import { parseCubeLut } from '../../src/utils/cubeLut';
-import { DUST_LEVEL_SENSITIVITY, dustDensityTable, type DustScanOptions, judgeDust, looksForSoftSpots, measureDust } from '../../src/utils/dustEvidence';
-import { applyDustRemoval, applyDustRemoval16 } from '../../src/utils/dustRemoval';
-import { measureFilmBase, toFilmBaseEstimate } from '../../src/utils/filmBaseFinder';
+import { toFilmBaseEstimate } from '../../src/utils/filmBaseFinder';
 import { estimateFlare } from '../../src/utils/flareEstimation';
-import { ImageKernels, setImageKernels } from '../../src/utils/imageKernels';
 import {
   applyCrushGuard, asCameraMeasuredBalance, buildFloatCurveTables, buildProcessingParameters, composeCameraColorMatrix, computeDensityBalance,
   computeHighlightDensity, computeRawDensityBalance, computeResidualBaseOffset, type ConversionRecipe, processFloatRaster, processImageData,
@@ -27,8 +24,9 @@ import { withNeutralChannelGains, withStartupTone } from '../../src/utils/preset
 import { computeBrightPercentileSample, decodeRawIpcPayload, estimateFilmBase, measureTone } from '../../src/utils/rawImport';
 import { calibrateRoll, type RollFrame } from '../../src/utils/rollCalibration';
 import { sampleGrid } from '../../src/utils/scanSamples';
-import { findScannerDust, type ScanTrace, traceScan } from '../../src/utils/scannerDust';
+import { findScannerDust, type ScanTrace } from '../../src/utils/scannerDust';
 import { buildSidecarFile, parseSidecar, serializeSidecar } from '../../src/utils/sidecarSettings';
+import { applyDustRemoval, applyDustRemoval16, filmBaseOf, loadEngine, searchDust as search, traceOf } from './goldenEngine';
 
 class NodeImageData {
   constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
@@ -75,7 +73,7 @@ interface Measured { analysis: ConversionAnalysis | null; tone: StartupTone | nu
 
 /** As `handleDecode` does it for a RAW, or for a TIFF or JPEG with `raster`. */
 function measure(scan: Scan, small: ImageData, preview: ImageData, raster: ImageData | null): { steps: Steps } & Measured {
-  const found = raster ? null : measureFilmBase(scan.data, scan.width, scan.height, 3, 1);
+  const found = raster ? null : filmBaseOf(scan.data, scan.width, scan.height);
   const raw = raster ? estimateFilmBase(raster.data, raster.width, raster.height, 4) : toFilmBaseEstimate(found);
   const prior = raw && (raster
     ? computeDensityBalance(raster, raw.sample, 'srgb', RASTER_BALANCE_LIMIT)
@@ -107,19 +105,14 @@ function measureLegacy(scan: Scan, small: ImageData, preview: ImageData): Conver
 
 const plainMark = ({ id: _id, ...mark }: DustMark) => mark;
 
-function searchDust(scan: { data: Uint16Array | Uint8ClampedArray; width: number; height: number; channels: 3 | 4 }, filmBase: DustScanOptions['filmBase']) {
-  const options = { sensitivity: 50, maxRadius: DEFAULT_DUST_REMOVAL.autoMaxRadius, mode: 'both', filmBase } satisfies DustScanOptions;
-  const findings = measureDust(scan, options);
-  const judged = Object.entries(DUST_LEVEL_SENSITIVITY).map(([level, sensitivity]) => {
-    const chosen = { ...options, sensitivity };
-    return [level, judgeDust(scan, chosen, { ...findings, soft: looksForSoftSpots(chosen) ? findings.soft : [] })] as const;
-  });
+function searchDust(scan: { data: Uint16Array | Uint8ClampedArray; width: number; height: number; channels: 3 | 4 }, filmBase: ConversionAnalysis['filmBase']['sample'] | null) {
+  const { proposals, soft, marks } = search(scan, { sensitivity: 50, maxRadius: DEFAULT_DUST_REMOVAL.autoMaxRadius, mode: 'both', filmBase });
   return {
-    marks: judged.find(([level]) => level === 'normal')![1],
+    marks: marks.normal,
     steps: {
-      'dust proposals and evidence': findings.proposals.map(({ mark, evidence }) => ({ ...plainMark(mark), evidence })),
-      'soft spots': findings.soft.map(plainMark),
-      'dust marks': Object.fromEntries(judged.map(([level, marks]) => [level, marks.map(plainMark)])),
+      'dust proposals and evidence': proposals,
+      'soft spots': soft,
+      'dust marks': Object.fromEntries(Object.entries(marks).map(([level, found]) => [level, found.map(plainMark)])),
     },
   };
 }
@@ -293,8 +286,7 @@ function readSampleTiles(file: string): Scan {
 }
 
 const [mode, wasm, output, ...rest] = process.argv.slice(2);
-const { instance } = await WebAssembly.instantiate(readFileSync(wasm));
-setImageKernels(new ImageKernels(instance as WebAssembly.Instance));
+loadEngine(readFileSync(wasm));
 const save = (steps: Steps) => writeFileSync(output, `${JSON.stringify(steps)}\n`);
 
 if (mode === 'public') {
@@ -307,7 +299,7 @@ if (mode === 'public') {
   else {
     // One frame of a roll: what the comparison with the others needs.
     const { steps, analysis, tone } = measure(scan, shrink(scan, 512), shrink(scan, 1024), null);
-    const trace = traceScan({ ...scan, channels: 3 }, dustDensityTable(scan.data));
+    const trace = traceOf({ ...scan, channels: 3 });
     writeFileSync(extra, serialize({ analysis, tone, toneRange: steps.toneRange, trace }));
     save({ scan: hash(scan.data), ...steps, 'dust trace': [hash(trace.detail), hash(trace.spread)] });
   }

@@ -12,8 +12,8 @@ import { parseInputIccProfile } from './colorProfiles';
 it.skipIf(!process.env.DARKSLIDE_PERFORMANCE_RAW)('benchmarks real scan CPU processing against the reference', async () => {
   const file = await readFile(process.env.DARKSLIDE_PERFORMANCE_RAW!);
   const raw = decodeRawIpcPayload(file);
-  const { instance } = await WebAssembly.instantiate(await readFile(new URL('./wasm/darkslide_core.wasm', import.meta.url)));
-  const kernels = new ImageKernels(instance);
+  const module = await WebAssembly.compile(await readFile(new URL('./wasm/darkslide_core.wasm', import.meta.url)));
+  const kernels = new ImageKernels(module);
   const samples = Float32Array.from(raw.data, (v) => v / 65535);
   const settings = createDefaultSettings({ filmBaseSample: { r: 210, g: 190, b: 160 } });
   const run = (rust: boolean) => {

@@ -4,8 +4,8 @@ import { ImageKernels, setImageKernels } from '../../src/utils/imageKernels';
 import { processImageData } from '../../src/utils/imagePipeline';
 
 export async function compare(samples: string, wasm: string) {
-  const { instance } = await WebAssembly.instantiate(Uint8Array.from(atob(wasm), c => c.charCodeAt(0)));
-  setImageKernels(new ImageKernels(instance));
+  const module = await WebAssembly.compile(Uint8Array.from(atob(wasm), c => c.charCodeAt(0)));
+  setImageKernels(new ImageKernels(module));
   const gpu = await WebGPUPipeline.create();
   if (!gpu) throw new Error('WebGPU unavailable');
   const bytes = Uint8ClampedArray.from(atob(samples), c => c.charCodeAt(0));

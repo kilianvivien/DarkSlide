@@ -1,29 +1,29 @@
-//! Rust copy of the measuring half of `src/utils/dustEvidence.ts` and of
-//! `src/utils/dustDetection.ts`: change both together, then run
-//! `npm run bench:analysis`. The reasons behind each rule are explained there.
-//! What to do with each mark is decided in TypeScript only (`judgeDust`).
+//! Looks for dust, hairs and scratches on the scan itself, before any
+//! conversion. Nothing here changes a pixel.
 //!
-//! Both sides must return the same numbers to the last digit, so sums keep
-//! their order and rounding to `f32` happens in the same places. Work is shared
-//! between cores by rows or by marks, never inside a sum.
+//! `detect` proposes marks on a picture of the scan's density, so the answer
+//! does not move with the look, the film base or the exposure. Each proposal is
+//! then measured on the full-size scan. Dust lies on top of the film: it blocks
+//! every colour alike, it is sharper than the lens-softened picture, and nothing
+//! around it looks the same. Dust that is out of focus is looked for separately,
+//! on even ground only (`find_soft_spots`), and dust on the scanner by comparing
+//! frames (`scanner_dust.rs`). What to do with each is decided in
+//! `dust_judge.rs`.
+//!
+//! Limits were chosen on the film bench and on marks labelled by hand; see
+//! Docs/film-bench-findings.md. Sums keep their order and rounding to `f32`
+//! stays where it is, so that every computer gets the same numbers. Work is
+//! shared between cores by rows or by marks, never inside a sum.
 
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::math::{cos, hypot, pow, round, sin};
 use crate::parallel::*;
-use crate::pixels::{check_table, CoreError, Pixels, Sample};
+use crate::pixels::{CoreError, Pixels, Sample};
 
 type Triple = [f64; 3];
 
-/// `Math.hypot`, as both V8 and JavaScriptCore compute it.
-fn hypot(x: f64, y: f64) -> f64 {
-    let most = x.abs().max(y.abs());
-    if most == 0.0 { return 0.0; }
-    let (a, b) = (x / most, y / most);
-    (a * a + b * b).sqrt() * most
-}
-/// `Math.round`.
-fn round(value: f64) -> f64 { (value + 0.5).floor() }
 fn lerp(start: f64, end: f64, amount: f64) -> f64 { start + (end - start) * amount }
 fn most(values: &Triple) -> f64 { values[0].max(values[1]).max(values[2]) }
 fn least(values: &Triple) -> f64 { values[0].min(values[1]).min(values[2]) }
@@ -33,30 +33,34 @@ fn nth(values: &mut [f64], index: usize) -> f64 {
     if values.is_empty() { return 0.0; }
     *values.select_nth_unstable_by(index, f64::total_cmp).1
 }
-/// `quantile` in dustEvidence.ts.
+/// The value below which `amount` of the values lie.
 fn quantile(values: &mut [f64], amount: f64) -> f64 {
     let index = (values.len().saturating_sub(1) as f64 * amount).floor() as usize;
     nth(values, index)
 }
-/// `quantile` in dustDetection.ts, which picks one value later.
+/// The same, one value later. `detect` was tuned with this one.
 fn upper_quantile(values: &mut [f64], amount: f64) -> f64 {
     let index = ((values.len() as f64 * amount).floor() as usize).min(values.len().saturating_sub(1));
     nth(values, index)
 }
 
-/// A picture with the density of its codes and of clear film.
-pub struct Source<'a, T> { pixels: Pixels<'a, T>, width: usize, height: usize, table: &'a [f32], base: Triple }
+/// A scan with the density of its codes and of clear film.
+pub struct Source<'a, T> { pixels: Pixels<'a, T>, width: usize, height: usize, table: &'static [f32], base: Triple }
 
 impl<'a, T: Sample> Source<'a, T> {
-    /// Without a film base, the lightest tone stands in for it.
-    pub fn new(pixels: Pixels<'a, T>, table: &'a [f32], base: Option<Triple>) -> Result<Self, CoreError> {
-        check_table::<T>(table)?;
+    pub fn new(pixels: Pixels<'a, T>, film_base: Option<Code>) -> Self {
+        let table = &T::densities().dust;
         let mut source = Source { pixels, width: pixels.width(), height: pixels.height(), table, base: [0.0; 3] };
-        source.base = base.unwrap_or_else(|| source.lightest());
-        Ok(source)
+        source.base = match film_base {
+            Some(Code { r, g, b }) => [r, g, b].map(|code| table[(round(code * (T::WHITE / 255.0)).max(0.0) as usize).min(table.len() - 1)] as f64),
+            None => source.lightest(),
+        };
+        source
     }
 
-    /// `baseDensity` in dustEvidence.ts, for when the film base is unknown.
+    pub fn size(&self) -> [f64; 2] { [self.width as f64, self.height as f64] }
+
+    /// Without a film base, the lightest tone stands in for it.
     fn lightest(&self) -> Triple {
         let step = (((self.width * self.height) as f64 / 20000.0).sqrt() as usize).max(1);
         [0, 1, 2].map(|c| {
@@ -81,25 +85,55 @@ pub struct Bounds { pub x: usize, pub y: usize, pub width: usize, pub height: us
 #[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
 pub enum Mode { Spots, Scratches, Both }
 
-#[derive(Clone)]
+/// Low repairs only the surest marks and suggests nothing. High repairs the same
+/// marks as normal and suggests more.
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(rename_all = "lowercase"))]
+pub enum Level { Low, Normal, High }
+
+/// A colour from 0 to 255, at any depth.
+#[derive(Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
-pub struct Options {
-    /// Density of clear film, when known.
-    pub base: Option<Triple>,
-    pub is_slide: bool,
-    pub max_radius: f64,
+pub struct Code { pub r: f64, pub g: f64, pub b: f64 }
+
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct Spot { pub cx: f64, pub cy: f64, pub radius: f64 }
+
+/// The user's crop. The bounds of a rotated one reach past its corners.
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(rename_all = "camelCase"))]
+pub struct View { pub cosine: f64, pub sine: f64, pub rotated_width: f64, pub rotated_height: f64, pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+
+/// `DustRequest` in `src/utils/dustSearch.ts`.
+#[derive(Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(rename_all = "camelCase"))]
+pub struct Request {
+    pub level: Level,
     pub mode: Mode,
-    /// Also look for dust out of focus.
-    pub soft: bool,
+    /// In pixels of a 2048 px picture.
+    pub max_radius: f64,
+    /// Colour of clear film, when known.
+    pub film_base: Option<Code>,
+    pub is_slide: bool,
+    /// The part of the scan to look at.
     pub bounds: Bounds,
+    /// Marks outside it are left out.
+    pub view: Option<View>,
+    /// Marks already known from the other frames, see `scanner_dust::find`.
+    pub scanner_dust: Vec<Spot>,
 }
 
-#[derive(Clone, Copy)]
+impl Request {
+    /// Whether to look for dust out of focus too.
+    pub fn wants_soft(&self) -> bool { self.mode != Mode::Scratches && self.level != Level::Low }
+}
+
+#[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Point { pub x: f64, pub y: f64 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind"))]
 pub enum Mark {
@@ -107,12 +141,48 @@ pub enum Mark {
     Path { points: Vec<Point>, radius: f64, width_along_path: Vec<f64> },
 }
 
+#[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
-pub struct SpotEvidence { pub signal: f64, pub colour: f64, pub surroundings: f64, pub uneven: f64, pub rough: f64, pub texture: f64, pub sharpness: f64 }
+pub struct SpotEvidence {
+    /// Density added over the surroundings: middle channel.
+    pub signal: f64,
+    /// Difference between the channels. This and the rest are shares of the signal.
+    pub colour: f64,
+    /// Densest detail nearby.
+    pub surroundings: f64,
+    /// The same area without its brightest and darkest tenth, so that other dust
+    /// nearby does not count.
+    pub uneven: f64,
+    /// Spread right around the spot.
+    pub rough: f64,
+    /// Spread of small block averages nearby. Grain averages out; foliage, water
+    /// and edges do not.
+    pub texture: f64,
+    /// Steepest rise across two pixels.
+    pub sharpness: f64,
+}
 
+#[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
-pub struct LineEvidence { pub signal: f64, pub coverage: f64, pub colour: f64, pub imbalance: f64, pub rough: f64, pub sharpness: f64, pub length: f64, pub bend: f64 }
+pub struct LineEvidence {
+    /// Typical density added along the line; negative where dye was scraped off.
+    pub signal: f64,
+    /// Share of the line that stands out, on both sides, from its surroundings.
+    pub coverage: f64,
+    pub colour: f64,
+    /// Difference between the two sides of the line: large along an edge.
+    pub imbalance: f64,
+    /// Spread along the surroundings, as a share of the signal.
+    pub rough: f64,
+    /// Steepest rise across the line over two pixels, as a share of the signal.
+    pub sharpness: f64,
+    /// As a share of the scan's diagonal.
+    pub length: f64,
+    /// The largest distance from a straight line, as a share of the length.
+    pub bend: f64,
+}
 
+#[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(untagged))]
 pub enum Evidence { Spot(SpotEvidence), Line(LineEvidence) }
@@ -120,12 +190,33 @@ pub enum Evidence { Spot(SpotEvidence), Line(LineEvidence) }
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Proposal { pub mark: Mark, pub evidence: Evidence }
 
+/// What the scan shows of dust, before anything is decided.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
-pub struct Findings { pub proposals: Vec<Proposal>, pub soft: Vec<Mark> }
+pub struct Findings { pub proposals: Vec<Proposal>, pub soft: Vec<Spot> }
 
-// ---------------------------------------------------------------- dustDetection.ts
+// ------------------------------------------------------------------- Proposals
+//
+// 1. Morphological top-hat on luminance. An opening (or closing) with a square a
+//    little wider than the largest defect removes every bright (or dark)
+//    structure that fits inside it and leaves edges, gradients and broad shapes
+//    alone. What remains is small-scale contrast: dust, hairs, scratches, grain
+//    and fine texture.
+// 2. A local noise floor, measured per block as a robust percentile of that
+//    residual, so grain and busy texture raise the bar where they live.
+// 3. Hysteresis: strong pixels seed a component, weaker neighbours extend it, so
+//    a defect is captured whole and faint stretches of a scratch stay connected.
+// 4. Each component is measured along its own geodesic axis (length, width,
+//    centreline) and then judged on shape, isolation from similar texture, and
+//    colour. Dust and hairs are opaque, so they push the colour towards neutral;
+//    a lit window or a coloured detail does not.
+//
+// Dust blocks light, so it is bright in a picture of density, on negatives and
+// slides alike. Scratches can go either way (base scratches scatter, emulsion
+// scratches remove dye), so lines are looked for in both.
 
 const LUMA: Triple = [0.299, 0.587, 0.114];
+/// How much looser than a final answer the proposals are.
+const SLACK: f64 = 2.0;
 const MAX_AUTO_SPOTS: usize = 320;
 const MAX_AUTO_PATHS: usize = 40;
 const MAX_PATH_POINTS: usize = 64;
@@ -159,7 +250,9 @@ fn extreme<const MAX: bool>(a: f32, b: f32) -> f32 { if MAX { if a > b { a } els
 /// only its backward pass describes then.
 fn in_one_block(low: usize, high: usize, window: usize) -> bool { high - high % window <= low }
 
-/// Smallest or largest value in a square window, cut off at the borders.
+/// Smallest or largest value in a square window, cut off at the borders. Per
+/// block of window length it keeps a forward and a backward running value (van
+/// Herk and Gil-Werman), so the cost does not depend on the radius.
 fn square_filter<const MAX: bool>(source: &[f32], width: usize, height: usize, radius: usize) -> Vec<f32> {
     let window = radius * 2 + 1;
     let mut across = vec![0f32; source.len()];
@@ -195,6 +288,7 @@ fn square_filter<const MAX: bool>(source: &[f32], width: usize, height: usize, r
     result
 }
 
+/// What an opening takes away from bright defects, or a closing from dark ones.
 fn top_hat(luminance: &[f32], width: usize, height: usize, radius: usize, bright: bool) -> Vec<f32> {
     let mut reference = if bright {
         square_filter::<true>(&square_filter::<false>(luminance, width, height, radius), width, height, radius)
@@ -207,6 +301,9 @@ fn top_hat(luminance: &[f32], width: usize, height: usize, radius: usize, bright
     reference
 }
 
+/// The local level of grain and texture: the 80th percentile of the top-hat in
+/// each block, which the few pixels of a defect do not move. Blocks are smoothed
+/// with their neighbours so that the level does not jump at their seams.
 struct Noise { block: usize, columns: usize, rows: usize, values: Vec<f32> }
 
 /// Position on the block grid: the two nearest blocks and how far between them.
@@ -226,6 +323,7 @@ impl Noise {
             let mut histogram = [0u32; NOISE_BINS];
             for y in top..bottom {
                 for value in &signal[y * width + left..y * width + right] {
+                    // By square root: more bins where grain lives.
                     let share = (*value as f64 / NOISE_RANGE).min(1.0);
                     histogram[((share.sqrt() * NOISE_BINS as f64).floor() as usize).min(NOISE_BINS - 1)] += 1;
                 }
@@ -251,6 +349,7 @@ impl Noise {
                     weight += share;
                 }
             }
+            // Never let smoothing pull a busy block below its own level by much.
             (total / weight).max(raw[cell] as f64 * 0.8) as f32
         }).collect();
         Noise { block, columns, rows, values }
@@ -312,6 +411,7 @@ fn collect_components(mut mask: Vec<u8>, signal: &[f32], width: usize, height: u
                 }
             }
         }
+        // Any larger is texture or a part of the picture.
         if pixels.len() <= MAX_COMPONENT_AREA { components.push(Component { pixels, peak, total }); }
     }
     components
@@ -351,6 +451,9 @@ fn geodesic_distances(pixels: &[u32], lookup: &Lookup, width: usize, origin: usi
 
 struct ComponentShape { centerline: Vec<Point>, widths: Vec<f64>, length: f64, width: f64 }
 
+/// Length, width and centreline of a component, measured along its longest
+/// internal path, so curved hairs and diagonal scratches measure as well as
+/// straight horizontal ones.
 fn measure_shape(pixels: &[u32], width: usize, scratch: &mut Vec<u32>) -> ComponentShape {
     let place = |pixel: u32| (pixel as usize % width, pixel as usize / width);
     if pixels.len() == 1 {
@@ -401,6 +504,7 @@ fn measure_shape(pixels: &[u32], width: usize, scratch: &mut Vec<u32>) -> Compon
         let span = bin_size.min(max_distance + 1 - index * bin_size).max(1) as f64 * step_length;
         widths.push(count / span);
     }
+    // From top left to bottom right, whichever end the search started from.
     let (first, last) = (centerline[0], centerline[centerline.len() - 1]);
     if first.x + first.y > last.x + last.y {
         centerline.reverse();
@@ -419,9 +523,12 @@ fn distance_to_segment(point: Point, start: Point, end: Point) -> f64 {
 fn color(value: [u8; 3]) -> Triple { value.map(|v| v as f64 / 255.0) }
 fn chroma(color: &Triple) -> f64 { most(color) - least(color) }
 
+/// Just outside a component: the median colour is the background it sits on. The
+/// share of pixels that stand out themselves tells one grain of a busy texture.
+/// `spread` is the range of the middle half of the luminance.
 struct Surroundings { background: Triple, busy: f64, spread: f64 }
 
-struct Detection<'a> { picture: &'a Picture, activity: &'a [u8], scale: f64, max_radius: f64, sensitivity: f64, mode: Mode, slack: f64 }
+struct Detection<'a> { picture: &'a Picture, activity: &'a [u8], scale: f64, max_radius: f64, sensitivity: f64, mode: Mode }
 
 struct Scored { mark: Mark, score: f64 }
 
@@ -452,6 +559,7 @@ impl Detection<'_> {
     fn mean_color(&self, component: &Component, signal: &[f32]) -> Triple {
         let (mut total, mut count) = ([0f64; 3], 0.0);
         for &pixel in &component.pixels {
+            // Its faint rim is mostly background.
             if (signal[pixel as usize] as f64) < component.peak * 0.5 { continue; }
             let color = color(self.picture.data[pixel as usize]);
             for c in 0..3 { total[c] += color[c]; }
@@ -485,20 +593,24 @@ impl Detection<'_> {
             if !allow_spots || self.mode == Mode::Scratches { return None; }
             let above = |share: f64| pixels.iter().filter(|pixel| signal[**pixel as usize] as f64 >= peak * share).count() as f64;
             let core_count = above(0.5);
-            let size_factor = (4.0 / core_count).powf(0.25).clamp(0.65, 1.6);
+            // A lone pixel needs to stand far above the grain; a broad plateau of
+            // many pixels is convincing at a lower contrast.
+            let size_factor = pow(4.0 / core_count, 0.25).clamp(0.65, 1.6);
             if peak / level < lerp(4.0, 2.6, sensitivity) * size_factor { return None; }
-            if core_count >= 7.0 && above(0.8) / core_count < lerp(0.45, 0.3, sensitivity) / self.slack { return None; }
+            // Dust is opaque or close to it, so its profile has a flat top. A
+            // lens-soft highlight peaks and falls away like a bell.
+            if core_count >= 7.0 && above(0.8) / core_count < lerp(0.45, 0.3, sensitivity) / SLACK { return None; }
             let radius = (above(0.25) / PI).sqrt().max(0.5).max(shape.length * 0.375);
             let ring = [radius + 2.0, radius + 3.5, radius * 2.0 + 5.0].into_iter().flat_map(|ring| {
                 let count = round(ring * 4.0).max(12.0) as usize;
                 (0..count).map(move |index| {
                     let angle = (index as f64 / count as f64) * PI * 2.0;
-                    Point { x: cx + angle.cos() * ring, y: cy + angle.sin() * ring }
+                    Point { x: cx + cos(angle) * ring, y: cy + sin(angle) * ring }
                 })
             });
             let around = self.surroundings(ring);
-            if around.busy > lerp(0.12, 0.3, sensitivity) * self.slack { return None; }
-            if around.spread > peak * lerp(0.3, 0.45, sensitivity) * self.slack { return None; }
+            if around.busy > lerp(0.12, 0.3, sensitivity) * SLACK { return None; }
+            if around.spread > peak * lerp(0.3, 0.45, sensitivity) * SLACK { return None; }
             if chroma(&core) > chroma(&around.background) + lerp(0.05, 0.12, sensitivity) { return None; }
             let radius = (radius * 1.6 + 1.0).min(max_radius * 1.6).max(1.5) * scale;
             return Some(Scored {
@@ -510,6 +622,8 @@ impl Detection<'_> {
         if self.mode == Mode::Spots { return None; }
         let centerline = &shape.centerline;
         if elongation < 4.5 || shape.length < f64::max(12.0, max_radius * 2.5) || shape.width > f64::max(2.6, max_radius * 0.9) || centerline.len() < 2 { return None; }
+        // Scratches are judged on their mean, not their peak: a run of grain touching
+        // end to end has the odd strong pixel but a weak average.
         let relief = (24.0 / shape.length).sqrt().clamp(0.6, 1.0);
         if contrast / level < lerp(3.6, 2.2, sensitivity) * relief { return None; }
         let offset = shape.width / 2.0 + 3.0;
@@ -526,10 +640,14 @@ impl Detection<'_> {
         });
         let around = self.surroundings(sides);
         if around.busy > lerp(0.3, 0.45, sensitivity) { return None; }
+        // Scratches in the emulsion can take on colour, so lines get more slack.
         if chroma(&core) > chroma(&around.background) + lerp(0.12, 0.22, sensitivity) { return None; }
         let ends = (centerline[0], centerline[centerline.len() - 1]);
         let bend = || centerline.iter().fold(0f64, |bend, point| bend.max(distance_to_segment(*point, ends.0, ends.1)));
+        // A dark line is only taken when it is straight, as transport scratches
+        // are; that keeps branches and wires in the picture.
         if !allow_spots && bend() > f64::max(1.5, shape.length * 0.02) { return None; }
+        // Along the frame's edge it is usually the holder or the rebate.
         let margin = f64::max(3.0, width.min(height) * 0.012);
         let near_border = centerline.iter().filter(|p| p.x < margin || p.y < margin || p.x > width - 1.0 - margin || p.y > height - 1.0 - margin).count();
         if near_border as f64 / centerline.len() as f64 > 0.5 { return None; }
@@ -553,6 +671,8 @@ impl Detection<'_> {
     }
 }
 
+/// Strongest first, once per place. Compared in a square space, where sizes and
+/// positions have the same unit.
 fn dedupe(mut marks: Vec<Scored>, aspect: Point) -> Vec<Mark> {
     marks.sort_by(|a, b| b.score.partial_cmp(&a.score).expect("no NaN"));
     let square = |x: f64, y: f64| Point { x: x * aspect.x, y: y * aspect.y };
@@ -581,7 +701,8 @@ fn dedupe(mut marks: Vec<Scored>, aspect: Point) -> Vec<Mark> {
     kept
 }
 
-/// `detectDustMarks` for bright dust, with its `generous` option.
+/// Proposes marks. Generous about their surroundings, which are measured on the
+/// full-size scan afterwards.
 fn detect(picture: Picture, sensitivity: f64, max_radius: f64, mode: Mode) -> Vec<Mark> {
     let halved = (picture.width * picture.height) as f64 / 1_000_000.0 > 10.0 && picture.width >= 2 && picture.height >= 2;
     let (picture, max_radius, scale) = if halved { (halve(&picture), f64::max(1.0, max_radius / 2.0), 2.0) } else { (picture, max_radius, 1.0) };
@@ -598,8 +719,10 @@ fn detect(picture: Picture, sensitivity: f64, max_radius: f64, mode: Mode) -> Ve
         (signal, noise, mask)
     };
     let (bright, dark) = join(|| stage(true), || stage(false));
+    // Small structure of either kind counts as texture: the dark gaps between lit
+    // windows sit in a field of bright ones.
     let activity: Vec<u8> = bright.2.par_iter().zip(&dark.2).with_min_len(1 << 16).map(|(a, b)| a | b).collect();
-    let detection = Detection { picture: &picture, activity: &activity, scale, max_radius, sensitivity, mode, slack: 2.0 };
+    let detection = Detection { picture: &picture, activity: &activity, scale, max_radius, sensitivity, mode };
     let classify = |(signal, noise, mask): (Vec<f32>, Noise, Vec<u8>), allow_spots: bool| -> Vec<Scored> {
         collect_components(mask, &signal, width, height).par_iter()
             .map_init(Vec::new, |scratch, component| detection.classify(component, &signal, &noise, allow_spots, scratch))
@@ -612,16 +735,20 @@ fn detect(picture: Picture, sensitivity: f64, max_radius: f64, mode: Mode) -> Ve
     dedupe(marks, Point { x: width as f64 / diagonal, y: height as f64 / diagonal })
 }
 
-// ---------------------------------------------------------------- dustEvidence.ts
+// -------------------------------------------------------------------- Evidence
 
 const DETECTION_MAX_DIMENSION: f64 = 3072.0;
+/// `max_radius` is in pixels of a picture this large.
 const RADIUS_REFERENCE_DIMENSION: f64 = 2048.0;
 const NEGATIVE_DENSITY_RANGE: f64 = 1.8;
 const SLIDE_DENSITY_RANGE: f64 = 3.0;
+/// The same at every level, so that high repairs exactly what normal repairs.
 const PROPOSAL_SENSITIVITY: f64 = 75.0;
 const TEXTURE_BLOCK: usize = 6;
 
-fn density_picture<T: Sample>(source: &Source<T>, options: &Options, reduction: usize) -> Picture {
+/// Density above the film base as an 8-bit picture, averaged over `reduction`
+/// pixels.
+fn density_picture<T: Sample>(source: &Source<T>, options: &Request, reduction: usize) -> Picture {
     let bounds = options.bounds;
     let (base, range) = if options.is_slide { ([0.0; 3], SLIDE_DENSITY_RANGE) } else { (source.base, NEGATIVE_DENSITY_RANGE) };
     let (width, height) = ((bounds.width / reduction).max(1), (bounds.height / reduction).max(1));
@@ -636,14 +763,14 @@ fn density_picture<T: Sample>(source: &Source<T>, options: &Options, reduction: 
                     for c in 0..3 { sum[c] += density[c]; }
                 }
             }
-            // A clamped array rounds halves to the even number.
+            // A little room below the base keeps its grain from being cut off.
             *output = [0, 1, 2].map(|c| ((255.0 * (sum[c] / count - base[c] + 0.15)) / range).clamp(0.0, 255.0).round_ties_even() as u8);
         }
     });
     Picture { width, height, data }
 }
 
-fn propose<T: Sample>(source: &Source<T>, options: &Options) -> Vec<Mark> {
+fn propose<T: Sample>(source: &Source<T>, options: &Request) -> Vec<Mark> {
     let bounds = options.bounds;
     let source_max = source.width.max(source.height) as f64;
     let reduction = round(source_max / DETECTION_MAX_DIMENSION).max(1.0);
@@ -744,6 +871,7 @@ fn measure_line<T: Sample>(source: &Source<T>, points: &[Point], radius: f64) ->
             let left = mean_of(&[Some(strip(-side)), Some(strip(-side - 2.0))]);
             let right = mean_of(&[Some(strip(side)), Some(strip(side + 2.0))]);
             let around = [0, 1, 2].map(|c| (left[c] + right[c]) / 2.0);
+            // The centreline is only good to a pixel or two.
             let reach = (side / 1.6).ceil().max(3.0) as i64;
             let across: Vec<Triple> = (-reach..=reach).map(|offset| { let strip = strip(offset as f64); [0, 1, 2].map(|c| strip[c] - around[c]) }).collect();
             let strongest = across.iter().copied().reduce(|best, next| if middle(&next).abs() > middle(&best).abs() { next } else { best }).expect("never empty");
@@ -775,19 +903,27 @@ fn measure_line<T: Sample>(source: &Source<T>, points: &[Point], radius: f64) ->
     }
 }
 
+// Dust away from the plane of focus, often on the sensor or the light, is larger
+// and soft. Its edge says nothing then, so it counts only as a lone, neutral
+// spot on even ground such as a sky, where nothing else looks like it. Sizes are
+// in blocks of about 1/1500 of the scan, which average the grain away.
 const SOFT_GRID: f64 = 1500.0;
 const SOFT_MAX_DIAMETER: f64 = 8.0;
 const SOFT_MIN_SIGNAL: f64 = 0.035;
+/// Denser than this it would be a light, the moon or a detail of the picture.
 const SOFT_MAX_SIGNAL: f64 = 0.2;
+/// Times the spread of the averaged grain.
 const SOFT_MIN_CONTRAST: f64 = 5.0;
 const SOFT_MAX_GRAIN: f64 = 0.013;
+/// Density from the middle to the rim. A sky changes slowly; more is an edge.
 const SOFT_MAX_SLOPE: f64 = 0.03;
 const SOFT_REACH: usize = 25;
 const SOFT_CLEARANCE: f64 = 9.0;
+/// Lamps shine in dark places, which are nearly clear on a negative.
 const SOFT_MIN_GROUND: f64 = 0.15;
 
 struct SoftSearch<'a, T> {
-    source: &'a Source<'a, T>, options: &'a Options, block: usize, width: usize, height: usize,
+    source: &'a Source<'a, T>, options: &'a Request, block: usize, width: usize, height: usize,
     layers: Vec<[f32; 3]>, grey: Vec<f32>, base: f64, max_diameter: f64,
     /// Offsets within reach, row by row, with their distance.
     around: Vec<(f64, f64, f64)>,
@@ -816,16 +952,19 @@ impl<T: Sample> SoftSearch<'_, T> {
         (2.0 * (joined.len() as f64 / PI).sqrt(), farthest)
     }
 
-    fn look(&self, x: usize, y: usize) -> Option<Mark> {
+    fn look(&self, x: usize, y: usize) -> Option<Spot> {
         let SoftSearch { width, grey, .. } = self;
         let at = y * width + x;
         let value = |cell: usize| grey[cell] as f64;
         let top = value(at);
+        // Cheap first look: lighter on all four sides, and the densest nearby.
         let floor = top - SOFT_MIN_SIGNAL * 0.6;
         if value(at - 12) > floor || value(at + 12) > floor || value(at - 12 * width) > floor || value(at + 12 * width) > floor { return None; }
         for row in y - 4..=y + 4 { if grey[row * width + x - 4..=row * width + x + 4].iter().any(|other| *other as f64 > top) { return None; } }
 
         let values: Vec<f64> = self.around.iter().map(|(row, column, _)| value((y as f64 + row) as usize * width + (x as f64 + column) as usize)).collect();
+        // A sky gets lighter towards the horizon. Take that slope out first, or it
+        // passes for uneven ground.
         let (mut slope_x, mut slope_y, mut weight) = (0.0, 0.0, 0.0);
         for ((row, column, distance), value) in self.around.iter().zip(&values) {
             if *distance <= SOFT_CLEARANCE { continue; }
@@ -845,34 +984,41 @@ impl<T: Sample> SoftSearch<'_, T> {
         if !(SOFT_MIN_SIGNAL..=SOFT_MAX_SIGNAL).contains(&signal) { return None; }
         if !self.options.is_slide && level - self.base < SOFT_MIN_GROUND { return None; }
         let grain = (quantile(&mut ground, 0.84) - quantile(&mut ground, 0.16)) / 2.0;
+        // Even ground is grain and nothing else: little of it, and no more outliers
+        // than chance gives. A few blocks may be other dust.
         if grain > SOFT_MAX_GRAIN || signal < grain * SOFT_MIN_CONTRAST
             || quantile(&mut ground, 0.98) - level > grain * 2.9 || level - quantile(&mut ground, 0.01) > grain * 2.8
             || level - quantile(&mut ground, 0.003) > grain * 3.5 { return None; }
+        // Dust only adds density. Something lighter right beside it is a crack or
+        // an edge in the picture.
         if level - lightest > grain * 3.8 { return None; }
 
         let (diameter, farthest) = self.shape_above(x, y, level, signal / 2.0);
+        // Long shapes are hairs or details, which `measure_line` looks at. A hair can
+        // be brighter in one place, so its fainter rest counts too.
         let whole = self.shape_above(x, y, level, (signal * 0.3).max(grain * 2.5));
         if diameter > self.max_diameter || farthest > diameter * 0.85 || whole.1 > whole.0 * 0.95 { return None; }
 
         let added = [0, 1, 2].map(|channel| {
             let mut around = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].map(|index| {
                 let angle = (index as f64 * PI) / 8.0;
-                let (x, y) = (round(x as f64 + angle.cos() * SOFT_CLEARANCE), round(y as f64 + angle.sin() * SOFT_CLEARANCE));
+                let (x, y) = (round(x as f64 + cos(angle) * SOFT_CLEARANCE), round(y as f64 + sin(angle) * SOFT_CLEARANCE));
                 Self::smooth(&self.layers, *width, x as usize, y as usize, channel)
             });
             Self::smooth(&self.layers, *width, x, y, channel) - quantile(&mut around, 0.5)
         });
         if most(&added) - least(&added) > middle(&added) * 0.5 + grain * 2.0 { return None; }
         let block = self.block as f64;
-        Some(Mark::Spot {
+        Some(Spot {
             cx: (self.options.bounds.x as f64 + (x as f64 + 0.5) * block) / self.source.width as f64,
             cy: (self.options.bounds.y as f64 + (y as f64 + 0.5) * block) / self.source.height as f64,
+            // Out to where the soft edge has faded into the grain.
             radius: ((farthest.max(diameter / 2.0) * 1.6 + 1.0) * block) / self.source.diagonal(),
         })
     }
 }
 
-fn find_soft_spots<T: Sample>(source: &Source<T>, options: &Options) -> Vec<Mark> {
+fn find_soft_spots<T: Sample>(source: &Source<T>, options: &Request) -> Vec<Spot> {
     let bounds = options.bounds;
     let source_max = source.width.max(source.height) as f64;
     let block = round(source_max / SOFT_GRID).max(1.0) as usize;
@@ -909,7 +1055,7 @@ fn find_soft_spots<T: Sample>(source: &Source<T>, options: &Options) -> Vec<Mark
 }
 
 /// `report` gets the current step and how far it all is.
-pub fn find<T: Sample>(source: &Source<T>, options: &Options, report: &(dyn Fn(&str, f64) + Sync)) -> Result<Findings, CoreError> {
+pub fn find<T: Sample>(source: &Source<T>, options: &Request, report: &(dyn Fn(&str, f64) + Sync)) -> Result<Findings, CoreError> {
     let Bounds { x, y, width, height } = options.bounds;
     let fits = |start: usize, size: usize, limit: usize| size >= 16 && start.checked_add(size).is_some_and(|end| end <= limit);
     if !fits(x, width, source.width) || !fits(y, height, source.height) || !options.max_radius.is_finite()
@@ -917,7 +1063,7 @@ pub fn find<T: Sample>(source: &Source<T>, options: &Options, report: &(dyn Fn(&
         return Err(CoreError::BadDustRequest);
     }
     report("Searching the scan", 0.0);
-    let (marks, soft) = join(|| propose(source, options), || if options.soft { find_soft_spots(source, options) } else { Vec::new() });
+    let (marks, soft) = join(|| propose(source, options), || if options.wants_soft() { find_soft_spots(source, options) } else { Vec::new() });
     let (total, step, done) = (marks.len(), marks.len().div_ceil(20).max(1), AtomicUsize::new(0));
     let proposals = marks.into_par_iter().map(|mark| {
         let index = done.fetch_add(1, Ordering::Relaxed);
@@ -956,31 +1102,35 @@ mod tests {
     }
 
     /// Even film with one dense speck.
-    fn scan() -> (Vec<u16>, Vec<f32>) {
+    fn scan() -> Vec<u16> {
         let grain = noise(400 * 400);
-        let data = (0..400 * 400).flat_map(|at| {
+        (0..400 * 400).flat_map(|at| {
             let speck = hypot((at % 400) as f64 - 200.0, (at / 400) as f64 - 150.0) < 4.0;
             [if speck { 12000 } else { 30000 + (grain[at] * 600.0) as u16 }; 3]
-        }).collect();
-        (data, (0..65536).map(|code| -((code as f64 / 65535.0).max(1e-4).log10()) as f32).collect())
+        }).collect()
     }
-    fn options(bounds: Bounds) -> Options { Options { base: None, is_slide: false, max_radius: 8.0, mode: Mode::Both, soft: true, bounds } }
+    fn request(bounds: Bounds) -> Request {
+        Request { level: Level::Normal, film_base: None, is_slide: false, max_radius: 8.0, mode: Mode::Both, bounds, view: None, scanner_dust: Vec::new() }
+    }
 
     #[test]
-    fn a_speck_is_proposed_where_it_is() {
-        let (data, table) = scan();
-        let source = Source::new(Pixels::new(&data, 400, 400, Channels::Rgb).unwrap(), &table, Some([0.1; 3])).unwrap();
-        let found = find(&source, &options(Bounds { x: 40, y: 20, width: 300, height: 340 }), &|_, _| {}).unwrap();
-        assert!(found.proposals.iter().any(|item| matches!(item.mark, Mark::Spot { cx, cy, .. } if hypot(cx * 400.0 - 200.0, cy * 400.0 - 150.0) < 2.0)));
+    fn a_speck_is_proposed_where_it_is_at_both_depths() {
+        fn check<T: Sample>(data: &[T], channels: Channels) {
+            let source = Source::new(Pixels::new(data, 400, 400, channels).unwrap(), Some(Code { r: 230.0, g: 230.0, b: 230.0 }));
+            let found = find(&source, &request(Bounds { x: 40, y: 20, width: 300, height: 340 }), &|_, _| {}).unwrap();
+            assert!(found.proposals.iter().any(|item| matches!(item.mark, Mark::Spot { cx, cy, .. } if hypot(cx * 400.0 - 200.0, cy * 400.0 - 150.0) < 2.0)));
+        }
+        let data = scan();
+        check(&data, Channels::Rgb);
+        check(&data.chunks(3).flat_map(|p| [(p[0] / 257) as u8, (p[1] / 257) as u8, (p[2] / 257) as u8, 255]).collect::<Vec<u8>>(), Channels::Rgba);
     }
 
     #[test]
     fn small_and_odd_pictures_are_safe() {
-        let table = vec![0.5; 256];
         for (width, height) in [(1, 1), (1, 9), (17, 17), (33, 21)] {
             let data = vec![100u8; width * height * 4];
-            let source = Source::new(Pixels::new(&data, width, height, Channels::Rgba).unwrap(), &table, None).unwrap();
-            let found = find(&source, &options(Bounds { x: 0, y: 0, width, height }), &|_, _| {});
+            let source = Source::new(Pixels::new(&data, width, height, Channels::Rgba).unwrap(), None);
+            let found = find(&source, &request(Bounds { x: 0, y: 0, width, height }), &|_, _| {});
             if width < 16 || height < 16 { assert_eq!(found.err(), Some(CoreError::BadDustRequest)); }
             else { assert!(found.unwrap().proposals.is_empty()); }
         }
@@ -988,12 +1138,12 @@ mod tests {
 
     #[test]
     fn impossible_requests_are_refused() {
-        let (data, table) = scan();
-        let source = Source::new(Pixels::new(&data, 400, 400, Channels::Rgb).unwrap(), &table, Some([0.1; 3])).unwrap();
-        let refused = |options: Options| find(&source, &options, &|_, _| {}).is_err();
-        assert!(refused(options(Bounds { x: 200, y: 0, width: 300, height: 400 })));
-        assert!(refused(options(Bounds { x: usize::MAX, y: 0, width: 300, height: 400 })));
-        assert!(refused(options(Bounds { x: 0, y: 0, width: 0, height: 400 })));
-        assert!(refused(Options { max_radius: 1e9, ..options(Bounds { x: 0, y: 0, width: 400, height: 400 }) }));
+        let data = scan();
+        let source = Source::new(Pixels::new(&data, 400, 400, Channels::Rgb).unwrap(), None);
+        let refused = |request: Request| find(&source, &request, &|_, _| {}).is_err();
+        assert!(refused(request(Bounds { x: 200, y: 0, width: 300, height: 400 })));
+        assert!(refused(request(Bounds { x: usize::MAX, y: 0, width: 300, height: 400 })));
+        assert!(refused(request(Bounds { x: 0, y: 0, width: 0, height: 400 })));
+        assert!(refused(Request { max_radius: 1e9, ..request(Bounds { x: 0, y: 0, width: 400, height: 400 }) }));
     }
 }

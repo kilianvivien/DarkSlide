@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_DUST_REMOVAL } from '../constants';
 import type { DustMark } from '../types';
-import { applyDustRemoval, applyDustRemoval16 } from './dustRemoval';
+import { applyDustRemoval, applyDustRemoval16 } from './dustRepair';
 
 const clampInt = (value: number) => Math.max(0, Math.min(255, Math.round(value)));
 

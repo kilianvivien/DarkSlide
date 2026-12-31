@@ -10,4 +10,6 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-darkslide-core = { path = "../darkslide-core" }
+darkslide-core = { path = "../darkslide-core", features = ["serde"] }
+serde = "1.0"
+serde_json = { version = "1.0", features = ["float_roundtrip"] }

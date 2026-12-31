@@ -75,6 +75,12 @@ function differences(expected, actual, path = []) {
   return expected === actual ? [] : [[path, `${JSON.stringify(expected)?.slice(0, 80)} is now ${JSON.stringify(actual)?.slice(0, 80)}`]];
 }
 
+/** 1.4.0 kept marks to review between the others; now they come after them. */
+const repairsFirst = (value) => {
+  if (Array.isArray(value)) return value.some((item) => item?.review) ? [...value.filter((item) => !item.review), ...value.filter((item) => item.review)] : value;
+  return value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, repairsFirst(inner)])) : value;
+};
+
 let failed = 0;
 let checked = 0;
 function settle(name, file, reference) {
@@ -86,7 +92,7 @@ function settle(name, file, reference) {
   checked += 1;
   if (!existsSync(reference)) { failed += 1; console.error(`${name}: no recorded result.`); return; }
   const stored = readFileSync(reference);
-  const found = differences(JSON.parse(reference.endsWith('.gz') ? gunzipSync(stored) : stored), JSON.parse(actual));
+  const found = differences(repairsFirst(JSON.parse(reference.endsWith('.gz') ? gunzipSync(stored) : stored)), JSON.parse(actual));
   if (found.length === 0) return;
   failed += 1;
   const [path, problem] = found[0];
@@ -111,7 +117,10 @@ try {
     build: { ssr: 'evaluation/bench/golden.ts', outDir: temporary, minify: false, target: 'es2022' },
     plugins: refresh ? [{
       name: 'reference-sources', enforce: 'pre',
-      resolveId(id, importer) { return id.startsWith('../../src/') ? this.resolve(`${checkout}/${id.slice(6)}`, importer, { skipSelf: true }) : null; },
+      resolveId(id, importer) {
+        if (id === './goldenEngine') return `${root}evaluation/bench/goldenEngine140.mjs`;
+        return id.startsWith('../../src/') ? this.resolve(`${checkout}/${id.slice(6)}`, importer, { skipSelf: true }) : null;
+      },
     }] : [],
   });
   const measure = (...args) => run(process.execPath, [`${temporary}/golden.js`, args[0], `${source}src/utils/wasm/${refresh ? 'image_kernels' : 'darkslide_core'}.wasm`, ...args.slice(1)]);

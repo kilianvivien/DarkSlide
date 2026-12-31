@@ -1,18 +1,53 @@
 // @vitest-environment node
 import { readFile } from 'node:fs/promises';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createDefaultSettings } from '../constants';
 import type { ColorProfileId, FilmProfileType } from '../types';
-import { ImageKernels, setImageKernels } from './imageKernels';
+import { ImageKernels, requireImageKernels, setImageKernels } from './imageKernels';
 import { processFloatRaster, processImageData } from './imagePipeline';
 import { applyFlatField, type FlatFieldProfile } from './flatField';
 
 let kernels: ImageKernels;
 beforeAll(async () => {
-  const { instance } = await WebAssembly.instantiate(await readFile(new URL('./wasm/darkslide_core.wasm', import.meta.url)));
-  kernels = new ImageKernels(instance);
+  const module = await WebAssembly.compile(await readFile(new URL('./wasm/darkslide_core.wasm', import.meta.url)));
+  kernels = new ImageKernels(module);
 });
 afterEach(() => setImageKernels(null));
+
+describe('steps that exist only in Rust', () => {
+  const fresh = async () => { vi.resetModules(); return import('./imageKernels'); };
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('say what is missing, and load again at the next try', async () => {
+    const engine = await fresh();
+    const file = await readFile(new URL('./wasm/darkslide_core.wasm', import.meta.url));
+    const fetching = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
+    vi.stubGlobal('fetch', fetching);
+    expect(() => engine.requireImageKernels()).toThrow(/needs WebAssembly/);
+    expect(await engine.loadImageKernels()).toBeNull();
+    expect(fetching).toHaveBeenCalledTimes(2);
+    expect(() => engine.requireImageKernels()).toThrow(/could not be downloaded/);
+    fetching.mockImplementation(async () => new Response(file));
+    expect(await engine.loadImageKernels()).toBe(engine.requireImageKernels());
+  });
+
+  it('say so when the browser has no WebAssembly', async () => {
+    const engine = await fresh();
+    vi.stubGlobal('fetch', async () => new Response(new Uint8Array(8)));
+    vi.stubGlobal('WebAssembly', undefined);
+    expect(await engine.loadImageKernels()).toBeNull();
+    expect(() => engine.requireImageKernels()).toThrow(/needs WebAssembly/);
+  });
+
+  it('get a new engine after one that stopped halfway', () => {
+    const engine = requireImageKernels();
+    const exports = (engine as unknown as { exports: Record<string, unknown> }).exports;
+    Object.defineProperty(engine, 'exports', { value: { ...exports, find_scanner_dust: () => { throw new WebAssembly.RuntimeError('unreachable'); } } });
+    expect(() => engine.findScannerDust(new Uint8Array(), 300, 200, 8)).toThrow(/enough memory/);
+    expect(requireImageKernels()).not.toBe(engine);
+    expect(requireImageKernels().findScannerDust(new Uint8Array(), 300, 200, 8)).toEqual([]);
+  });
+});
 
 describe('Rust image kernel parity', () => {
   it('takes the nearest pixel for small pictures and reads between pixels for large ones', () => {

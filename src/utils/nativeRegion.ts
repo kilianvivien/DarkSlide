@@ -13,7 +13,7 @@ export function packRegion(source: RegionSource, width: number, height: number, 
   const grid = flatField && { gridWidth: flatField.gridWidth, gridHeight: flatField.gridHeight };
   return packNativeRequest({
     id: 'region', path, width, height, mirror, flatField: grid, region: { ...rect, turns, reduced },
-  }, { ...flatFieldParts(flatField && getFlatFieldTables(flatField)), density: new Float32Array() });
+  }, flatFieldParts(flatField && getFlatFieldTables(flatField)));
 }
 
 // A one-shot reply port keeps concurrent reads independent, including across

@@ -33,7 +33,7 @@ const failures = [];
 await Promise.all(Array.from({ length: PARALLEL }, async () => {
   for (let scan = queue.shift(); scan; scan = queue.shift()) {
     try {
-      await run(process.execPath, [`${cache}/runner/scan.js`, JSON.stringify(scan), cache, out], { maxBuffer: 1 << 26 });
+      await run(process.execPath, [`${cache}/runner/scan.js`, JSON.stringify(scan), cache, out, `${root}src/utils/wasm/darkslide_core.wasm`], { maxBuffer: 1 << 26 });
     } catch (error) { failures.push(`${scan.id}: ${error.stderr || error.message}`); }
   }
 }));

@@ -1,6 +1,6 @@
 // npm run bench:analysis [ScanId ...]
-// Finds the film base and the dust and makes the previews, samples and traces of the bench scans with the app's own
-// TypeScript and with the desktop engine, and compares every number exactly.
+// Finds the film base and the dust and makes the previews, samples and traces of the bench scans as the browser does
+// and with the desktop engine, and compares every number exactly.
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';

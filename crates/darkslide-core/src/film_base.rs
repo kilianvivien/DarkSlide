@@ -1,31 +1,56 @@
-//! Rust copy of `measureFilmBase` in `src/utils/filmBaseFinder.ts`: change both
-//! together, then run `npm run bench:analysis`. The reasons behind each rule are
-//! explained there. Both must return the same numbers to the last digit, so
-//! sums keep their order and rounding to `f32` happens in the same places.
+//! Finds clear film in a scan from evidence about the film itself, in optical
+//! density. Clear film is smooth, nothing on the film is lighter, and it ends
+//! in long straight edges against the denser picture or the holder. Bare light
+//! (past the end of the strip, or through sprocket holes) has the same shape
+//! but sits a distinct step lighter than the clear film beside it.
+//!
+//! What was found becomes an estimate in `src/utils/filmBaseFinder.ts`. Sums
+//! keep their order and rounding to `f32` stays where it is, so that every
+//! computer gets the same numbers.
 
+use crate::math::round;
 use crate::parallel::*;
-use crate::pixels::{check_table, CoreError, Pixels, Sample};
+use crate::pixels::{Pixels, Sample};
 
+/// Cells along the longer side.
 const GRID_CELLS: usize = 250;
+/// Per axis.
 const SAMPLES_PER_CELL: usize = 8;
+/// Most a density may vary inside a cell.
 const SMOOTH: f64 = 0.06;
+/// Density range that still counts as one tone.
 const PLATEAU_TOLERANCE: f64 = 0.045;
+/// A neighbour this much denser ends the strip.
 const EDGE_STEP: f64 = 0.05;
+/// Share of the film's length one straight edge must cover.
 const MIN_EDGE: f64 = 0.65;
+/// Stricter when bare light is involved.
 const MIN_EDGE_BESIDE_LIGHT: f64 = 0.7;
+/// Sideways drift per unit of length: 2 degrees.
 const MAX_TILT: f64 = 0.035;
+/// The film base absorbs at least this much.
 const BARE_LIGHT_STEP: f64 = 0.12;
+/// The blue of an orange film base reaches 0.95.
 const BARE_LIGHT_MAX_STEP: f64 = 1.1;
+/// Of the film area, lighter than clear film.
 const MAX_LIGHTER_SHARE: f64 = 0.01;
 const OPAQUE_ABOVE_LIGHTEST: f64 = 2.6;
+/// The picture is at most this much denser than clear film.
 const PICTURE_MAX_STEP: f64 = 1.8;
+/// Of the scan, for a strip that is not the lightest tone.
 const MAX_STRIP_WIDTH: f64 = 0.2;
+/// Density of a channel at its clipping point.
 const CLIPPED: f64 = 0.004;
+/// No clear film in view: the lightest tone in the picture is the closest thing
+/// to it, and always a little denser. Taken per channel, because the lightest
+/// areas of the three layers need not coincide.
 const LIGHTEST_SHARE: f64 = 0.002;
 
 type Triple = [f64; 3];
 
-/// `FilmBaseMeasure` in filmBaseFinder.ts, which turns it into an estimate.
+/// `FilmBaseMeasure` in filmBaseFinder.ts. `edge` is the share of the film's
+/// length covered by its best straight edge, `passed_over` the number of lighter
+/// or equal strips that were rejected.
 #[derive(Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind"))]
@@ -34,53 +59,86 @@ pub enum Measure {
     Lightest { tone: Triple, trusted: bool },
 }
 
-struct Grid { width: usize, height: usize, density: Vec<[f32; 3]>, mean: Vec<f32>, smooth: Vec<bool> }
+/// In pixels. Nothing inside it can be film base, but it still counts as the
+/// surroundings of the film outside.
+#[derive(Clone, Copy)]
+pub struct PictureBox { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+
+struct Grid { width: usize, height: usize, density: Vec<[f32; 3]>, mean: Vec<f32>, smooth: Vec<bool>, usable: Vec<bool> }
 
 fn mean_of(tone: &Triple) -> f64 { (tone[0] + tone[1] + tone[2]) / 3.0 }
-fn round(value: f64) -> f64 { (value + 0.5).floor() }
 fn median<T: Copy + PartialOrd>(values: &mut [T]) -> T {
     let middle = values.len() >> 1;
     *values.select_nth_unstable_by(middle, |a, b| a.partial_cmp(b).expect("no NaN")).1
 }
 
-fn build_grid<T: Sample>(pixels: &Pixels<T>, table: &[f32]) -> Grid {
-    let (width, height) = (pixels.width(), pixels.height());
-    let size = width.max(height).div_ceil(GRID_CELLS).max(1);
-    let (columns, rows) = (width / size, height / size);
-    let step = (size / SAMPLES_PER_CELL).max(1);
-    let cells: Vec<([f32; 3], f32, bool)> = (0..columns * rows).into_par_iter().with_min_len(columns.max(1)).map(|cell| {
-        let (gx, gy) = (cell % columns, cell / columns);
-        let (mut count, mut sum, mut squares) = (0.0, [0f64; 3], [0f64; 3]);
-        for y in (gy * size..(gy + 1) * size).step_by(step) {
-            for x in (gx * size..(gx + 1) * size).step_by(step) {
-                let pixel = pixels.at(x, y);
-                for c in 0..3 {
-                    let value = table[pixel[c]] as f64;
-                    sum[c] += value;
-                    squares[c] += value * value;
+/// Takes the scan in as many parts as the caller likes, so that it never has to
+/// be held twice.
+pub struct Search { columns: usize, rows: usize, size: usize, picture: Option<PictureBox>, small: bool, cells: Vec<([f32; 3], f32, bool)> }
+
+impl Search {
+    pub fn new(width: usize, height: usize, picture: Option<PictureBox>) -> Self {
+        let size = width.max(height).div_ceil(GRID_CELLS).max(1);
+        Search { columns: width / size, rows: height / size, size, picture, small: width < 8 || height < 8, cells: Vec::new() }
+    }
+
+    /// Every part but the last must be a multiple of this high.
+    pub fn row_step(&self) -> usize { self.size }
+
+    /// The next rows of the scan, from the top.
+    pub fn add<T: Sample>(&mut self, pixels: &Pixels<T>) {
+        let table = &T::densities().film;
+        let (size, columns) = (self.size, self.columns.min(pixels.width() / self.size));
+        let rows = (pixels.height() / size).min(self.rows - (self.cells.len() / self.columns.max(1)).min(self.rows));
+        let step = (size / SAMPLES_PER_CELL).max(1);
+        let cells: Vec<_> = (0..columns * rows).into_par_iter().with_min_len(columns.max(1)).map(|cell| {
+            let (gx, gy) = (cell % columns, cell / columns);
+            let (mut count, mut sum, mut squares) = (0.0, [0f64; 3], [0f64; 3]);
+            for y in (gy * size..(gy + 1) * size).step_by(step) {
+                for x in (gx * size..(gx + 1) * size).step_by(step) {
+                    let pixel = pixels.at(x, y);
+                    for c in 0..3 {
+                        let value = table[pixel[c]] as f64;
+                        sum[c] += value;
+                        squares[c] += value * value;
+                    }
+                    count += 1.0;
                 }
-                count += 1.0;
             }
-        }
-        let mut deviation = 0f64;
-        let density = [0, 1, 2].map(|c| {
-            let average = sum[c] / count;
-            deviation = deviation.max(squares[c] / count - average * average);
-            average as f32
-        });
-        let mean = ((density[0] as f64 + density[1] as f64 + density[2] as f64) / 3.0) as f32;
-        (density, mean, deviation <= SMOOTH * SMOOTH)
-    }).collect();
-    Grid {
-        width: columns, height: rows,
-        density: cells.iter().map(|cell| cell.0).collect(),
-        mean: cells.iter().map(|cell| cell.1).collect(),
-        smooth: cells.iter().map(|cell| cell.2).collect(),
+            let mut deviation = 0f64;
+            let density = [0, 1, 2].map(|c| {
+                let average = sum[c] / count;
+                deviation = deviation.max(squares[c] / count - average * average);
+                average as f32
+            });
+            let mean = ((density[0] as f64 + density[1] as f64 + density[2] as f64) / 3.0) as f32;
+            (density, mean, deviation <= SMOOTH * SMOOTH)
+        }).collect();
+        self.cells.extend(cells);
+    }
+
+    /// Nothing for a picture of less than 8 pixels a side.
+    pub fn finish(self) -> Option<Measure> {
+        if self.small || self.cells.len() != self.columns * self.rows { return None; }
+        let usable: Vec<bool> = (0..self.cells.len()).map(|cell| {
+            let [left, top] = [cell % self.columns, cell / self.columns].map(|at| (at * self.size) as f64);
+            let size = self.size as f64;
+            !self.picture.is_some_and(|p| left + size > p.x && left < p.x + p.width && top + size > p.y && top < p.y + p.height)
+        }).collect();
+        let grid = Grid {
+            width: self.columns, height: self.rows,
+            density: self.cells.iter().map(|cell| cell.0).collect(),
+            mean: self.cells.iter().map(|cell| cell.1).collect(),
+            smooth: self.cells.iter().zip(&usable).map(|(cell, usable)| cell.2 && *usable).collect(),
+            usable,
+        };
+        find_clear_film(&grid).or_else(|| lightest_tone(&grid))
     }
 }
 
+/// Lightest smooth areas first; each one grows from its lightest cell.
 fn find_plateaus(grid: &Grid) -> Vec<Triple> {
-    let Grid { width, height, density, mean, smooth } = grid;
+    let Grid { width, height, density, mean, smooth, .. } = grid;
     let mut order: Vec<usize> = (0..mean.len()).filter(|&cell| smooth[cell]).collect();
     order.sort_by(|&a, &b| mean[a].partial_cmp(&mean[b]).expect("no NaN"));
     let mut taken = vec![false; mean.len()];
@@ -115,12 +173,14 @@ fn find_plateaus(grid: &Grid) -> Vec<Triple> {
     plateaus
 }
 
+/// The longest straight edge, near vertical or horizontal, where a tone meets
+/// something denser, as a share of the film's length in that direction.
 struct Edge { edge: f64, strip_width: f64, touches_border: bool }
 
 fn straight_edge(grid: &Grid, tone: &Triple, borders_picture: bool) -> Edge {
-    let Grid { width, height, density, mean, .. } = grid;
+    let Grid { width, height, density, mean, usable, .. } = grid;
     let tone_mean = mean_of(tone);
-    let in_tone: Vec<bool> = density.iter().map(|cell| (0..3).all(|c| (cell[c] as f64 - tone[c]).abs() <= PLATEAU_TOLERANCE)).collect();
+    let in_tone: Vec<bool> = density.iter().zip(usable).map(|(cell, usable)| *usable && (0..3).all(|c| (cell[c] as f64 - tone[c]).abs() <= PLATEAU_TOLERANCE)).collect();
     let (mut best, mut strip_width) = (0f64, 0f64);
     for vertical in [true, false] {
         let (across, along) = if vertical { (*width, *height) } else { (*height, *width) };
@@ -142,6 +202,7 @@ fn straight_edge(grid: &Grid, tone: &Triple, borders_picture: bool) -> Edge {
                     let outside = mean[at(if inside(beyond) { beyond } else { next } as usize, l)] as f64;
                     if outside <= tone_mean + EDGE_STEP { continue; }
                     if borders_picture {
+                        // Look past the holder's soft lip before deciding what is there.
                         let far = a as isize + side * 6;
                         if !inside(far) || mean[at(far as usize, l)] as f64 > tone_mean + PICTURE_MAX_STEP { continue; }
                     }
@@ -194,16 +255,20 @@ fn find_clear_film(grid: &Grid) -> Option<Measure> {
         .filter(|(_, edge)| edge.edge >= MIN_EDGE).collect();
     for (passed_over, (tone, strip)) in strips.iter().enumerate() {
         let level = mean_of(tone);
+        // Fully clipped in every channel: bare light by definition.
         if tone.iter().all(|value| *value < CLIPPED) { continue; }
+        // Bare light: a second strip one film base darker, with nearly nothing on
+        // the film between the two. The holder's lip has the same shape, but
+        // borders the opaque holder.
         let below = strips.iter().find(|(other, _)| {
             other.iter().zip(tone).all(|(value, own)| (BARE_LIGHT_STEP..=BARE_LIGHT_MAX_STEP).contains(&(value - own)))
                 && straight_edge(grid, other, true).edge >= MIN_EDGE_BESIDE_LIGHT
         }).map(|(other, _)| mean_of(other));
         let (mut film, mut lighter, mut between, mut gradual, mut lighter_min) = (0.0, 0.0, 0.0, 0.0, f64::INFINITY);
-        for (&value, &smooth) in grid.mean.iter().zip(&grid.smooth) {
+        for ((&value, &smooth), &usable) in grid.mean.iter().zip(&grid.smooth).zip(&grid.usable) {
             let value = value as f64;
             if value < level + OPAQUE_ABOVE_LIGHTEST { film += 1.0; }
-            if value < level - EDGE_STEP - 0.02 {
+            if usable && value < level - EDGE_STEP - 0.02 {
                 lighter += 1.0;
                 lighter_min = lighter_min.min(value);
                 if smooth && value > level - BARE_LIGHT_STEP { gradual += 1.0; }
@@ -212,6 +277,8 @@ fn find_clear_film(grid: &Grid) -> Option<Measure> {
         }
         let few = film * MAX_LIGHTER_SHARE;
         if below.is_some() && between < few { continue; }
+        // Something lighter than this strip is fine only when it is bare light:
+        // a separate tone a full step away, not a gradual run into the picture.
         if lighter > few && gradual > few { continue; }
         let bare_light = lighter > film * 0.001 && lighter_min < level - BARE_LIGHT_STEP;
         if bare_light && (strip.edge < MIN_EDGE_BESIDE_LIGHT || strip.strip_width > MAX_STRIP_WIDTH) { continue; }
@@ -221,21 +288,23 @@ fn find_clear_film(grid: &Grid) -> Option<Measure> {
 }
 
 fn lightest_tone(grid: &Grid) -> Option<Measure> {
-    let Grid { density, mean, smooth, .. } = grid;
+    let Grid { density, mean, smooth, usable, .. } = grid;
     let collect = |accept: &dyn Fn(usize) -> bool| [0, 1, 2].map(|c| {
         let mut values: Vec<f64> = (0..mean.len()).filter(|&cell| accept(cell)).map(|cell| density[cell][c] as f64).collect();
         values.sort_by(|a, b| a.partial_cmp(b).expect("no NaN"));
         values
     });
     let mut channels = collect(&|cell| smooth[cell] && mean[cell] as f64 > CLIPPED);
-    if channels[0].len() < 8 { channels = collect(&|_| true); }
+    if channels[0].len() < 8 { channels = collect(&|cell| usable[cell]); }
     if channels[0].is_empty() { return None; }
     let pick = |share: f64| [0, 1, 2].map(|c| channels[c][(channels[c].len() as f64 * share).floor() as usize]);
     let tone = pick(LIGHTEST_SHARE);
     let level = mean_of(&tone);
     let (mut film, mut lighter) = (0.0, 0.0);
-    for &value in mean {
-        if value as f64 > level + OPAQUE_ABOVE_LIGHTEST { continue; }
+    // Not a base to build on when the scan has no range, or when much of it is
+    // lighter than this tone and was left out as textured or blown.
+    for (&value, &usable) in mean.iter().zip(usable) {
+        if !usable || value as f64 > level + OPAQUE_ABOVE_LIGHTEST { continue; }
         film += 1.0;
         if (value as f64) < level - 2.0 * EDGE_STEP { lighter += 1.0; }
     }
@@ -243,11 +312,37 @@ fn lightest_tone(grid: &Grid) -> Option<Measure> {
     Some(Measure::Lightest { tone, trusted: spread > 2.0 * EDGE_STEP && lighter <= film * MAX_LIGHTER_SHARE })
 }
 
-/// `table` holds the density of each code. Finds nothing in a picture of less
-/// than 8 pixels a side.
-pub fn measure<T: Sample>(pixels: &Pixels<T>, table: &[f32]) -> Result<Option<Measure>, CoreError> {
-    check_table::<T>(table)?;
-    if pixels.width() < 8 || pixels.height() < 8 { return Ok(None); }
-    let grid = build_grid(pixels, table);
-    Ok(find_clear_film(&grid).or_else(|| lightest_tone(&grid)))
+pub fn measure<T: Sample>(pixels: &Pixels<T>) -> Option<Measure> {
+    let mut search = Search::new(pixels.width(), pixels.height(), None);
+    search.add(pixels);
+    search.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Channels;
+
+    #[test]
+    fn parts_give_the_same_answer_as_the_whole() {
+        let (width, height) = (700, 520);
+        let data: Vec<u16> = (0..width * height).flat_map(|at| {
+            let (x, y) = (at % width, at / width);
+            let value = if x > 640 { 900 } else if x > 590 { 40000 } else { 9000 + (x * 31 + y * 17) % 14000 };
+            [value as u16, (value * 9 / 10) as u16, (value * 8 / 10) as u16]
+        }).collect();
+        let whole = measure(&Pixels::new(&data, width, height, Channels::Rgb).unwrap());
+        assert!(matches!(whole, Some(Measure::ClearFilm { .. })));
+        let mut search = Search::new(width, height, None);
+        for part in data.chunks(width * 3 * search.row_step() * 7) {
+            search.add(&Pixels::new(part, width, part.len() / width / 3, Channels::Rgb).unwrap());
+        }
+        assert_eq!(search.finish(), whole);
+    }
+
+    #[test]
+    fn tiny_and_incomplete_scans_say_nothing() {
+        assert_eq!(measure(&Pixels::new(&[9u8; 7 * 7 * 4], 7, 7, Channels::Rgba).unwrap()), None);
+        assert_eq!(Search::new(400, 300, None).finish(), None);
+    }
 }

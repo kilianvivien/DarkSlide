@@ -2,6 +2,9 @@
 
 use std::fmt;
 
+use crate::density::{Densities, BYTES, SHORTS};
+use crate::math::round;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreError {
     /// A width or height of zero.
@@ -9,8 +12,6 @@ pub enum CoreError {
     /// More samples than an address can count.
     TooLarge,
     WrongLength { expected: usize, actual: usize },
-    /// Not one finite density per code.
-    BadTable,
     BadDustRequest,
 }
 
@@ -20,7 +21,6 @@ impl fmt::Display for CoreError {
             Self::Empty => write!(f, "The picture has no pixels."),
             Self::TooLarge => write!(f, "The picture is too large."),
             Self::WrongLength { expected, actual } => write!(f, "The picture should have {expected} samples, not {actual}."),
-            Self::BadTable => write!(f, "The density table is not valid."),
             Self::BadDustRequest => write!(f, "The dust search request is not valid."),
         }
     }
@@ -28,23 +28,31 @@ impl fmt::Display for CoreError {
 
 impl std::error::Error for CoreError {}
 
-/// One value of one colour.
+/// One value of one colour, in 8 or 16 bits.
 pub trait Sample: Copy + Send + Sync + 'static {
-    /// How many values there are, and so the length of a density table.
-    const CODES: usize;
+    /// The highest code.
+    const WHITE: f64;
     fn code(self) -> usize;
+    /// Rounds a value between 0 and `WHITE`.
+    fn from_value(value: f64) -> Self;
+    /// The density of each code.
+    fn densities() -> &'static Densities;
 }
 
 impl Sample for u8 {
-    const CODES: usize = 256;
+    const WHITE: f64 = 255.0;
     #[inline(always)]
     fn code(self) -> usize { self as usize }
+    fn from_value(value: f64) -> Self { round(value) as u8 }
+    fn densities() -> &'static Densities { &BYTES }
 }
 
 impl Sample for u16 {
-    const CODES: usize = 65536;
+    const WHITE: f64 = 65535.0;
     #[inline(always)]
     fn code(self) -> usize { self as usize }
+    fn from_value(value: f64) -> Self { round(value) as u16 }
+    fn densities() -> &'static Densities { &SHORTS }
 }
 
 /// Opacity is carried along and never read.
@@ -65,6 +73,8 @@ impl<'a, T: Sample> Pixels<'a, T> {
 
     pub fn width(&self) -> usize { self.width }
     pub fn height(&self) -> usize { self.height }
+    /// Samples from one pixel to the next.
+    pub fn stride(&self) -> usize { self.channels as usize }
 
     /// The codes of one pixel.
     #[inline(always)]
@@ -80,10 +90,6 @@ impl<'a, T: Sample> Pixels<'a, T> {
         self.data[(y * self.width + x) * stride..][..count * stride].chunks_exact(stride)
             .map(|pixel| [pixel[0].code(), pixel[1].code(), pixel[2].code()])
     }
-}
-
-pub(crate) fn check_table<T: Sample>(table: &[f32]) -> Result<(), CoreError> {
-    if table.len() == T::CODES && table.iter().all(|value| value.is_finite()) { Ok(()) } else { Err(CoreError::BadTable) }
 }
 
 #[cfg(test)]

@@ -4,8 +4,9 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 import { DEFAULT_DUST_REMOVAL, FILM_PROFILES } from '../../src/constants';
 import type { ColorMatrix, DensityBalance, DustMark, FilmBaseEstimate, FilmProfile } from '../../src/types';
-import { findDust } from '../../src/utils/dustEvidence';
+import { findDust } from '../../src/utils/dustSearch';
 import { estimateFlare } from '../../src/utils/flareEstimation';
+import { setImageModule } from '../../src/utils/imageKernels';
 import {
   applyCrushGuard, applyInversionStage, asCameraMeasuredBalance, composeCameraColorMatrix, computeHighlightDensity,
   computeRawDensityBalance, computeResidualBaseOffset, getFilmBaseBalance, processFloatRaster, resolveDensityInversionParams,
@@ -24,6 +25,9 @@ type Defect = { kind: 'speck' | 'hair' | 'scratch'; points: Array<{ x: number; y
 globalThis.ImageData ??= class {
   constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
 } as unknown as typeof ImageData;
+
+// The conversions are measured without the kernels.
+setImageModule(new WebAssembly.Module(readFileSync(process.argv[5])));
 
 const decode = (v: number) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
 const encode = (v: number) => (v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055);

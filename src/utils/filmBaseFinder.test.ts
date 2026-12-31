@@ -18,7 +18,7 @@ const picture = (x: number, y: number): Rgb => {
 function find(pixel: (x: number, y: number) => Rgb, box: PixelBox | null = null) {
   const data = new Uint8ClampedArray(W * H * 4);
   for (let y = 0; y < H; y += 1) for (let x = 0; x < W; x += 1) data.set([...pixel(x, y), 255], (y * W + x) * 4);
-  return findFilmBase(data, W, H, 4, 257, box)!;
+  return findFilmBase(data, W, H, 4, box)!;
 }
 const expectSample = (sample: { r: number; g: number; b: number }, rgb: Rgb) => {
   expect(Math.abs(sample.r - rgb[0])).toBeLessThan(2);

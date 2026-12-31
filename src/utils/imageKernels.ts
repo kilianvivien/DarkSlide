@@ -1,5 +1,12 @@
-// The generated module is reproducible with `npm run build:kernels`. A worker
-// loads it once; unavailable WebAssembly keeps the reference TypeScript path.
+import type { ProgressReport } from './activityStore';
+import type { DustReport, DustRequest, DustSource, FoundSpot } from './dustSearch';
+import type { FilmBaseMeasure, PixelBox } from './filmBaseFinder';
+import type { DustMark } from '../types';
+
+// The Rust engine in the browser, `crates/darkslide-wasm`. The generated module
+// is reproducible with `npm run build:kernels`. A worker loads it once. Film
+// base, dust and repairs exist only there; conversion still has a TypeScript
+// version for when it is missing.
 interface KernelExports extends WebAssembly.Exports {
   memory: WebAssembly.Memory;
   allocate: (kind: number, length: number) => number;
@@ -9,14 +16,35 @@ interface KernelExports extends WebAssembly.Exports {
   transform: (source: number, width: number, height: number, output: number, params: number) => number;
   flat_field: (data: number, params: number, gains: number, decode: number, encode: number) => number;
   downscale: (source: number, output: number, params: number) => number;
+  length: (handle: number) => number;
+  read_begin: (trace: number, params: number) => number;
+  read_add: (data: number, width: number, rows: number, channels: number) => number;
+  read_end: () => number;
+  find_scanner_dust: (traces: number, params: number) => number;
+  search_dust: (data: number, width: number, height: number, channels: number, request: number, everything: number) => number;
+  repair_area: (mark: number, width: number, height: number, area: number) => number;
+  repair: (mark: number, width: number, height: number, area: number, original: number, output: number, channels: number) => number;
 }
 
 type Samples = Float32Array | Float64Array | Uint16Array | Uint8Array;
+/** Codes of a scan. */
+export type Pixels = Uint16Array | Uint8Array | Uint8ClampedArray;
 const BATCH_PIXELS = 16384;
+const DOUBLE = 1;
+const BYTE = 3;
+const kindOf = (data: Pixels) => (data.BYTES_PER_ELEMENT === 2 ? 2 : BYTE);
 
 export class ImageKernels {
   private readonly exports: KernelExports;
-  constructor(instance: WebAssembly.Instance) { this.exports = instance.exports as KernelExports; }
+  private report: ProgressReport | undefined;
+  /** It stopped halfway, and can no longer be trusted. */
+  broken = false;
+  constructor(module: WebAssembly.Module) {
+    const progress = (step: number, length: number, fraction: number) => {
+      this.report?.(new TextDecoder().decode(new Uint8Array(this.exports.memory.buffer, step, length)), fraction);
+    };
+    this.exports = new WebAssembly.Instance(module, { env: { progress } }).exports as KernelExports;
+  }
   get memoryBytes() { return this.exports.memory.buffer.byteLength; }
   private allocate(kind: number, length: number) {
     const handle = this.exports.allocate(kind, length);
@@ -30,6 +58,100 @@ export class ImageKernels {
         : kind === 3 ? new Uint8Array(this.exports.memory.buffer, pointer, length)
           : new Float32Array(this.exports.memory.buffer, pointer, length);
   }
+  /** Copies the arrays in, runs the work with their handles, and frees them. */
+  private withBuffers<T>(arrays: Array<Pixels | Float64Array>, work: (...handles: number[]) => T): T {
+    const handles: number[] = [];
+    return this.guard(() => {
+      for (const array of arrays) {
+        const kind = array instanceof Float64Array ? DOUBLE : kindOf(array);
+        const handle = this.allocate(kind, array.length); handles.push(handle);
+        this.view(kind, handle, array.length).set(array);
+      }
+      return work(...handles);
+    }, handles);
+  }
+  private guard<T>(work: () => T, handles: number[]): T {
+    try {
+      return work();
+    } catch (error) {
+      if (!(error instanceof WebAssembly.RuntimeError)) throw error;
+      this.broken = true;
+      throw new Error('The image engine stopped. There may not be enough memory for this image.', { cause: error });
+    } finally {
+      if (!this.broken) handles.forEach((handle) => this.exports.release(handle));
+    }
+  }
+  private takeBytes(handle: number) {
+    if (!handle) throw new Error('The image engine refused the request.');
+    const bytes = (this.view(BYTE, handle, this.exports.length(handle)) as Uint8Array).slice();
+    this.exports.release(handle);
+    return bytes;
+  }
+  private takeJson(handle: number): unknown { return JSON.parse(new TextDecoder().decode(this.takeBytes(handle))); }
+
+  /** Reads a whole scan, a few rows at a time so that it is never held twice. */
+  private read(trace: boolean, data: Pixels, width: number, height: number, channels: 3 | 4, box: number[] = []) {
+    if (data.length < width * height * channels) throw new Error('The scan is incomplete.');
+    const step = this.withBuffers([Float64Array.of(width, height, ...box)], (params) => this.exports.read_begin(Number(trace), params));
+    if (!step) throw new Error('The image engine refused the request.');
+    const rows = Math.min(height, step * Math.max(1, Math.round(64 / step)));
+    const stride = width * channels;
+    const part = this.allocate(kindOf(data), rows * stride);
+    return this.guard(() => {
+      for (let row = 0; row < height; row += rows) {
+        const count = Math.min(rows, height - row);
+        this.view(kindOf(data), part, rows * stride).set(data.subarray(row * stride, (row + count) * stride));
+        if (!this.exports.read_add(part, width, count, channels)) throw new Error('The image engine refused the request.');
+      }
+      return this.exports.read_end();
+    }, [part]);
+  }
+  measureFilmBase(data: Pixels, width: number, height: number, channels: 3 | 4, picture: PixelBox | null = null) {
+    const box = picture ? [picture.x, picture.y, picture.width, picture.height] : [];
+    return this.takeJson(this.read(false, data, width, height, channels, box)) as FilmBaseMeasure | null;
+  }
+  /** Both halves of the trace, one after the other. */
+  traceScan({ data, width, height, channels }: DustSource) { return this.takeBytes(this.read(true, data, width, height, channels)); }
+  /** `traces`: whole traces of scans of one size, the one to look at first. */
+  findScannerDust(traces: Uint8Array, scanWidth: number, scanHeight: number, maxRadius: number) {
+    return this.withBuffers([traces, Float64Array.of(scanWidth, scanHeight, maxRadius)], (bytes, params) => (
+      this.takeJson(this.exports.find_scanner_dust(bytes, params)) as FoundSpot[]));
+  }
+  private runDustSearch({ data, width, height, channels }: DustSource, request: DustRequest, everything: boolean, report?: ProgressReport) {
+    this.report = report;
+    try {
+      return this.withBuffers([new TextEncoder().encode(JSON.stringify(request)), data], (text, scan) => (
+        this.takeJson(this.exports.search_dust(scan, width, height, channels, text, Number(everything)))));
+    } finally { this.report = undefined; }
+  }
+  searchDust(source: DustSource, request: DustRequest, report?: ProgressReport) { return this.runDustSearch(source, request, false, report) as DustReport; }
+  /** All that is measured before anything is decided, for the benches. */
+  measureDust(source: DustSource, request: DustRequest) { return this.runDustSearch(source, request, true); }
+
+  /** Repairs one mark in `output`. `original` is the scan before any repair. */
+  repair(original: Pixels, output: Pixels, width: number, height: number, channels: 3 | 4, mark: DustMark) {
+    this.withBuffers([new TextEncoder().encode(JSON.stringify(mark)), new Float64Array(4)], (text, area) => {
+      if (!this.exports.repair_area(text, width, height, area)) throw new Error('The image engine refused a dust mark.');
+      const [x, y, columns, rows] = this.view(DOUBLE, area, 4);
+      const stride = columns * channels;
+      const kind = kindOf(original);
+      const handles: number[] = [];
+      this.guard(() => {
+        for (const source of [original, output]) {
+          const handle = this.allocate(kind, stride * rows); handles.push(handle);
+          const part = this.view(kind, handle, stride * rows);
+          for (let row = 0; row < rows; row += 1) {
+            const start = ((y + row) * width + x) * channels;
+            part.set(source.subarray(start, start + stride), row * stride);
+          }
+        }
+        if (!this.exports.repair(text, width, height, area, handles[0], handles[1], channels)) throw new Error('The image engine refused a dust mark.');
+        const repaired = this.view(kind, handles[1], stride * rows);
+        for (let row = 0; row < rows; row += 1) output.set(repaired.subarray(row * stride, (row + 1) * stride), ((y + row) * width + x) * channels);
+      }, handles);
+    });
+  }
+
   process(data: Float32Array, channels: number, params: Float64Array, curves: Float32Array) {
     this.convert(data.length, channels, params, curves,
       (batch, offset) => batch.set(data.subarray(offset, offset + batch.length)),
@@ -133,30 +255,58 @@ export class ImageKernels {
   }
 }
 
+export const NO_ENGINE = 'DarkSlide needs WebAssembly, which this browser does not run. Some security settings turn it off. The desktop app does not depend on the browser.';
+const NOT_DOWNLOADED = 'A part of DarkSlide could not be downloaded. Check the connection and try again.';
+
+let compiled: WebAssembly.Module | null = null;
+let problem = NO_ENGINE;
 let kernels: ImageKernels | null = null;
+let required: ImageKernels | null = null;
 let loading: Promise<ImageKernels | null> | null = null;
+/** For steps that can do without. */
 export function getImageKernels() { return kernels; }
 export function setImageKernels(value: ImageKernels | null) { kernels = value; }
+/** For steps that exist only in Rust. */
+export function requireImageKernels() {
+  if (kernels && !kernels.broken) return kernels;
+  if (!compiled) throw new Error(problem);
+  if (kernels) return kernels = new ImageKernels(compiled);
+  return required = required && !required.broken ? required : new ImageKernels(compiled);
+}
+/** Tests and benches have no server to load the module from. */
+export function setImageModule(module: WebAssembly.Module) { compiled = module; }
+
+async function download() {
+  const url = new URL('./wasm/darkslide_core.wasm', import.meta.url);
+  // It can fail once.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const response = await fetch(url).catch(() => null);
+    if (response?.ok) return response.arrayBuffer();
+  }
+  return null;
+}
 export function loadImageKernels() {
   loading ??= (async () => {
     try {
-      const response = await fetch(new URL('./wasm/darkslide_core.wasm', import.meta.url));
-      if (!response.ok) return null;
-      const { instance } = await WebAssembly.instantiate(await response.arrayBuffer());
-      kernels = new ImageKernels(instance);
-      return kernels;
-    } catch { return null; }
+      if (!compiled) {
+        problem = NOT_DOWNLOADED;
+        const bytes = await download();
+        if (!bytes) return null;
+        problem = NO_ENGINE;
+        compiled = await WebAssembly.compile(bytes);
+      }
+      kernels ??= new ImageKernels(compiled);
+    } catch { /* reported by the first step that needs it */ } finally {
+      if (!kernels) loading = null;
+    }
+    return kernels;
   })();
   return loading;
 }
 
-// WebAssembly linear memory cannot shrink. Drop a large export instance once
-// its buffers have been released so inactive documents do not retain it.
+// WebAssembly linear memory cannot shrink. Drop a large instance once its
+// buffers have been released, so inactive documents do not retain it. A new one
+// takes its place straight away: previews use it too.
 export function recycleImageKernels() {
-  if (kernels && kernels.memoryBytes > 32 * 1024 * 1024) {
-    kernels = null;
-    loading = null;
-    // Previews use the kernels too, so replace the instance straight away.
-    void loadImageKernels();
-  }
+  if (compiled && kernels && kernels.memoryBytes > 32 * 1024 * 1024) kernels = new ImageKernels(compiled);
 }

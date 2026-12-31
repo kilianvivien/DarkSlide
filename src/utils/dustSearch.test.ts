@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DustSource, findDust, getDustLevel, judgeLine, judgeSpot } from './dustEvidence';
+import { type DustSource, findDust, getDustLevel, toDustMarks } from './dustSearch';
 
 const SIZE = 400;
 const DEFAULTS = { sensitivity: 50, maxRadius: 8, mode: 'both' as const, filmBase: null };
@@ -128,29 +128,19 @@ describe('findDust', () => {
   });
 });
 
+// What becomes of each measurement is tested in dust_judge.rs.
 describe('levels', () => {
-  const spot = { signal: 0.3, colour: 0.1, surroundings: 0.2, uneven: 0.15, rough: 0.2, texture: 0.2, sharpness: 1 };
-  const hair = { signal: 0.2, coverage: 1, colour: 0.1, imbalance: 0.05, rough: 0.1, sharpness: 0.9, length: 0.02, bend: 0.2 };
-
   it('maps older slider values to a level', () => {
     expect([0, 34, 35, 50, 65, 66, 100].map(getDustLevel)).toEqual(['low', 'low', 'normal', 'normal', 'normal', 'high', 'high']);
   });
+});
 
-  it('repairs sure marks at every level', () => {
-    for (const level of ['low', 'normal', 'high'] as const) {
-      expect([judgeSpot(spot, level), judgeLine(hair, level)]).toEqual(['repair', 'repair']);
-    }
-  });
-
-  it('suggests nothing at low, and never repairs more at high than at normal', () => {
-    const steps = [0.03, 0.08, 0.2, 0.4, 0.6, 0.9];
-    for (const surroundings of steps) for (const rough of steps) for (const texture of steps) for (const sharpness of [0.6, 0.7, 0.78, 0.9, 1.1]) {
-      const evidence = { ...spot, surroundings, uneven: Math.min(surroundings, rough), rough, texture, sharpness };
-      const [low, normal, high] = [judgeSpot(evidence, 'low'), judgeSpot(evidence, 'normal'), judgeSpot(evidence, 'high')];
-      expect(low).not.toBe('review');
-      if (low === 'repair') expect(normal).toBe('repair');
-      expect(high === 'repair').toBe(normal === 'repair');
-      if (normal === 'review') expect(high).toBe('review');
-    }
+describe('toDustMarks', () => {
+  it('lets only the marks to repair through without a question', () => {
+    const [repair, doubtful] = [{ kind: 'spot', cx: 0.1, cy: 0.2, radius: 0.01 }, { kind: 'spot', cx: 0.3, cy: 0.4, radius: 0.01 }] as const;
+    const marks = toDustMarks({ repair: [repair], review: [{ mark: doubtful }] });
+    const id = expect.stringMatching(/^dust-auto-/);
+    expect(marks).toEqual([{ ...repair, id, source: 'auto' }, { ...doubtful, id, source: 'auto', review: true }]);
+    expect(marks[0].id).not.toBe(marks[1].id);
   });
 });

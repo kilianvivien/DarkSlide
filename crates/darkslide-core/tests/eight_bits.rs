@@ -1,7 +1,8 @@
 //! An 8-bit picture with opacity must be read exactly like the 16-bit one that
 //! holds the same tones: 8-bit code `c` is 16-bit code `c * 257`.
-use darkslide_core::dust_search::{find, Bounds, Evidence, Mark, Mode, Options, Source};
-use darkslide_core::{film_base, scan_trace, Channels, CoreError, Pixels};
+use darkslide_core::dust_judge::search;
+use darkslide_core::dust_search::{find, Bounds, Evidence, Level, Mark, Mode, Request, Source};
+use darkslide_core::{film_base, scanner_dust, Channels, Pixels};
 
 const WIDTH: usize = 611;
 const HEIGHT: usize = 407;
@@ -23,23 +24,21 @@ fn scan() -> (Vec<u8>, Vec<u16>) {
     (bytes, words)
 }
 
-fn table(codes: usize) -> Vec<f32> {
-    (0..codes).map(|code| -(code as f64 / (codes - 1) as f64).max(1e-4).log10() as f32).collect()
-}
-
 #[test]
 fn both_depths_give_the_same_numbers() {
     let (bytes, words) = scan();
-    let (byte_table, word_table) = (table(256), table(65536));
     let eight = Pixels::new(&bytes, WIDTH, HEIGHT, Channels::Rgba).unwrap();
     let sixteen = Pixels::new(&words, WIDTH, HEIGHT, Channels::Rgb).unwrap();
 
-    let base = film_base::measure(&eight, &byte_table).unwrap();
+    let base = film_base::measure(&eight);
     assert!(base.is_some());
-    assert_eq!(base, film_base::measure(&sixteen, &word_table).unwrap());
-    assert_eq!(scan_trace::trace(&eight, &byte_table).unwrap(), scan_trace::trace(&sixteen, &word_table).unwrap());
+    assert_eq!(base, film_base::measure(&sixteen));
+    assert_eq!(scanner_dust::trace(&eight), scanner_dust::trace(&sixteen));
 
-    let options = Options { base: None, is_slide: false, max_radius: 8.0, mode: Mode::Both, soft: true, bounds: Bounds { x: 0, y: 0, width: WIDTH, height: HEIGHT } };
+    let options = Request {
+        level: Level::High, film_base: None, is_slide: false, max_radius: 8.0, mode: Mode::Both,
+        bounds: Bounds { x: 0, y: 0, width: WIDTH, height: HEIGHT }, view: None, scanner_dust: Vec::new(),
+    };
     let marks = |found: darkslide_core::dust_search::Findings| {
         let proposals: Vec<Vec<f64>> = found.proposals.iter().map(|item| {
             let mut numbers = match &item.mark {
@@ -54,18 +53,13 @@ fn both_depths_give_the_same_numbers() {
         }).collect();
         (proposals, found.soft.len())
     };
-    let from_bytes = marks(find(&Source::new(eight, &byte_table, None).unwrap(), &options, &|_, _| {}).unwrap());
-    let from_words = marks(find(&Source::new(sixteen, &word_table, None).unwrap(), &options, &|_, _| {}).unwrap());
+    let from_bytes = marks(find(&Source::new(eight, None), &options, &|_, _| {}).unwrap());
+    let from_words = marks(find(&Source::new(sixteen, None), &options, &|_, _| {}).unwrap());
     assert!(!from_bytes.0.is_empty());
     assert_eq!(from_bytes, from_words);
-}
 
-#[test]
-fn a_table_for_the_other_depth_is_refused() {
-    let bytes = [0u8; 3];
-    let pixel = Pixels::new(&bytes, 1, 1, Channels::Rgb).unwrap();
-    assert_eq!(film_base::measure(&pixel, &table(65536)).unwrap_err(), CoreError::BadTable);
-    assert_eq!(film_base::measure(&pixel, &[f32::NAN; 256]).unwrap_err(), CoreError::BadTable);
-    assert!(Source::new(pixel, &table(65536), None).is_err());
-    assert_eq!(film_base::measure(&pixel, &table(256)).unwrap(), None);
+    let [a, b] = [search(&Source::new(eight, None), &options, &|_, _| {}).unwrap(), search(&Source::new(sixteen, None), &options, &|_, _| {}).unwrap()]
+        .map(|report| format!("{report:?}"));
+    assert!(a.contains("Spot"));
+    assert_eq!(a, b);
 }

@@ -315,11 +315,31 @@ Measured in a desktop build on an M4 Pro, 8 frames of 24 MP, second of two runs.
 | Roll, per frame: open, crop, dust, 16-bit TIFF | 2.2 s | 1.0 s |
 
 - The desktop app measures both on the RAW it has just decoded, on every core
-  (`film_base.rs`, `dust_search.rs`). TypeScript still decides which marks to
-  repair, so there is one set of rules.
+  (`film_base.rs`, `dust_search.rs`).
 - All 16 exported files are the same byte for byte. `npm run bench:analysis`
   compares every number of 8 searches on each bench scan.
-- The browser, TIFF scans and any failure in Rust use the TypeScript as before.
+- In 1.4 the browser, TIFF scans and any failure in Rust used TypeScript. Since
+  1.5 they run the same Rust, see below.
+
+## Film base and dust in Rust, in the browser too
+
+Median over the 24 bench scans of 24 MP, one core, in Node on an M4 Pro.
+
+| | TypeScript | WebAssembly |
+| --- | ---: | ---: |
+| Film base search | 236 ms | 46 ms |
+| Trace for scanner dust | 88 ms | 30 ms |
+| Dust search, first and next ones | 1280 ms | 440 and 276 ms |
+| Repair of about 15 marks | 69 ms | 33 ms |
+
+- From the button to the marks on screen a search takes 0.8 s in Chromium, Firefox
+  and WebKit, and at most 1.9 s on a 120 MP JPEG.
+- Marks, verdicts and repaired pixels are those of 1.4.0 on every scan, in 16 bits,
+  reduced to 8 bits and as a JPEG. So are 16 exports of a packaged desktop build.
+- The film base and the trace read a scan a few rows at a time, and a repair only
+  the part around its mark. Only a dust search copies the whole scan; the memory
+  is given back afterwards.
+- The module the browser loads grew from 53 to 463 KB (165 KB compressed).
 
 ## Previews of a RAW in Rust
 

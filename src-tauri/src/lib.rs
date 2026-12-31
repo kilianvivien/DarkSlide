@@ -269,7 +269,10 @@ pub fn benchmark_analysis(samples: &Path, jobs: &[PathBuf]) -> Result<Vec<(f64, 
             return Ok((took, "null".to_string()));
         }
         let reply = if job.wants_dust() { serde_json::to_string(&job.dust(&scan, &|_, _| {})?) } else { serde_json::to_string(&job.film_base(&scan)?) };
-        Ok((start.elapsed().as_secs_f64() * 1000.0, reply.map_err(|error| error.to_string())?))
+        let (took, reply) = (start.elapsed().as_secs_f64() * 1000.0, reply.map_err(|error| error.to_string())?);
+        if !job.wants_dust() { return Ok((took, reply)); }
+        let findings = serde_json::to_string(&job.dust_findings(&scan)?).map_err(|error| error.to_string())?;
+        Ok((took, format!("{{\"report\":{reply},\"findings\":{findings}}}")))
     }).collect()
 }
 
@@ -463,9 +466,9 @@ async fn read_overview(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) 
     Ok(tauri::ipc::Response::new(bytes))
 }
 
-/// Looks for dust and measures each mark. The interface judges them.
+/// Looks for dust and decides what to repair and what to ask about.
 #[tauri::command]
-async fn search_dust(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<darkslide_core::dust_search::Findings, String> {
+async fn search_dust(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<darkslide_core::dust_judge::DustReport, String> {
     let job = analysis::Job::parse(&request_bytes(&request)?)?;
     let path = readable_raw(&app, &job.path).await?;
     // Waiting for other frames to be read, and pushing them out of memory, would

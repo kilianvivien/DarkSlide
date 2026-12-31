@@ -1007,26 +1007,23 @@ describe('ImageWorkerClient', () => {
     await decoded;
 
     const plan = {
-      scan: { path: '/scan.nef', width: 600, height: 400, mirror: false, flatField: null }, flatFieldTables: null, density: new Float32Array(3), base: [0.2, 0.3, 0.4],
-      options: { sensitivity: 50, maxRadius: 8, mode: 'both', filmBase: null, isSlide: false, bounds: { x: 0, y: 0, width: 600, height: 400 } }, scannerDust: [],
+      scan: { path: '/scan.nef', width: 600, height: 400, mirror: false, flatField: null }, flatFieldTables: null,
+      request: { level: 'normal', mode: 'both', maxRadius: 8, filmBase: null, isSlide: false, bounds: { x: 0, y: 0, width: 600, height: 400 }, view: null, scannerDust: [] },
     };
-    const clear = { signal: 0.4, colour: 0.05, surroundings: 0.1, uneven: 0.1, rough: 0.1, texture: 0.1, sharpness: 0.9 };
-    nativeState.invoke.mockResolvedValue({ soft: [], proposals: [
-      { mark: { kind: 'spot', cx: 0.5, cy: 0.5, radius: 0.004 }, evidence: clear },
-      { mark: { kind: 'spot', cx: 0.2, cy: 0.5, radius: 0.004 }, evidence: { ...clear, signal: 0.01 } },
-    ] });
+    const spot = { kind: 'spot', cx: 0.5, cy: 0.5, radius: 0.004 };
+    nativeState.invoke.mockResolvedValue({ repair: [spot], review: [{ mark: { ...spot, cx: 0.2 }, evidence: {}, reason: 'blurred' }] });
     const request = { documentId: 'raw', settings: createRenderPayload().settings, sensitivity: 50, maxRadius: 8, mode: 'both' } as const;
     const native = client.detectDust(request);
     await flushAsyncWork();
     expect(worker.postedMessages[1].type).toBe('native-dust-plan');
     answer(1, plan);
-    // The engine measures; which marks to keep is decided here.
-    expect(await native).toEqual([{ id: expect.stringMatching(/^dust-auto-/), kind: 'spot', source: 'auto', cx: 0.5, cy: 0.5, radius: 0.004 }]);
+    const named = { ...spot, id: expect.stringMatching(/^dust-auto-/), source: 'auto' };
+    expect(await native).toEqual([named, { ...named, cx: 0.2, review: true }]);
     const [command, body] = nativeState.invoke.mock.calls.at(-1) as [string, Uint8Array];
     expect(command).toBe('search_dust');
     const length = new DataView(body.buffer).getUint32(0, true);
     expect(JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)))).toMatchObject({
-      path: '/scan.nef', dust: { base: [0.2, 0.3, 0.4], maxRadius: 8, mode: 'both', soft: true }, lengths: { gains: 0, decode: 0, encode: 0, density: 3 },
+      path: '/scan.nef', dust: plan.request, lengths: { gains: 0, decode: 0, encode: 0 },
     });
 
     nativeState.invoke.mockRejectedValue('Other scans are being read.');

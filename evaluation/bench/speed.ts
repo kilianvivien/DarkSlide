@@ -4,12 +4,12 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { inflateSync } from 'node:zlib';
 import { createDefaultSettings } from '../../src/constants';
 import type { DustMark, ExportOptions } from '../../src/types';
-import { detectDustMarks } from '../../src/utils/dustDetection';
-import { applyDustRemoval16 } from '../../src/utils/dustRemoval';
+import { applyDustRemoval16 } from '../../src/utils/dustRepair';
+import { findDust } from '../../src/utils/dustSearch';
 import { encodeExportRaster } from '../../src/utils/exportEncoder';
 import { detectFrame } from '../../src/utils/frameDetection';
 import { copyQuarterTurn } from '../../src/utils/highDepthGeometry';
-import { ImageKernels, setImageKernels } from '../../src/utils/imageKernels';
+import { ImageKernels, setImageKernels, setImageModule } from '../../src/utils/imageKernels';
 import { computeRawDensityBalance, processFloatRaster, processImageData, releaseScratchBuffers } from '../../src/utils/imagePipeline';
 import { estimateFilmBase16, estimateStartupTone, rgb16ToRgba8 } from '../../src/utils/rawImport';
 import { decodeTiffRaster } from '../../src/utils/tiff';
@@ -20,8 +20,9 @@ class NodeImageData {
 (globalThis as unknown as { ImageData: unknown }).ImageData = NodeImageData;
 
 const [wasmPath, reportPath, filter] = process.argv.slice(2);
-const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath));
-const kernels = new ImageKernels(instance);
+const module = new WebAssembly.Module(readFileSync(wasmPath));
+setImageModule(module);
+const kernels = new ImageKernels(module);
 const WIDTH = 6048;
 const HEIGHT = 4032;
 
@@ -110,7 +111,7 @@ await stage('import: startup tone', none, () => estimateStartupTone(source, WIDT
 const tiff = await (await encodeExportRaster({ width: WIDTH, height: HEIGHT, data: floats }, exportOptions('image/tiff'))).blob.arrayBuffer();
 await stage('import: 16-bit TIFF decode', none, () => decodeTiffRaster(tiff), (decoded) => decoded.rgb16);
 await stage('detect: frame', () => image(2048, 1365), (input) => detectFrame(input.data, input.width, input.height));
-await stage('detect: dust', () => image(2048, 1365), (input) => detectDustMarks(input, 50, 6, 'both'), (found) => found.map((mark) => ({ ...mark, id: '' })));
+await stage('detect: dust', none, () => findDust({ data: source, width: WIDTH, height: HEIGHT, channels: 3 }, { sensitivity: 50, maxRadius: 8, mode: 'both', filmBase: base?.sample ?? null }), (found) => found.map((mark) => ({ ...mark, id: '' })));
 
 await stage('export: dust repair, 150 marks', none, () => applyDustRemoval16(source, WIDTH, HEIGHT, { marks } as never));
 setImageKernels(kernels);

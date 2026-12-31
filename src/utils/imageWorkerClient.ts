@@ -2051,7 +2051,7 @@ export class ImageWorkerClient {
       const plan = isDesktopShell() && this.decodeCache.get(payload.documentId)?.payload.nativeRawPath
         ? await this.requestWithDocumentRecovery(payload.documentId, () => this.request<NativeDustPlan | null>('native-dust-plan', payload), true)
         : null;
-      const found = plan && await findDustNatively(plan, payload.settings, report);
+      const found = plan && await findDustNatively(plan, report);
       if (found) return found;
       const result = await this.requestWithDocumentRecovery<{ type: 'dust-detect'; detectedMarks: DustMark[] }>(
         payload.documentId,

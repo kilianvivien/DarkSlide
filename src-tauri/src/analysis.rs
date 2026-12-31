@@ -3,11 +3,11 @@
 //! same kind of request as for an export; see `src/utils/nativeAnalysis.ts`.
 
 use darkslide_core::preview::downscale;
-use darkslide_core::{dust_search, film_base, scan_trace, Channels, Pixels};
+use darkslide_core::{dust_judge, dust_search, film_base, scanner_dust, Channels, CoreError, Pixels};
 use rayon::prelude::*;
 use serde::Deserialize;
 
-use crate::export::{describe, floats, take, FlatField, FlatFieldGrid, Scan};
+use crate::export::{describe, FlatField, FlatFieldGrid, Scan};
 
 #[derive(Deserialize)]
 struct Region {
@@ -17,7 +17,7 @@ struct Region {
 }
 
 #[derive(Deserialize)]
-struct Lengths { gains: usize, decode: usize, encode: usize, density: usize }
+struct Lengths { gains: usize, decode: usize, encode: usize }
 
 /// What the import needs of the whole scan. The steps say which pixels
 /// `src/utils/scanSamples.ts` measures colour and tone on.
@@ -39,7 +39,7 @@ struct Description {
     height: usize,
     mirror: bool,
     flat_field: Option<FlatFieldGrid>,
-    dust: Option<dust_search::Options>,
+    dust: Option<dust_search::Request>,
     #[serde(default)]
     overview: Option<Overview>,
     region: Option<Region>,
@@ -53,11 +53,9 @@ pub struct Job {
     pub height: usize,
     mirror: bool,
     flat_field: Option<FlatField>,
-    dust: Option<dust_search::Options>,
+    dust: Option<dust_search::Request>,
     overview: Option<Overview>,
     region: Option<Region>,
-    /// The density of each 16-bit code, from the interface.
-    density: Vec<f32>,
 }
 
 fn pixels<'a>(data: &'a [u16], scan: &Scan) -> Result<Pixels<'a, u16>, String> {
@@ -69,11 +67,7 @@ impl Job {
         let bytes = &mut bytes;
         let d: Description = describe(bytes)?;
         let flat_field = FlatField::take(bytes, d.flat_field, [d.lengths.gains, d.lengths.decode, d.lengths.encode])?;
-        let density = floats(take(bytes, d.lengths.density, 4)?);
-        if (density.len() != 65536 && (d.region.is_none() || d.id != "region")) || density.iter().any(|value| !value.is_finite()) {
-            return Err("The analysis request has no valid density table.".to_string());
-        }
-        Ok(Job { id: d.id, path: d.path, width: d.width, height: d.height, mirror: d.mirror, flat_field, dust: d.dust, overview: d.overview, region: d.region, density })
+        Ok(Job { id: d.id, path: d.path, width: d.width, height: d.height, mirror: d.mirror, flat_field, dust: d.dust, overview: d.overview, region: d.region })
     }
 
     pub fn wants_region(&self) -> bool { self.region.is_some() }
@@ -124,25 +118,31 @@ impl Job {
 
     pub fn film_base(&self, scan: &Scan) -> Result<Option<film_base::Measure>, String> {
         scan.expect_size(self.width, self.height)?;
-        if self.density.len() != 65536 { return Err("Missing density table.".into()); }
         let data = scan.corrected(self.flat_field.as_ref(), self.mirror)?;
-        film_base::measure(&pixels(&data, scan)?, &self.density).map_err(|error| error.to_string())
+        Ok(film_base::measure(&pixels(&data, scan)?))
     }
 
-    pub fn dust(&self, scan: &Scan, report: &(dyn Fn(&str, f64) + Sync)) -> Result<dust_search::Findings, String> {
+    /// What to repair and what to ask about.
+    pub fn dust(&self, scan: &Scan, report: &(dyn Fn(&str, f64) + Sync)) -> Result<dust_judge::DustReport, String> {
+        self.with_dust(scan, |source, request| dust_judge::search(source, request, report))
+    }
+
+    /// All that was measured, for `npm run bench:analysis`.
+    pub fn dust_findings(&self, scan: &Scan) -> Result<dust_search::Findings, String> {
+        self.with_dust(scan, |source, request| dust_search::find(source, request, &|_, _| {}))
+    }
+
+    fn with_dust<R>(&self, scan: &Scan, work: impl FnOnce(&dust_search::Source<u16>, &dust_search::Request) -> Result<R, CoreError>) -> Result<R, String> {
         scan.expect_size(self.width, self.height)?;
-        if self.density.len() != 65536 { return Err("Missing density table.".into()); }
-        let options = self.dust.as_ref().ok_or("The request does not say how to look for dust.")?;
+        let request = self.dust.as_ref().ok_or("The request does not say how to look for dust.")?;
         let data = scan.corrected(self.flat_field.as_ref(), self.mirror)?;
-        dust_search::Source::new(pixels(&data, scan)?, &self.density, options.base)
-            .and_then(|source| dust_search::find(&source, options, report)).map_err(|error| error.to_string())
+        work(&dust_search::Source::new(pixels(&data, scan)?, request.film_base), request).map_err(|error| error.to_string())
     }
 
     /// One after the other: the pictures as RGBA, every `even_step`th pixel, the
     /// pixels of the grid, and the trace. Read by `src/utils/rawOverview.ts`.
     pub fn overview(&self, scan: &Scan) -> Result<Vec<u8>, String> {
         scan.expect_size(self.width, self.height)?;
-        if self.density.len() != 65536 { return Err("Missing density table.".into()); }
         let wanted = self.overview.as_ref().ok_or("The request does not say what to read.")?;
         let size = [scan.width, scan.height];
         if wanted.even_step == 0 || wanted.grid_step == 0 || wanted.previews.iter().any(|target| (0..2).any(|i| target[i] == 0 || target[i] > size[i])) {
@@ -162,7 +162,7 @@ impl Job {
         let grid = data.chunks_exact(scan.width * 3).step_by(wanted.grid_step)
             .flat_map(|row| row.chunks_exact(3).step_by(wanted.grid_step));
         for code in even.chain(grid).flatten() { bytes.extend_from_slice(&code.to_le_bytes()); }
-        let (detail, spread) = scan_trace::trace(&pixels(&data, scan)?, &self.density).map_err(|error| error.to_string())?;
+        let (detail, spread) = scanner_dust::trace(&pixels(&data, scan)?);
         bytes.extend(detail.iter().map(|value| *value as u8));
         bytes.extend(spread);
         Ok(bytes)
@@ -182,7 +182,7 @@ mod tests {
         let scan = Scan { width: 3, height: 2, data: (1..=6).flat_map(|v| [v * 257; 3]).collect() };
         let mut job = Job {
             id: "region".into(), path: String::new(), width: 3, height: 2, mirror: false,
-            flat_field: None, dust: None, density: vec![], overview: None, region: None,
+            flat_field: None, dust: None, overview: None, region: None,
         };
         for (turns, expected) in [(0, 1), (1, 4), (2, 6), (3, 3)] {
             job.region = Some(Region { x: 0, y: 0, width: 1, height: 1, turns, reduced: false });

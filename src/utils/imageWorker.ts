@@ -85,21 +85,21 @@ import { MAX_FILE_SIZE_BYTES, PREVIEW_LEVELS, RAW_EXTENSIONS, resolveDustRemoval
 import { decodeTiffRaster, TiffDecodeError } from './tiff';
 import { convertImageDataColorProfile, convertRgbBetweenProfiles, getColorProfileIdFromName, parseInputIccProfile } from './colorProfiles';
 import { extractExifMetadata, extractRasterColorProfile } from './imageMetadata';
-import { densityTableOf, DustSource, dustDensityTable, filmBaseDensity, findDust } from './dustEvidence';
-import { findScannerDust, ScanTrace, traceScan } from './scannerDust';
+import { type DustScanOptions, type DustSource, findDust, getDustRequest } from './dustSearch';
+import { findScannerDust, type ScanTrace, traceScan } from './scannerDust';
 import { detectFrame } from './frameDetection';
 import { getPreviewSize, getReducedPreviewSizes } from './previewLevels';
 import { readOverview } from './rawOverview';
 import { sampleGrid, sampleScan } from './scanSamples';
 import { estimateFlare } from './flareEstimation';
 import { estimateLegacyFilmBase, estimateLegacyFlare } from './legacyAnalysis';
-import { applyDustRemoval, applyDustRemoval16 } from './dustRemoval';
+import { applyDustRemoval, applyDustRemoval16 } from './dustRepair';
 import { copyQuarterTurn, getHighDepthGeometry } from './highDepthGeometry';
 import { flatFieldMatches, type FlatFieldProfile, getFlatFieldTables } from './flatField';
 import type { ConversionRecipe } from './imagePipeline';
 import type { NativeDustPlan } from './nativeAnalysis';
 import type { NativeExportPlan } from './nativeExport';
-import { getSourceBounds, getVisibleMarks, moveMarkToSquare, projectDustMarksToTransformedSpace, squareAround } from './dustGeometry';
+import { getDustView, getSourceBounds, moveMarkToSquare, projectDustMarksToTransformedSpace, squareAround } from './dustGeometry';
 import { getRepairMarks } from './dustReview';
 import {
   createRotationCacheKey,
@@ -289,8 +289,7 @@ function keepScanTrace(documentId: string, trace?: ScanTrace) {
     scanTraces.set(documentId, trace);
     return;
   }
-  const source = getDustSource(getStoredDocument(documentId));
-  scanTraces.set(documentId, traceScan(source, dustDensityTable(source.data)));
+  scanTraces.set(documentId, traceScan(getDustSource(getStoredDocument(documentId))));
 }
 
 // Canvas identity survives job cancellation but changes on source/geometry
@@ -1443,40 +1442,36 @@ function prepareDustSearch(payload: DustDetectRequest) {
   const scannerDust = trace && payload.mode !== 'scratches'
     ? findScannerDust(trace, peers, maxRadius)
     : [];
-  const options = {
+  const options: DustScanOptions = {
     sensitivity: payload.sensitivity,
     maxRadius: payload.maxRadius,
     mode: payload.mode,
     filmBase: document.estimatedFilmBaseSample ?? null,
     isSlide: payload.filmType === 'slide',
     bounds: getSourceBounds(payload.settings, width, height),
+    view: getDustView(payload.settings, width, height),
+    scannerDust,
   };
-  return { document, width, height, options, scannerDust };
+  return { document, options };
 }
 
 function handleDustDetect(payload: DustDetectRequest, report: ProgressReport) {
   report('Searching the scan');
-  const { document, width, height, options, scannerDust } = prepareDustSearch(payload);
-  const found = findDust(getDustSource(document), options,
-    (done, total) => report(`Checking mark ${done + 1} of ${total}`, 0.5 + (done / total) * 0.5), scannerDust);
-  return { type: 'dust-detect', detectedMarks: getVisibleMarks(found, payload.settings, width, height) } as const;
+  const { document, options } = prepareDustSearch(payload);
+  return { type: 'dust-detect', detectedMarks: findDust(getDustSource(document), options, report) } as const;
 }
 
 /** What the desktop engine needs to look for dust, or null when this worker has to. */
 function handleNativeDustPlan(payload: DustDetectRequest): NativeDustPlan | null {
-  const { document, options, scannerDust } = prepareDustSearch(payload);
+  const { document, options } = prepareDustSearch(payload);
   const { nativeSource, metadata } = document;
   if (!nativeSource || metadata.sourceBitDepth !== 16) return null;
   const { path, mirror, flatField } = nativeSource;
   const { width, height } = metadata;
-  const density = densityTableOf(65536);
   return {
     scan: { path, width, height, mirror, flatField: flatField && { gridWidth: flatField.gridWidth, gridHeight: flatField.gridHeight } },
     flatFieldTables: flatField && getFlatFieldTables(flatField),
-    density,
-    base: options.filmBase && filmBaseDensity(density, options.filmBase),
-    options,
-    scannerDust,
+    request: getDustRequest(metadata, options),
   };
 }
 
@@ -2745,7 +2740,8 @@ self.onmessage = async (event: MessageEvent<WorkerMessage>) => {
       }
       case 'dust-detect':
         await restoreSource(getStoredDocument(request.payload.documentId));
-        reply(request, handleDustDetect(request.payload, reportTo(request)));
+        try { reply(request, handleDustDetect(request.payload, reportTo(request))); }
+        finally { recycleImageKernels(); }
         return;
       case 'native-dust-plan':
         reply(request, handleNativeDustPlan(request.payload));

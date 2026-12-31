@@ -306,7 +306,8 @@ export function estimateFilmBase(
   stride: 3 | 4,
   picture: PixelBox | null = null,
 ): FilmBaseEstimate | null {
-  return findFilmBase(pixels, width, height, stride, 257, picture);
+  const codes = pixels instanceof Uint8Array || pixels instanceof Uint8ClampedArray ? pixels : Uint8Array.from(pixels);
+  return findFilmBase(codes, width, height, stride, picture);
 }
 
 // Conservative bright-percentile base over the whole frame (not just the
@@ -347,7 +348,7 @@ export function estimateFilmBase16(
   width: number,
   height: number,
 ): FilmBaseEstimate | null {
-  return findFilmBase(rgb, width, height, 3, 1);
+  return findFilmBase(rgb instanceof Uint16Array ? rgb : Uint16Array.from(rgb), width, height, 3);
 }
 
 export function estimateFilmBaseSample(rgb: ArrayLike<number>, width: number, height: number): FilmBaseSample | null {
