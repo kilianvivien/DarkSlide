@@ -39,7 +39,7 @@ export function getTraceSize(scanWidth: number, scanHeight: number) {
   return { width: across(scanWidth), height: across(scanHeight), step: block * STRIDE };
 }
 
-// Copied in src-tauri/src/scan_trace.rs, which must give the same numbers.
+// Copied in crates/darkslide-core/src/scan_trace.rs, which must give the same numbers.
 export function traceScan(source: DustSource, table: Float32Array): ScanTrace {
   const { data, channels } = source;
   const block = getBlock(source.width, source.height);

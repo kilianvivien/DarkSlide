@@ -165,16 +165,20 @@ After changing the Rust kernels, rebuild and run parity tests:
 rustup target add wasm32-unknown-unknown
 npm run build:kernels
 npm run test -- src/utils/imageKernels.test.ts
-cargo test --locked --manifest-path image-kernels/Cargo.toml
+cargo test --locked -p darkslide-core
+cargo test --locked -p darkslide-core --all-features
 ```
 
 CI rebuilds the kernels before type checking and JavaScript tests so source and
 binary cannot silently drift. The module has no third-party Rust dependencies.
+Rust is one workspace: `darkslide-core` (pixels), `darkslide-raw` (camera files),
+`darkslide-wasm` (the browser module) and `src-tauri` (the desktop app). All are
+built into `target/` at the root.
 
 To measure native RAW stages and save the exact worker payload:
 
 ```sh
-cargo run --locked --release --manifest-path src-tauri/Cargo.toml \
+cargo run --locked --release -p darkslide \
   --example raw_performance -- Resources/Realscans/Img1875.nef /tmp/darkslide-Img1875.rawipc
 ```
 
@@ -318,7 +322,7 @@ Measured in a desktop build on an M4 Pro, 8 frames of 24 MP, second of two runs.
 
 ## Previews of a RAW in Rust
 
-- Rust makes the smaller pictures of a RAW (`image-kernels/src/preview.rs`), in
+- Rust makes the smaller pictures of a RAW (`crates/darkslide-core/src/preview.rs`), in
   about 18 ms with the transfer. The worker runs the same code as WebAssembly
   when Rust cannot, and gives the same pixels.
 - Up to 1024 px they equal WebKit's own on every pixel, so crop, flare, film

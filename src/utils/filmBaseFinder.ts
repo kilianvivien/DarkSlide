@@ -5,7 +5,7 @@
 // but sits a distinct step lighter than the clear film beside it.
 //
 // The desktop app measures RAWs with a Rust copy of this file,
-// src-tauri/src/film_base.rs. Change both together, then run
+// crates/darkslide-core/src/film_base.rs. Change both together, then run
 // `npm run bench:analysis`.
 import type { FilmBaseEstimate } from '../types';
 

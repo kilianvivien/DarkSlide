@@ -17,7 +17,7 @@ import { detectDustMarks } from './dustDetection';
 // Limits were chosen on the film bench and on marks labelled by hand; see
 // Docs/film-bench-findings.md.
 //
-// The desktop app measures RAWs with a Rust copy, src-tauri/src/dust_search.rs:
+// The desktop app measures RAWs with a Rust copy, crates/darkslide-core/src/dust_search.rs:
 // everything here except `judgeSpot`, `judgeLine` and `judgeDust`, which decide
 // for both. Change both together, then run `npm run bench:analysis`.
 

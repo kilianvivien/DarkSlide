@@ -4,7 +4,7 @@ import { clamp } from './math';
 // Automatic dust and scratch detection on the converted positive.
 //
 // The desktop app runs a Rust copy of this file on RAWs,
-// src-tauri/src/dust_search.rs. Change both together, then run
+// crates/darkslide-core/src/dust_search.rs. Change both together, then run
 // `npm run bench:analysis`.
 //
 // 1. Morphological top-hat on luminance. An opening (or closing) with a square

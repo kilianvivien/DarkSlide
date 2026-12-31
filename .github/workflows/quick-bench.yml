@@ -28,7 +28,9 @@ jobs:
           targets: wasm32-unknown-unknown
       - run: npm ci
       - run: npm run build:kernels
+      # On one core, as in the browser, then shared between cores.
       - run: cargo test --locked -p darkslide-core
+      - run: cargo test --locked -p darkslide-core --all-features
       - run: npm run bench:quick
       # The full set needs private scans and stays local.
       - run: npm run bench:golden -- --public --portable

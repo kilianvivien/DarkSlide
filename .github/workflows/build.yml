@@ -174,8 +174,8 @@ jobs:
           npm run tauri:build -- "${args[@]}"
 
       # After the build, which makes the interface files the crate includes.
-      - name: Test the desktop engine
-        run: cargo test --locked -p darkslide
+      - name: Test the desktop engine and the RAW reader
+        run: cargo test --locked -p darkslide -p darkslide-raw
 
       # ── macOS: upload .dmg to release ─────────────────────────────────────
       - name: Upload macOS artifacts to release
