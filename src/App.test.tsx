@@ -196,7 +196,9 @@ vi.mock('./components/Sidebar', () => ({
     onToggleConversionUpdate,
     onSetPointPicker,
     onRedetectFrame,
+    activeTab,
   }: {
+    activeTab?: string;
     exportOptions: { filenameBase: string };
     lightSourceId?: string | null;
     onInteractionStart?: () => void;
@@ -220,7 +222,7 @@ vi.mock('./components/Sidebar', () => ({
     const [, setBlackAndWhiteEnabled] = React.useState(false);
 
     return (
-      <div data-testid="sidebar">
+      <div data-testid="sidebar" data-tool={activeTab}>
         <input
           aria-label="Filename"
           value={exportOptions.filenameBase}
@@ -1682,6 +1684,23 @@ describe('App import and preview pipeline', () => {
     expect(latestRenderCall.settings.crop.y).toBeCloseTo(0.1, 6);
     expect(latestRenderCall.settings.crop.width).toBeCloseTo(0.6, 6);
     expect(latestRenderCall.settings.crop.height).toBeCloseTo(0.7, 6);
+  });
+
+  it('opens the crop tools with the crop button under the picture, and closes both together', async () => {
+    workerState.decode.mockResolvedValue(createDecodedImage(300, 200));
+    render(<App />);
+    await uploadFile(createFile('scan.tiff', 'image/tiff'));
+    await flushMicrotasks();
+    // Choosing the open tool again collapses the inspector.
+    fireEvent.keyDown(window, { key: '1' });
+    expect(screen.queryByTestId('sidebar')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show crop overlay' }));
+    expect(screen.getByTestId('sidebar')).toHaveAttribute('data-tool', 'crop');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Hide crop overlay' }));
+    expect(screen.getByTestId('sidebar')).toHaveAttribute('data-tool', 'adjust');
+    expect(screen.getByRole('button', { name: 'Show crop overlay' })).toBeInTheDocument();
   });
 
   it('keeps the RAW import result available as a profile after switching away', async () => {

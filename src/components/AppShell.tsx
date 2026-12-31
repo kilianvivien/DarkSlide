@@ -181,7 +181,7 @@ type AppShellProps = {
   onSetIsPanDragging: React.Dispatch<React.SetStateAction<boolean>>;
   onSetIsDragActive: React.Dispatch<React.SetStateAction<boolean>>;
   onSetComparisonMode: React.Dispatch<React.SetStateAction<'processed' | 'original'>>;
-  onSetIsCropOverlayVisible: React.Dispatch<React.SetStateAction<boolean>>;
+  onToggleCropOverlay: () => void;
   onSetShowSettingsModal: React.Dispatch<React.SetStateAction<boolean>>;
   onSetShowBatchModal: React.Dispatch<React.SetStateAction<boolean>>;
   onSetSuggestionNotice: React.Dispatch<React.SetStateAction<SuggestionNoticeState | null>>;
@@ -415,7 +415,7 @@ export function AppShell({
   onSetIsPanDragging,
   onSetIsDragActive,
   onSetComparisonMode,
-  onSetIsCropOverlayVisible,
+  onToggleCropOverlay,
   onSetShowSettingsModal,
   onSetShowBatchModal,
   onSetSuggestionNotice,
@@ -1104,7 +1104,7 @@ export function AppShell({
                         rotation: (documentState.settings.rotation + 90) % 360,
                         crop: rotateCropClockwise(documentState.settings.crop),
                       })}
-                      onToggleCrop={() => onSetIsCropOverlayVisible((current) => !current)}
+                      onToggleCrop={onToggleCropOverlay}
                       onZoomToFit={zoomToFit}
                       onZoomTo100={zoomTo100}
                       onZoomIn={zoomIn}

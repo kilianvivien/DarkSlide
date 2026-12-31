@@ -2311,11 +2311,6 @@ export default function App() {
     setComparisonMode((current) => current === 'processed' ? 'original' : 'processed');
   }, []);
 
-  const handleToggleCropOverlay = useCallback(() => {
-    setDustBrushActive(false);
-    setIsCropOverlayVisible((current) => !current);
-  }, []);
-
   const handleStraightenActiveChange = useCallback((active: boolean) => {
     setIsStraightenActive(active);
     if (!active) return;
@@ -2687,6 +2682,18 @@ export default function App() {
     }
     handleSidebarTabChange(tool);
   }, [handleSidebarTabChange, handleToggleLeftPane, isLeftPaneOpen, sidebarTab]);
+
+  // The overlay and the crop tools open and close together.
+  const handleToggleCropOverlay = useCallback(() => {
+    setDustBrushActive(false);
+    if (isCropOverlayVisible) {
+      if (sidebarTab === 'crop') handleCropDone();
+      else setIsCropOverlayVisible(false);
+      return;
+    }
+    if (!isLeftPaneOpen) handleToggleLeftPane();
+    handleSidebarTabChange('crop');
+  }, [handleCropDone, handleSidebarTabChange, handleToggleLeftPane, isCropOverlayVisible, isLeftPaneOpen, sidebarTab]);
 
   const handleToggleProfilesTool = useCallback(() => {
     handleSelectTool('profiles');
@@ -3230,7 +3237,7 @@ export default function App() {
       onSetIsPanDragging={setIsPanDragging}
       onSetIsDragActive={setIsDragActive}
       onSetComparisonMode={setComparisonMode}
-      onSetIsCropOverlayVisible={setIsCropOverlayVisible}
+      onToggleCropOverlay={handleToggleCropOverlay}
       onSetShowSettingsModal={setShowSettingsModal}
       onSetShowBatchModal={setShowBatchModal}
       onSetSuggestionNotice={setSuggestionNotice}
