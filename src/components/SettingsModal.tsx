@@ -618,6 +618,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <p className="text-[12px] font-semibold text-zinc-300 leading-tight">DarkSlide</p>
                         <p className="text-[10px] text-zinc-600 leading-tight mt-0.5">{APP_VERSION_LABEL}</p>
                         <p className="text-[10px] text-zinc-700 leading-tight mt-0.5">MIT Licence</p>
+                        <p className="text-[10px] text-zinc-600 leading-tight mt-0.5">
+                          RAW reader: rawler, {isDesktopShell()
+                            ? 'LGPL-2.1'
+                            : <a href="/third-party-licenses.txt" target="_blank" rel="noreferrer" className="underline hover:text-zinc-300">LGPL-2.1</a>}
+                        </p>
                       </div>
                     </div>
                   </div>

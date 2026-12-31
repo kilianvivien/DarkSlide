@@ -908,7 +908,7 @@ export function AppShell({
                     <div className="flex flex-col items-center gap-3 text-center">
                       <Upload size={34} className="drop-hint text-accent-300" />
                       <p className="text-base font-semibold text-zinc-100">Drop files to import</p>
-                      <p className="text-xs text-zinc-400">TIFF, JPEG, PNG, WebP, or desktop RAW files</p>
+                      <p className="text-xs text-zinc-400">TIFF, JPEG, PNG, WebP, or RAW files</p>
                     </div>
                   </motion.div>
                 )}
@@ -926,7 +926,7 @@ export function AppShell({
                       <FilmStripArt />
                     </div>
                     <h2 className="mb-3 text-2xl font-semibold tracking-tight text-zinc-200">Drop your negatives here</h2>
-                    <p className="mb-8 text-sm text-balance leading-relaxed text-zinc-500">Import TIFF, JPEG, or PNG scans, plus RAW files in the desktop app.</p>
+                    <p className="mb-8 text-sm text-balance leading-relaxed text-zinc-500">Import TIFF, JPEG, or PNG scans, or RAW files from your camera.</p>
                     <div className="flex items-center gap-2.5">
                       <button
                         onClick={() => void onOpenImage()}

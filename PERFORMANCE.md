@@ -412,8 +412,10 @@ A 36-frame roll with a broken file in the middle, all three engines at once:
 All 36 came out in order, none missing or double. The broken file was reported and
 did not stop the rest, and a retry made no finished file again.
 
-Not tested: Safari itself (WebKit here is Playwright's build), Windows, Linux,
-phones, and computers with less memory. The limits are a guess for those.
+WebKit here is Playwright's build. In Safari 27.3.1 on the same Mac, a roll was opened
+and converted by hand; nothing was measured there.
+
+Not tested: Windows, Linux, phones, and computers with less memory. The limits are a guess for those.
 
 Reproduce with `npm run build`, then `npm run bench:roll` and
 `npm run bench:browser -- memory`.

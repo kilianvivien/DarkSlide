@@ -1724,7 +1724,7 @@ async function handleDecode(payload: DecodeRequest, report: ProgressReport): Pro
 
   const extension = getFileExtension(payload.fileName);
   if (RAW_EXTENSIONS.includes(extension as typeof RAW_EXTENSIONS[number])) {
-    throw createError('RAW_UNSUPPORTED', 'RAW import is reserved for the future desktop decode path. Use TIFF, JPEG, PNG, or WebP in the browser build.');
+    throw createError('RAW_UNSUPPORTED', 'This RAW file has not been decoded. Open the file again.');
   }
 
   const isTiff = extension === '.tif' || extension === '.tiff' || payload.mime === 'image/tiff';

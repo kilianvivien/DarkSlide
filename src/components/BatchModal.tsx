@@ -625,7 +625,7 @@ export function BatchModal({
                         </span>
                         <span>
                           <span className="block text-sm font-medium text-zinc-300">Drop scans or a folder here</span>
-                          <span className="mt-1 block text-xs text-zinc-600">or click to choose files · TIFF, JPEG, PNG, WebP · RAW on desktop</span>
+                          <span className="mt-1 block text-xs text-zinc-600">or click to choose files · TIFF, JPEG, PNG, WebP, RAW</span>
                         </span>
                       </button>
                     ) : (
