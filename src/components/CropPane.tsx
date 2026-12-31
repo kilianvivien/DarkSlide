@@ -10,7 +10,7 @@ import {
 import { ASPECT_RATIOS } from '../constants';
 import { CropSettings, CropTab } from '../types';
 import { formatAspectRatio } from '../utils/aspectRatio';
-import { createCenteredAspectCrop, rotateCropClockwise } from '../utils/imagePipeline';
+import { createCenteredAspectCrop, rotateCropClockwise } from '../utils/cropGeometry';
 import { Slider } from './Slider';
 import { ARMED, SECTION_TITLE, segmentTrack, segmentItem, PRIMARY_BUTTON } from './ui';
 

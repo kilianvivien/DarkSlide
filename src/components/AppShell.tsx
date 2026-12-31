@@ -58,7 +58,7 @@ import { computePanTranslate, PanGeometry, WheelZoomOptions } from '../hooks/use
 import { ToolRail } from './ToolRail';
 import { InspectorHeader } from './InspectorHeader';
 import { CanvasToolbar } from './CanvasToolbar';
-import { rotateCropClockwise } from '../utils/imagePipeline';
+import { rotateCropClockwise } from '../utils/cropGeometry';
 import { Filmstrip } from './Filmstrip';
 import { FilmStripArt } from './FilmStripArt';
 import { ContactSheetPane } from './ContactSheetPane';

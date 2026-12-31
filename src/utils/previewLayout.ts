@@ -1,5 +1,5 @@
 import { CropSettings, PreviewLevel } from '../types';
-import { selectPreviewLevel } from './imagePipeline';
+import { selectPreviewLevel } from './cropGeometry';
 
 const CROP_TOLERANCE = 0.0001;
 const PREVIEW_LEVEL_HYSTERESIS = 0.1;

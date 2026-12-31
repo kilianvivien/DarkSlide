@@ -13,7 +13,7 @@ import {
 } from '../utils/contactSheetLayout';
 import { notifyExportFinished, primeExportNotificationsPermission } from '../utils/exportNotifications';
 import { isDesktopShell, openImageFolder, openMultipleImageFiles, saveExportBlob, saveToDirectory } from '../utils/fileBridge';
-import { getFileExtension } from '../utils/imagePipeline';
+import { getFileExtension } from '../utils/fileNames';
 import { ImageWorkerClient } from '../utils/imageWorkerClient';
 import { refitTone, resolveDocumentProfile } from '../utils/presetRecipe';
 import { isRawExtension } from '../utils/rawImport';

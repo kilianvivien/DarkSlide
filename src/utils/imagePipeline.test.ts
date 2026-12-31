@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createDefaultSettings, FILM_PROFILES } from '../constants';
-import { RASTER_BALANCE_LIMIT, applyContrast, applyCrushGuard, applyToneStage, buildFloatCurveTables, buildProcessingUniforms, composeCameraColorMatrix, computeDensityBalance, measureDensityBalance, computeRawDensityBalance, computeResidualBaseOffset, createCenteredAspectCrop, createCurveLut, FLOAT_CURVE_TABLE_SIZE, FloatRgbRaster, getCropPixelBounds, getRotatedDimensions, getTransformedDimensions, getInversionWorkingProfile, processFloatRaster, processImageData, resolveDensityInversionParams, resolveEffectiveSettings, resolveToneStageParams, rotateCropClockwise, wouldBaseCrushImage } from './imagePipeline';
+import { RASTER_BALANCE_LIMIT, applyContrast, applyCrushGuard, applyToneStage, buildFloatCurveTables, buildProcessingUniforms, composeCameraColorMatrix, computeDensityBalance, measureDensityBalance, computeRawDensityBalance, computeResidualBaseOffset, createCurveLut, FLOAT_CURVE_TABLE_SIZE, FloatRgbRaster, getInversionWorkingProfile, processFloatRaster, processImageData, resolveDensityInversionParams, resolveEffectiveSettings, resolveToneStageParams, wouldBaseCrushImage } from './imagePipeline';
+import { createCenteredAspectCrop, getCropPixelBounds, getRotatedDimensions, getTransformedDimensions, rotateCropClockwise } from './cropGeometry';
 import { ColorMatrix, FilmBaseEstimate } from '../types';
 import { convertRgbBetweenProfiles, decodeProfileChannel, encodeProfileChannel } from './colorProfiles';
 

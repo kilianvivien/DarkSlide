@@ -1,5 +1,5 @@
 import { ConversionSettings, DustMark } from '../types';
-import { getCropPixelBounds, getTransformedDimensions, normalizeCrop } from './imagePipeline';
+import { getCropPixelBounds, getTransformedDimensions, normalizeCrop } from './cropGeometry';
 import { clamp } from './math';
 
 function rotatePoint(x: number, y: number, radians: number) {

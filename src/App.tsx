@@ -29,7 +29,8 @@ import { confirmDeleteRoll, confirmFilmBaseReanalysis, confirmIncludeManualCrops
 import { AUTO_APPLY_NONE_PRESET_ID, loadPreferences, savePreferences, UserPreferences } from './utils/preferenceStore';
 import { ImageWorkerClient } from './utils/imageWorkerClient';
 import { cubeLutSignature } from './utils/cubeLut';
-import { computeHighlightDensity, getTransformedDimensions } from './utils/imagePipeline';
+import { computeHighlightDensity } from './utils/imagePipeline';
+import { getTransformedDimensions } from './utils/cropGeometry';
 import { applyStabilizedFrameToTab, planRollFrames, RollFrameMeasurement } from './utils/rollCropStabilization';
 import { captureFramePicture, captureThumbnail, getThumbnailKey, readFramePicture } from './utils/filmstripThumbnails';
 import { mergeSyncedSettings } from './utils/settingsSync';

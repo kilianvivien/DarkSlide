@@ -14,7 +14,7 @@ import {
   SourceMetadata,
   TonalCharacter,
 } from '../types';
-import { getFileExtension } from './imagePipeline';
+import { getFileExtension } from './fileNames';
 import { supportsDisplayP3Canvas } from './colorProfiles';
 import { isRawExtension } from './rawImport';
 

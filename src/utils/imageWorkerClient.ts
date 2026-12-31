@@ -49,7 +49,8 @@ import {
 } from '../types';
 import { appendDiagnostic } from './diagnostics';
 import { pushToast } from './toastStore';
-import { accumulateHistogram, buildEmptyHistogram, composeCameraColorMatrix, computeHighlightDensity, getExtensionFromFormat, sanitizeFilenameBase } from './imagePipeline';
+import { accumulateHistogram, buildEmptyHistogram, composeCameraColorMatrix, computeHighlightDensity } from './imagePipeline';
+import { getExtensionFromFormat, sanitizeFilenameBase } from './fileNames';
 import { getBlobUrlDiagnostics } from './blobUrlTracker';
 import { convertImageDataColorProfile, getInputProfileLabel, getPreferredPreviewDisplayProfile } from './colorProfiles';
 import { WebGPUPipeline } from './gpu/WebGPUPipeline';

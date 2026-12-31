@@ -27,7 +27,7 @@ import {
 import { appendDiagnostic } from '../utils/diagnostics';
 import { dismissToast, pushToast } from '../utils/toastStore';
 import { addRecentFile } from '../utils/recentFilesStore';
-import { getFileExtension, sanitizeFilenameBase } from '../utils/imagePipeline';
+import { getFileExtension, sanitizeFilenameBase } from '../utils/fileNames';
 import { refitTone, withNeutralChannelGains, withStartupTone } from '../utils/presetRecipe';
 import { AUTO_APPLY_NONE_PRESET_ID, loadPreferences } from '../utils/preferenceStore';
 import { loadAutoDust } from '../utils/autoDustStore';

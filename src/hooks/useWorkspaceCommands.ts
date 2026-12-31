@@ -49,7 +49,7 @@ import {
   EditorTool,
 } from '../types';
 import { buildSidecarFile, serializeSidecar } from '../utils/sidecarSettings';
-import { sanitizeFilenameBase } from '../utils/imagePipeline';
+import { sanitizeFilenameBase } from '../utils/fileNames';
 import { normalizeExportOptions } from '../utils/exportOptions';
 
 function createHistoryEntry(

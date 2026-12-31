@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { CropSettings, DetectedFrame } from '../types';
 import { getAutoFrameCrop } from './frameDetection';
-import { rotateCropClockwise } from './imagePipeline';
+import { rotateCropClockwise } from './cropGeometry';
 
 // Inverts the worker's renderTransformedCanvas: the source is drawn centred
 // into an expanded canvas after ctx.rotate(angle), and the normalized crop is

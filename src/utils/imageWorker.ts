@@ -60,7 +60,6 @@ import {
   applyCrushGuard,
   buildKernelRecipe,
   applyInversionStage,
-  assertSupportedDimensions,
   buildEmptyHistogram,
   finishBytePreview,
   computeResidualBaseOffset,
@@ -71,21 +70,16 @@ import {
   computeRawDensityBalance,
   measureDensityBalance,
   computeHighlightDensity,
-  getExtensionFromFormat,
   getFilmBaseBalance,
   getInversionWorkingProfile,
-  getFileExtension,
-  getCropPixelBounds,
-  getTransformedDimensions,
-  normalizeCrop,
   normalizeFilmBaseEstimate,
   processImageData,
   releaseScratchBuffers,
   resolveDensityInversionParams,
   resolveEffectiveSettings,
-  sanitizeFilenameBase,
-  selectPreviewLevel,
 } from './imagePipeline';
+import { assertSupportedDimensions, getCropPixelBounds, getTransformedDimensions, normalizeCrop, selectPreviewLevel } from './cropGeometry';
+import { getExtensionFromFormat, getFileExtension, sanitizeFilenameBase } from './fileNames';
 import { analyzeChannelFloors, analyzeColorBalance, analyzeExposure, analyzeMidtoneContrast } from './autoAnalysis';
 import { MAX_FILE_SIZE_BYTES, PREVIEW_LEVELS, RAW_EXTENSIONS, resolveDustRemovalSettings } from '../constants';
 import { decodeTiffRaster, TiffDecodeError } from './tiff';

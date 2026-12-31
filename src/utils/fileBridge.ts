@@ -4,7 +4,7 @@ import { RAW_EXTENSIONS, SUPPORTED_EXTENSIONS } from '../constants';
 import type { ExportFormat } from '../types';
 import { readBlobBytes } from './binaryEncoding';
 import { type ExportFile, NativeExportFile } from './nativeExport';
-import { getFileExtension } from './imagePipeline';
+import { getFileExtension } from './fileNames';
 import { trackCreateObjectURL, trackRevokeObjectURL } from './blobUrlTracker';
 import { isRawExtension } from './rawImport';
 

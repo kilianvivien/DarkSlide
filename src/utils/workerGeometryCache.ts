@@ -1,5 +1,5 @@
 import { ConversionSettings, TileSourceKind } from '../types';
-import { normalizeCrop } from './imagePipeline';
+import { normalizeCrop } from './cropGeometry';
 
 const MAX_CACHE_ENTRIES_PER_SOURCE_KIND = 2;
 
