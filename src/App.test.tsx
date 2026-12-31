@@ -1,7 +1,7 @@
 import { decodeRawIpcPayload } from './utils/rawImport';
 import React from 'react';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createDefaultSettings, DEFAULT_COLOR_MANAGEMENT, DEFAULT_EXPORT_OPTIONS, MAX_FILE_SIZE_BYTES } from './constants';
 import type { ConversionSettings } from './types';
 
@@ -2337,7 +2337,6 @@ describe('App import and preview pipeline', () => {
       isLeftPaneOpen: true,
       isRightPaneOpen: true,
       gpuRendering: true,
-      ultraSmoothDrag: false,
       externalEditorPath: null,
       externalEditorName: null,
       openInEditorOutputPath: null,
@@ -2445,7 +2444,6 @@ describe('App import and preview pipeline', () => {
       isLeftPaneOpen: true,
       isRightPaneOpen: true,
       gpuRendering: true,
-      ultraSmoothDrag: false,
       externalEditorPath: null,
       externalEditorName: null,
       openInEditorOutputPath: null,
@@ -3108,7 +3106,6 @@ describe('App import and preview pipeline', () => {
       isLeftPaneOpen: true,
       isRightPaneOpen: true,
       gpuRendering: true,
-      ultraSmoothDrag: false,
       externalEditorPath: null,
       externalEditorName: null,
       openInEditorOutputPath: null,
@@ -3171,7 +3168,6 @@ describe('App import and preview pipeline', () => {
       isLeftPaneOpen: true,
       isRightPaneOpen: true,
       gpuRendering: true,
-      ultraSmoothDrag: false,
       externalEditorPath: null,
       externalEditorName: null,
       openInEditorOutputPath: null,
@@ -3920,6 +3916,9 @@ describe('App import and preview pipeline', () => {
       createRenderResult(payload.documentId, payload.revision, payload.targetMaxDimension, payload.targetMaxDimension)
     ));
 
+    const diagnostics = await workerState.getGPUDiagnostics();
+    workerState.getGPUDiagnostics.mockResolvedValue({ ...diagnostics, gpuActive: true });
+    onTestFinished(() => { workerState.getGPUDiagnostics.mockResolvedValue(diagnostics); });
     render(<App />);
     await uploadFile(createFile('drag-balanced.tiff', 'image/tiff'));
     await flushMicrotasks();
@@ -3980,7 +3979,7 @@ describe('App import and preview pipeline', () => {
     });
   });
 
-  it('persists ultra smooth drag and uses the 512px preview tier during drag', async () => {
+  it('draws a 512px preview during drag when no graphics card is in use', async () => {
     workerState.decode.mockResolvedValue(createDecodedImage(300, 200));
     workerState.render.mockImplementation(async (payload: {
       documentId: string;
@@ -3989,22 +3988,6 @@ describe('App import and preview pipeline', () => {
     }) => createRenderResult(payload.documentId, payload.revision, payload.targetMaxDimension, payload.targetMaxDimension));
 
     render(<App />);
-
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-    });
-
-    await act(async () => {
-      fireEvent.click(screen.getByRole('switch', { name: 'Smoother Dragging' }));
-    });
-
-    expect(JSON.parse(localStorage.getItem('darkslide_preferences_v1') ?? '{}')).toMatchObject({
-      ultraSmoothDrag: true,
-    });
-
-    await act(async () => {
-      fireEvent.keyDown(window, { key: 'Escape' });
-    });
 
     await uploadFile(createFile('drag-ultra.tiff', 'image/tiff'));
     await flushMicrotasks();

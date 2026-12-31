@@ -23,10 +23,8 @@ interface SettingsModalProps {
   onClose: () => void;
   onCopyDebugInfo: () => Promise<void>;
   gpuRenderingEnabled: boolean;
-  ultraSmoothDragEnabled: boolean;
   renderBackendDiagnostics: RenderBackendDiagnostics;
   onToggleGPURendering: (enabled: boolean) => void;
-  onToggleUltraSmoothDrag: (enabled: boolean) => void;
   maxResidentDocs: MaxResidentDocs;
   onMaxResidentDocsChange: (value: MaxResidentDocs) => void;
   notificationSettings: NotificationSettings;
@@ -234,10 +232,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   onCopyDebugInfo,
   gpuRenderingEnabled,
-  ultraSmoothDragEnabled,
   renderBackendDiagnostics,
   onToggleGPURendering,
-  onToggleUltraSmoothDrag,
   maxResidentDocs,
   onMaxResidentDocsChange,
   notificationSettings,
@@ -501,9 +497,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                       <div>
                         <p className="text-[12px] font-semibold text-zinc-300 leading-tight">DarkSlide</p>
-                        <p className="text-[10px] text-zinc-600 leading-tight mt-0.5">{APP_VERSION_LABEL}</p>
-                        <p className="text-[10px] text-zinc-700 leading-tight mt-0.5">MIT Licence</p>
-                        <p className="text-[10px] text-zinc-600 leading-tight mt-0.5">
+                        <p className="text-[10px] text-zinc-500 leading-tight mt-0.5">{APP_VERSION_LABEL}</p>
+                        <p className="text-[10px] text-zinc-500 leading-tight mt-0.5">MIT License</p>
+                        <p className="text-[10px] text-zinc-500 leading-tight mt-0.5">
                           RAW reader: rawler, {isDesktopShell()
                             ? 'LGPL-2.1'
                             : <a href="/third-party-licenses.txt" target="_blank" rel="noreferrer" className="underline hover:text-zinc-300">LGPL-2.1</a>}
@@ -544,23 +540,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </div>
                         </div>
 
-                        {/* Smoother Dragging */}
-                        <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
-                          <div className="flex items-start justify-between gap-4">
-                            <div className="flex-1 min-w-0">
-                              <p className="text-[13px] font-semibold text-zinc-100">Smoother Dragging</p>
-                              <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">
-                                Makes sliders feel more responsive. Uses a slightly lower-quality preview while dragging, then sharpens when you stop.
-                              </p>
-                            </div>
-                            <Toggle
-                              checked={ultraSmoothDragEnabled}
-                              onChange={onToggleUltraSmoothDrag}
-                              label="Smoother Dragging"
-                            />
-                          </div>
-                        </div>
-
                         {/* Memory Usage */}
                         <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
                           <div>
@@ -590,9 +569,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               );
                             })}
                           </div>
-                          <p className="text-[11px] text-zinc-600">
-                            Current: {maxResidentDocs === null ? 'Unlimited' : `${maxResidentDocs} ${maxResidentDocs === 1 ? 'image' : 'images'}`}
-                          </p>
                         </div>
                       </div>
                     )}

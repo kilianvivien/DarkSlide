@@ -143,7 +143,6 @@ type AppShellProps = {
   transientNotice: TransientNoticeState | null;
   isExporting: boolean;
   gpuRenderingEnabled: boolean;
-  ultraSmoothDragEnabled: boolean;
   notificationSettings: NotificationSettings;
   renderBackendDiagnostics: RenderBackendDiagnostics;
   defaultLightSourceId: string;
@@ -295,7 +294,6 @@ type AppShellProps = {
   onDeleteCustomLightSource: (id: string) => void;
   onCopyDebugInfo: () => Promise<void>;
   onToggleGPURendering: (enabled: boolean) => void;
-  onToggleUltraSmoothDrag: (enabled: boolean) => void;
   onMaxResidentDocsChange: (value: MaxResidentDocs) => void;
   onNotificationSettingsChange: (options: Partial<NotificationSettings>) => void;
   onDefaultLightSourceChange: (lightSourceId: string) => void;
@@ -382,7 +380,6 @@ export function AppShell({
   transientNotice,
   isExporting,
   gpuRenderingEnabled,
-  ultraSmoothDragEnabled,
   notificationSettings,
   renderBackendDiagnostics,
   defaultLightSourceId,
@@ -522,7 +519,6 @@ export function AppShell({
   onDeleteCustomLightSource,
   onCopyDebugInfo,
   onToggleGPURendering,
-  onToggleUltraSmoothDrag,
   onMaxResidentDocsChange,
   onNotificationSettingsChange,
   onDefaultLightSourceChange,
@@ -807,7 +803,7 @@ export function AppShell({
                       className={`rounded-lg p-2 transition-all ${
                         canUndo ? 'text-zinc-300 hover:bg-zinc-800 hover:text-white' : 'cursor-not-allowed text-zinc-700'
                       }`}
-                      data-tip="Undo (Cmd+Z)"
+                      data-tip="Undo (⌘Z)"
                     >
                       <Undo2 size={18} />
                     </button>
@@ -818,7 +814,7 @@ export function AppShell({
                       className={`rounded-lg p-2 transition-all ${
                         canRedo ? 'text-zinc-300 hover:bg-zinc-800 hover:text-white' : 'cursor-not-allowed text-zinc-700'
                       }`}
-                      data-tip="Redo (Cmd+Shift+Z)"
+                      data-tip="Redo (⇧⌘Z)"
                     >
                       <Redo2 size={18} />
                     </button>
@@ -828,7 +824,7 @@ export function AppShell({
                     onClick={onReset}
                     aria-label="Reset adjustments to current preset"
                     className="rounded-lg p-2 text-zinc-500 transition-all hover:bg-zinc-800 hover:text-zinc-200"
-                    data-tip="Reset Adjustments to Current Preset"
+                    data-tip="Reset adjustments to the current preset"
                   >
                     <RotateCcw size={18} />
                   </button>
@@ -838,7 +834,7 @@ export function AppShell({
                       disabled={Boolean(isExporting)}
                       aria-label="Open in external editor"
                       className="rounded-lg p-2 text-zinc-500 transition-all hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-50"
-                      data-tip="Open in External Editor"
+                      data-tip="Open in external editor"
                     >
                       <ExternalLink size={18} />
                     </button>
@@ -1298,10 +1294,8 @@ export function AppShell({
           onClose={() => onSetShowSettingsModal(false)}
           onCopyDebugInfo={onCopyDebugInfo}
           gpuRenderingEnabled={gpuRenderingEnabled}
-          ultraSmoothDragEnabled={ultraSmoothDragEnabled}
           renderBackendDiagnostics={renderBackendDiagnostics}
           onToggleGPURendering={onToggleGPURendering}
-          onToggleUltraSmoothDrag={onToggleUltraSmoothDrag}
           maxResidentDocs={maxResidentDocs}
           onMaxResidentDocsChange={onMaxResidentDocsChange}
           notificationSettings={notificationSettings}

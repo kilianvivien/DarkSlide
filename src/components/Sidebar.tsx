@@ -56,7 +56,7 @@ const VERTICAL_PANE_EXIT = { opacity: 0, y: -8, transition: PANE_EXIT_TRANSITION
 
 const POINT_PICKERS = [
   { mode: 'black' as const, label: 'Black', swatchClass: 'bg-zinc-950 border-zinc-700' },
-  { mode: 'grey' as const, label: 'Grey', swatchClass: 'bg-zinc-500 border-zinc-400' },
+  { mode: 'grey' as const, label: 'Gray', swatchClass: 'bg-zinc-500 border-zinc-400' },
   { mode: 'white' as const, label: 'White', swatchClass: 'bg-white border-zinc-300' },
 ];
 
@@ -967,9 +967,9 @@ export const Sidebar = memo(function Sidebar({
                             type="button"
                             aria-pressed={exportOptions.format === format}
                             onClick={() => onExportOptionsChange({ format })}
-                            className={`${segmentItem(exportOptions.format === format)} uppercase`}
+                            className={segmentItem(exportOptions.format === format)}
                           >
-                            {format.split('/')[1]}
+                            {format === 'image/webp' ? 'WebP' : format.split('/')[1].toUpperCase()}
                           </button>
                         ))}
                       </div>

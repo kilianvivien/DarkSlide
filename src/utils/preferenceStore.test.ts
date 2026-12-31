@@ -28,7 +28,6 @@ const VALID_PREFS: UserPreferences = {
   isLeftPaneOpen: false,
   isRightPaneOpen: true,
   gpuRendering: false,
-  ultraSmoothDrag: true,
   externalEditorPath: null,
   externalEditorName: null,
   openInEditorOutputPath: null,
@@ -95,7 +94,7 @@ describe('loadPreferences', () => {
     });
   });
 
-  it('defaults ultraSmoothDrag to false for older stored preferences', () => {
+  it('reads preferences that still hold the removed dragging option', () => {
     localStorage.setItem('darkslide_preferences_v1', JSON.stringify({
       version: 1,
       lastProfileId: 'x',
@@ -104,11 +103,12 @@ describe('loadPreferences', () => {
       isLeftPaneOpen: true,
       isRightPaneOpen: false,
       gpuRendering: true,
+      ultraSmoothDrag: true,
     }));
 
     expect(loadPreferences()).toMatchObject({
       cropTab: 'Film',
-      ultraSmoothDrag: false,
+      gpuRendering: true,
     });
   });
 
@@ -198,7 +198,6 @@ describe('savePreferences + loadPreferences round-trip', () => {
     expect(loaded!.isLeftPaneOpen).toBe(false);
     expect(loaded!.isRightPaneOpen).toBe(true);
     expect(loaded!.gpuRendering).toBe(false);
-    expect(loaded!.ultraSmoothDrag).toBe(true);
     expect(loaded!.notificationSettings).toEqual({
       enabled: false,
       exportComplete: true,

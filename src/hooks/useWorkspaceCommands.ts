@@ -186,7 +186,6 @@ type UseWorkspaceCommandsOptions = {
   setShowSettingsModal: SetState<boolean>;
   setShowBatchModal: SetState<boolean>;
   setGPURenderingEnabled: SetState<boolean>;
-  setUltraSmoothDragEnabled: SetState<boolean>;
   setNotificationSettings: SetState<NotificationSettings>;
   setMaxResidentDocs: SetState<MaxResidentDocs>;
   setExternalEditorPath: SetState<string | null>;
@@ -333,7 +332,6 @@ export function useWorkspaceCommands({
   setShowSettingsModal,
   setShowBatchModal,
   setGPURenderingEnabled,
-  setUltraSmoothDragEnabled,
   setNotificationSettings,
   setMaxResidentDocs,
   setExternalEditorPath,
@@ -931,11 +929,6 @@ export function useWorkspaceCommands({
     savePreferences({ ...prefsSnapshotRef.current, gpuRendering: enabled });
     void refreshRenderBackendDiagnostics();
   }, [prefsSnapshotRef, refreshRenderBackendDiagnostics, setGPURenderingEnabled, workerClientRef]);
-
-  const handleUltraSmoothDragChange = useCallback((enabled: boolean) => {
-    setUltraSmoothDragEnabled(enabled);
-    savePreferences({ ...prefsSnapshotRef.current, ultraSmoothDrag: enabled });
-  }, [prefsSnapshotRef, setUltraSmoothDragEnabled]);
 
   const handleMaxResidentDocsChange = useCallback((value: MaxResidentDocs) => {
     setMaxResidentDocs(value);
@@ -1641,7 +1634,6 @@ export function useWorkspaceCommands({
     handleOpenFolder,
     handleOpenBatchExport,
     handleGPURenderingChange,
-    handleUltraSmoothDragChange,
     handleMaxResidentDocsChange,
     handleProfileChange,
     handleLightSourceChange,

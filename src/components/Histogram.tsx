@@ -86,8 +86,9 @@ export const Histogram = memo(function Histogram({ data, variant = 'color' }: Hi
   };
 
   if (!data || !shapes || !analysis) {
+    // As tall as the chart with its labels, so the controls below stay in place.
     return (
-      <div className="flex h-[118px] w-full items-center justify-center rounded-lg border border-zinc-800/80 bg-zinc-950/60">
+      <div className="flex h-[158px] w-full items-center justify-center rounded-lg border border-zinc-800/80 bg-zinc-950/60">
         <span className="text-[10px] text-zinc-600 uppercase tracking-widest">No Data</span>
       </div>
     );

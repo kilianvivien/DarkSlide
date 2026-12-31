@@ -26,7 +26,7 @@ const PRINT_PPI = [150, 300];
 const BACKGROUNDS = [
   { label: 'Black', value: '#000000' },
   { label: 'Charcoal', value: '#111111' },
-  { label: 'Grey', value: '#3f3f46' },
+  { label: 'Gray', value: '#3f3f46' },
   { label: 'White', value: '#ffffff' },
 ];
 

@@ -5,6 +5,8 @@ import { clamp } from '../utils/math';
 interface TooltipState {
   content: string;
   rect: DOMRect;
+  /** Beside the element instead of above it, for columns of buttons. */
+  beside: boolean;
 }
 
 interface TooltipPosition {
@@ -14,7 +16,8 @@ interface TooltipPosition {
 }
 
 /**
- * Renders a styled fixed-position tooltip for any element with a [data-tip] attribute.
+ * Renders a styled fixed-position tooltip for any element with a [data-tip] attribute,
+ * above it or, with data-tip-side="right", beside it.
  * Uses event delegation on document so no per-button wrapper is needed.
  */
 export const TooltipPortal: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -34,6 +37,15 @@ export const TooltipPortal: React.FC<{ children: React.ReactNode }> = ({ childre
     const tooltipHeight = tooltipRef.current.offsetHeight;
     const viewportWidth = window.innerWidth;
     const viewportHeight = window.innerHeight;
+    if (tooltip.beside) {
+      const middle = tooltip.rect.top + (tooltip.rect.height / 2) - (tooltipHeight / 2);
+      setPosition({
+        left: tooltip.rect.right + gap,
+        top: clamp(middle, padding, Math.max(padding, viewportHeight - tooltipHeight - padding)),
+        below: false,
+      });
+      return;
+    }
     const centeredLeft = tooltip.rect.left + (tooltip.rect.width / 2) - (tooltipWidth / 2);
     const left = clamp(centeredLeft, padding, Math.max(padding, viewportWidth - tooltipWidth - padding));
     const topAbove = tooltip.rect.top - gap - tooltipHeight;
@@ -61,7 +73,7 @@ export const TooltipPortal: React.FC<{ children: React.ReactNode }> = ({ childre
       if (!target) { setTooltip(null); return; }
       const content = target.getAttribute('data-tip');
       if (!content) return;
-      setTooltip({ content, rect: target.getBoundingClientRect() });
+      setTooltip({ content, rect: target.getBoundingClientRect(), beside: target.dataset.tipSide === 'right' });
     };
 
     const hide = (e: MouseEvent) => {

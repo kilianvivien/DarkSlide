@@ -649,7 +649,7 @@ export const CurvesControl = memo(function CurvesControl({
             />
           </label>
           <span className="min-w-0 flex-1 text-[10px] leading-tight text-zinc-600">
-            {selectedPoint !== null ? 'Arrows nudge, ⇧ ×10' : 'Click a point to edit it'}
+            {selectedPoint !== null ? 'Arrows nudge, ⇧ ×10' : 'Click a point to edit'}
           </span>
           <button
             type="button"

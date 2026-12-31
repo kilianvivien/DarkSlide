@@ -16,7 +16,6 @@ export interface UserPreferences {
   isLeftPaneOpen: boolean;
   isRightPaneOpen: boolean;
   gpuRendering: boolean;
-  ultraSmoothDrag: boolean;
   externalEditorPath: string | null;
   externalEditorName: string | null;
   openInEditorOutputPath: string | null;
@@ -57,7 +56,6 @@ function isValidPreferences(value: unknown): value is UserPreferences {
     typeof prefs.isLeftPaneOpen === 'boolean' &&
     typeof prefs.isRightPaneOpen === 'boolean' &&
     typeof prefs.gpuRendering === 'boolean' &&
-    typeof prefs.ultraSmoothDrag === 'boolean' &&
     (prefs.externalEditorPath === null || typeof prefs.externalEditorPath === 'string') &&
     (prefs.externalEditorName === null || typeof prefs.externalEditorName === 'string') &&
     (prefs.openInEditorOutputPath === null || typeof prefs.openInEditorOutputPath === 'string') &&
@@ -87,7 +85,6 @@ function isLegacyPreferences(value: unknown): value is {
   isLeftPaneOpen: boolean;
   isRightPaneOpen: boolean;
   gpuRendering?: boolean;
-  ultraSmoothDrag?: boolean;
 } {
   if (!value || typeof value !== 'object') return false;
   const prefs = value as Partial<{ version: number; exportOptions: Record<string, unknown> }>;
@@ -105,7 +102,6 @@ function isVersion2Preferences(value: unknown): value is Omit<UserPreferences, '
     isLeftPaneOpen: boolean;
     isRightPaneOpen: boolean;
     gpuRendering?: boolean;
-    ultraSmoothDrag?: boolean;
     externalEditorPath?: string | null;
     externalEditorName?: string | null;
   }>;
@@ -194,7 +190,6 @@ function migrateLegacyPreferences(legacy: ReturnType<typeof JSON.parse>): UserPr
     || (legacy.cropTab !== undefined && !['Film', 'Print', 'Social', 'Digital'].includes(legacy.cropTab))
     || (legacy.exportOptions.embedMetadata !== undefined && typeof legacy.exportOptions.embedMetadata !== 'boolean')
     || (legacy.gpuRendering !== undefined && typeof legacy.gpuRendering !== 'boolean')
-    || (legacy.ultraSmoothDrag !== undefined && typeof legacy.ultraSmoothDrag !== 'boolean')
   ) {
     return null;
   }
@@ -218,7 +213,6 @@ function migrateLegacyPreferences(legacy: ReturnType<typeof JSON.parse>): UserPr
     isLeftPaneOpen: legacy.isLeftPaneOpen,
     isRightPaneOpen: legacy.isRightPaneOpen,
     gpuRendering: legacy.gpuRendering ?? true,
-    ultraSmoothDrag: legacy.ultraSmoothDrag ?? false,
     externalEditorPath: null,
     externalEditorName: null,
     openInEditorOutputPath: null,
@@ -245,7 +239,6 @@ function migrateVersion2Preferences(legacy: ReturnType<typeof JSON.parse>): User
     isLeftPaneOpen: legacy.isLeftPaneOpen,
     isRightPaneOpen: legacy.isRightPaneOpen,
     gpuRendering: legacy.gpuRendering ?? true,
-    ultraSmoothDrag: legacy.ultraSmoothDrag ?? false,
     externalEditorPath: legacy.externalEditorPath ?? null,
     externalEditorName: legacy.externalEditorName ?? null,
     openInEditorOutputPath: null,
@@ -272,7 +265,6 @@ function migrateVersion3Preferences(legacy: ReturnType<typeof JSON.parse>): User
     isLeftPaneOpen: legacy.isLeftPaneOpen,
     isRightPaneOpen: legacy.isRightPaneOpen,
     gpuRendering: legacy.gpuRendering ?? true,
-    ultraSmoothDrag: legacy.ultraSmoothDrag ?? false,
     externalEditorPath: legacy.externalEditorPath ?? null,
     externalEditorName: legacy.externalEditorName ?? null,
     openInEditorOutputPath: legacy.openInEditorOutputPath ?? null,
@@ -302,7 +294,6 @@ function migrateVersion4Preferences(legacy: ReturnType<typeof JSON.parse>): User
     isLeftPaneOpen: legacy.isLeftPaneOpen,
     isRightPaneOpen: legacy.isRightPaneOpen,
     gpuRendering: legacy.gpuRendering ?? true,
-    ultraSmoothDrag: legacy.ultraSmoothDrag ?? false,
     externalEditorPath: legacy.externalEditorPath ?? null,
     externalEditorName: legacy.externalEditorName ?? null,
     openInEditorOutputPath: legacy.openInEditorOutputPath ?? null,
@@ -332,7 +323,6 @@ function migrateVersion5Preferences(legacy: ReturnType<typeof JSON.parse>): User
     isLeftPaneOpen: legacy.isLeftPaneOpen,
     isRightPaneOpen: legacy.isRightPaneOpen,
     gpuRendering: legacy.gpuRendering ?? true,
-    ultraSmoothDrag: legacy.ultraSmoothDrag ?? false,
     externalEditorPath: legacy.externalEditorPath ?? null,
     externalEditorName: legacy.externalEditorName ?? null,
     openInEditorOutputPath: legacy.openInEditorOutputPath ?? null,
@@ -393,7 +383,6 @@ export function loadPreferences(): UserPreferences | null {
       },
       cropTab: parsed.cropTab ?? 'Film',
       gpuRendering: parsed.gpuRendering ?? true,
-      ultraSmoothDrag: parsed.ultraSmoothDrag ?? false,
       externalEditorPath: parsed.externalEditorPath ?? null,
       externalEditorName: parsed.externalEditorName ?? null,
       openInEditorOutputPath: parsed.openInEditorOutputPath ?? null,

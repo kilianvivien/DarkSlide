@@ -79,4 +79,19 @@ describe('TooltipPortal', () => {
       });
     });
   });
+
+  it('opens beside the element when asked, so it does not cover the buttons below', async () => {
+    render(
+      <TooltipPortal>
+        <button data-tip="Viewport edge tooltip" data-tip-side="right">Trigger</button>
+      </TooltipPortal>,
+    );
+    const trigger = screen.getByText('Trigger');
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(new DOMRect(8, 90, 40, 40));
+
+    fireEvent.mouseOver(trigger);
+
+    const tooltip = await screen.findByText('Viewport edge tooltip');
+    await waitFor(() => expect(tooltip).toHaveStyle({ left: '56px', top: '90px', visibility: 'visible' }));
+  });
 });

@@ -210,7 +210,7 @@ export const CropPane = memo(function CropPane({
           <div className="flex flex-col items-start leading-tight">
             <span className="font-medium">{group.label}</span>
             <span className={`text-[10px] capitalize opacity-60 ${selected ? 'text-zinc-700' : 'text-zinc-500'}`}>
-              {orientation}
+              {group.square ? 'Square' : orientation}
             </span>
           </div>
         </button>
@@ -249,13 +249,8 @@ export const CropPane = memo(function CropPane({
           </span>
         </button>
         <div className="mt-3 rounded-lg border border-zinc-800 bg-zinc-900/35 p-3">
-          <div className="mb-3 flex items-start justify-between gap-3">
-            <div>
-              <p className="text-[11px] font-semibold text-zinc-300">Straighten</p>
-              <p className="mt-1 text-[10px] leading-relaxed text-zinc-500">
-                Draw along a horizon or vertical edge in the photo to level it.
-              </p>
-            </div>
+          <div className="flex items-center justify-between gap-3">
+            <p className="text-[11px] font-semibold text-zinc-300">Straighten</p>
             <div className="flex shrink-0 gap-1.5">
             {onFindLevel && (
               <button
@@ -284,6 +279,9 @@ export const CropPane = memo(function CropPane({
             )}
             </div>
           </div>
+          <p className="mb-3 mt-2 text-[10px] leading-relaxed text-zinc-500">
+            Draw along a horizon or vertical edge in the photo to level it.
+          </p>
           {levelProposal && (
             <div role="status" className="mb-3 rounded-md border border-zinc-700 bg-zinc-900 p-2.5">
               <p className="text-[11px] text-zinc-300">
@@ -322,7 +320,7 @@ export const CropPane = memo(function CropPane({
         <h2 className={SECTION_TITLE}>
           <CropIcon size={12} /> Aspect Ratio Presets
         </h2>
-        {imageWidth > 0 && imageHeight > 0 && (
+        {imageWidth > 1 && imageHeight > 1 && (
           <p className="-mt-2 mb-3 font-mono text-[10px] tabular-nums text-zinc-500" data-testid="crop-current-size">
             {Math.round(crop.width * imageWidth)} × {Math.round(crop.height * imageHeight)} px
             <span className="ml-2 text-zinc-400">{formatAspectRatio(crop.width * imageWidth, crop.height * imageHeight)}</span>

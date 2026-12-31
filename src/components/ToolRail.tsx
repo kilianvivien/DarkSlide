@@ -17,7 +17,7 @@ export const EDITOR_TOOLS: Array<{
   { id: 'crop', label: 'Crop & straighten', description: 'Crop, rotate and level', shortcut: '4', icon: <Crop size={18} strokeWidth={1.8} /> },
   { id: 'dust', label: 'Dust & scratches', description: 'Repair dust, hairs and scratches', shortcut: '5', icon: <Eraser size={18} strokeWidth={1.8} /> },
   { id: 'export', label: 'Export', description: 'Format, size and quick exports', shortcut: '6', icon: <Download size={18} strokeWidth={1.8} />, separated: true },
-  { id: 'contact', label: 'Contact sheet', description: 'Lay out frames on one proof sheet', shortcut: '7', icon: <LayoutGrid size={18} strokeWidth={1.8} /> },
+  { id: 'contact', label: 'Contact sheet', description: 'Lay out frames on proof sheets', shortcut: '7', icon: <LayoutGrid size={18} strokeWidth={1.8} /> },
 ];
 
 export function isEditorTool(value: unknown): value is EditorTool {
@@ -54,6 +54,7 @@ export const ToolRail = memo(function ToolRail({ activeTool, panelOpen, disabled
               data-tip={disabled
                 ? `${tool.label} — open a scan first`
                 : `${highlighted ? `Collapse ${tool.label}` : `${tool.label} — ${tool.description}`} (${tool.shortcut})`}
+              data-tip-side="right"
               onClick={() => onSelect(tool.id)}
               className={`relative flex h-10 w-10 items-center justify-center rounded-lg transition-[color,background-color,transform] duration-150 active:scale-95 ${
                 highlighted
@@ -86,6 +87,7 @@ export const ToolRail = memo(function ToolRail({ activeTool, panelOpen, disabled
           onClick={onOpenSettings}
           aria-label="Settings"
           data-tip="Settings (⌘,)"
+          data-tip-side="right"
           className="flex h-10 w-10 items-center justify-center rounded-lg text-zinc-500 transition-colors hover:bg-zinc-900 hover:text-zinc-200"
         >
           <Settings size={18} strokeWidth={1.8} />

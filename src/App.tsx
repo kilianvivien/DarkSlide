@@ -142,7 +142,6 @@ export default function App() {
   const [showBatchModal, setShowBatchModal] = useState(false);
   const [activeRollInfoId, setActiveRollInfoId] = useState<string | null>(null);
   const [gpuRenderingEnabled, setGPURenderingEnabled] = useState(() => initialPreferences?.gpuRendering ?? true);
-  const [ultraSmoothDragEnabled, setUltraSmoothDragEnabled] = useState(() => initialPreferences?.ultraSmoothDrag ?? false);
   const [notificationSettings, setNotificationSettings] = useState<NotificationSettings>(() => initialPreferences?.notificationSettings ?? DEFAULT_NOTIFICATION_SETTINGS);
   const [maxResidentDocs, setMaxResidentDocs] = useState<MaxResidentDocs>(() => loadMaxResidentDocs());
   const [externalEditorPath, setExternalEditorPath] = useState<string | null>(() => initialPreferences?.externalEditorPath ?? null);
@@ -497,7 +496,6 @@ export default function App() {
     isLeftPaneOpen: true,
     isRightPaneOpen: true,
     gpuRendering: initialPreferences?.gpuRendering ?? true,
-    ultraSmoothDrag: initialPreferences?.ultraSmoothDrag ?? false,
     externalEditorPath: initialPreferences?.externalEditorPath ?? null,
     externalEditorName: initialPreferences?.externalEditorName ?? null,
     openInEditorOutputPath: initialPreferences?.openInEditorOutputPath ?? null,
@@ -518,7 +516,6 @@ export default function App() {
     // Kept for older builds reading these preferences; 1.3.0 has one inspector.
     isRightPaneOpen: true,
     gpuRendering: gpuRenderingEnabled,
-    ultraSmoothDrag: ultraSmoothDragEnabled,
     externalEditorPath,
     externalEditorName,
     openInEditorOutputPath,
@@ -779,6 +776,8 @@ export default function App() {
     return selection.targetDimension;
   }, [documentState, fitScale, targetMaxDimension, zoom]);
   const isDraftPreview = comparisonMode === 'processed' && (isAdjustingLevel || isInteractingWithPreviewControls || isAdjustingCrop || isZooming);
+  // The graphics card keeps up at 1024 px. The processor does not, so it draws less while a control moves.
+  const smallDrafts = !renderBackendDiagnostics.gpuActive;
   const renderTargetDimension = useMemo(() => {
     if (!isDraftPreview) {
       return fullRenderTargetDimension;
@@ -789,11 +788,11 @@ export default function App() {
     }
 
     if ((isInteractingWithPreviewControls || isZooming) && comparisonMode === 'processed') {
-      return Math.min(fullRenderTargetDimension, ultraSmoothDragEnabled ? 512 : 1024);
+      return Math.min(fullRenderTargetDimension, smallDrafts ? 512 : 1024);
     }
 
     return Math.min(fullRenderTargetDimension, 1024);
-  }, [comparisonMode, fullRenderTargetDimension, isAdjustingCrop, isDraftPreview, isInteractingWithPreviewControls, isZooming, ultraSmoothDragEnabled]);
+  }, [comparisonMode, fullRenderTargetDimension, isAdjustingCrop, isDraftPreview, isInteractingWithPreviewControls, isZooming, smallDrafts]);
   const previewTransformAngle = isAdjustingLevel ? displayAngle - renderedPreviewAngle : 0;
   const showMagnifier = Boolean((isPickingFilmBase || activePointPicker) && documentState?.status === 'ready');
 
@@ -970,7 +969,6 @@ export default function App() {
     setCropTab(prefs.cropTab ?? 'Film');
     setIsLeftPaneOpen(prefs.isLeftPaneOpen);
     setGPURenderingEnabled(prefs.gpuRendering);
-    setUltraSmoothDragEnabled(prefs.ultraSmoothDrag);
   }, [initialPreferences]);
 
   const refreshRenderBackendDiagnostics = useCallback(async () => {
@@ -1667,7 +1665,7 @@ export default function App() {
           ? 'balanced'
           : (
             (isInteractingWithPreviewControls || isZooming)
-              ? (ultraSmoothDragEnabled ? 'ultra-smooth' : 'balanced')
+              ? (smallDrafts ? 'ultra-smooth' : 'balanced')
               : null
           )
       )
@@ -1735,7 +1733,7 @@ export default function App() {
       tabSwitchDraftRef.current = null;
       cancelScheduledInteractivePreview();
 
-      const switchDraftTargetDimension = Math.min(fullRenderTargetDimension, ultraSmoothDragEnabled ? 768 : 1280);
+      const switchDraftTargetDimension = Math.min(fullRenderTargetDimension, smallDrafts ? 768 : 1280);
 
       void executePreviewRender({
         documentId,
@@ -1867,7 +1865,7 @@ export default function App() {
     SETTLED_RENDER_DEBOUNCE_MS.other,
     SETTLED_RENDER_DEBOUNCE_MS.pan,
     SETTLED_RENDER_DEBOUNCE_MS.zoom,
-    ultraSmoothDragEnabled,
+    smallDrafts,
   ]);
 
   /** How a frame converts with its own settings, preset, lab style and light source. */
@@ -1951,7 +1949,6 @@ export default function App() {
     handleOpenFolder,
     handleOpenBatchExport,
     handleGPURenderingChange,
-    handleUltraSmoothDragChange,
     handleMaxResidentDocsChange,
     handleProfileChange,
     handleLightSourceChange,
@@ -2052,7 +2049,6 @@ export default function App() {
     setShowSettingsModal,
     setShowBatchModal,
     setGPURenderingEnabled,
-    setUltraSmoothDragEnabled,
     setNotificationSettings,
     setMaxResidentDocs,
     setExternalEditorPath,
@@ -3227,7 +3223,6 @@ export default function App() {
       transientNotice={transientNotice}
       isExporting={Boolean(isExporting)}
       gpuRenderingEnabled={gpuRenderingEnabled}
-      ultraSmoothDragEnabled={ultraSmoothDragEnabled}
       notificationSettings={notificationSettings}
       renderBackendDiagnostics={renderBackendDiagnostics}
       defaultLightSourceId={defaultLightSourceId}
@@ -3367,7 +3362,6 @@ export default function App() {
       onDeleteCustomLightSource={handleDeleteCustomLightSource}
       onCopyDebugInfo={handleCopyDebugInfo}
       onToggleGPURendering={handleGPURenderingChange}
-      onToggleUltraSmoothDrag={handleUltraSmoothDragChange}
       onMaxResidentDocsChange={handleMaxResidentDocsChange}
       onNotificationSettingsChange={handleNotificationSettingsChange}
       onDefaultLightSourceChange={handleDefaultLightSourceChange}
