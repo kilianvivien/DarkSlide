@@ -365,7 +365,7 @@ Median over the 24 bench scans of 24 MP, one core, in Node on an M4 Pro.
   first preview instead of 0.68.
 - Same results on the 24 bench scans, and 16 roll exports the same byte for byte.
 
-## Release checks for 1.4.0
+## Release checks
 
 Every pull request runs `npm run bench:quick`. It checks the Rust kernels, conversion consistency and scanner dust, then compares WebGPU and WASM on the 24 bundled sample tiles. Chrome must be available. The comparison fails above one code value of difference.
 

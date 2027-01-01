@@ -5,6 +5,7 @@ on:
     tags: ["v*"]
   # Pull requests build Linux only. Before a release, run this workflow by hand
   # on the branch with "all" to check the macOS and Windows installers too.
+  # A release tag only builds and uploads: run the tests before tagging.
   pull_request:
     branches: [main]
     paths-ignore:
@@ -146,13 +147,17 @@ jobs:
       - name: Install wasm-bindgen
         run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
 
-      - name: Build and verify image kernels
+      - name: Build image kernels
+        run: npm run build:kernels
+
+      - name: Check types and run the tests
+        if: github.event_name != 'push'
         run: |
-          npm run build:kernels
           npm run typecheck
           npm run test
 
       - name: Compare WGSL with Rust on all bench tiles
+        if: github.event_name != 'push'
         run: npm run bench:gpu
 
       # With the signing key present, the build also writes the updater
@@ -179,6 +184,7 @@ jobs:
 
       # After the build, which makes the interface files the crate includes.
       - name: Test the desktop engine and the RAW reader
+        if: github.event_name != 'push'
         run: cargo test --locked -p darkslide -p darkslide-raw
 
       # ── macOS: upload .dmg to release ─────────────────────────────────────

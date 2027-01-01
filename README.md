@@ -4,46 +4,55 @@
   <p><strong>Bring your film negatives to life.</strong></p>
   <p>A free, open-source negative converter for your browser and desktop.<br />It measures your film, repairs the dust, and develops a whole roll on your own machine.</p>
   <p><strong><a href="https://darkslide.vercel.app">Try the web app →</a></strong> &nbsp; · &nbsp; <strong><a href="https://github.com/kilianvivien/DarkSlide/releases/latest">Download for desktop →</a></strong></p>
-  <p><a href="#new-in-14">New in 1.4</a> · <a href="#features">Features</a> · <a href="#get-started">Get started</a> · <a href="#run-from-source">Run from source</a></p>
+  <p><a href="#new-in-15">New in 1.5</a> · <a href="#features">Features</a> · <a href="#get-started">Get started</a> · <a href="#run-from-source">Run from source</a></p>
   <br />
-  <img src="./.github/assets/screenshot.png" alt="DarkSlide 1.4 editor showing a converted film scan, adjustment tools, histogram, and filmstrip" width="960" />
-  <p><sub>A CineStill 400D negative as DarkSlide opens it, after one click on Auto Crop.</sub></p>
+  <img src="./.github/assets/screenshot.png" alt="DarkSlide 1.5 editor showing a converted RAW film scan, adjustment tools, histogram, and filmstrip" width="960" />
+  <p><sub>A RAW camera scan of a CineStill 400D negative in the browser: turned upright, cropped and leveled automatically, with no other adjustment.</sub></p>
 </div>
 
 DarkSlide turns scanned **color and black & white film negatives** into positive images. Whether you shoot 35mm, 120, or large format, you can refine the conversion with film profiles and editing tools, repair dust and scratches, and export finished images or contact sheets.
 
 Edits are non-destructive, and image processing stays on your machine. **No subscription. No cloud upload.**
 
-## New in 1.4
+## New in 1.5
 
-Negatives now open much closer to finished, before you touch a slider.
+The browser is now a real place to develop a roll, and the desktop app remembers your work.
 
 <div align="center">
-  <img src="./.github/assets/tiff-color-1.3.3-vs-1.4.0.jpg" alt="The same TIFF scan opened in DarkSlide 1.3.3, with a strong green cast, and in 1.4.0, with natural colors" width="720" />
-  <p><sub>The same TIFF scan with no adjustments: 1.3.3 on the left, 1.4.0 on the right.</sub></p>
+  <img src="./.github/assets/raw-auto-crop-level-1.5.0.jpg" alt="DarkSlide 1.5 running in a browser with a RAW negative open: Auto Crop has found the picture inside the film edge, and Auto proposes to level it by 0.8 degrees" width="820" />
+  <p><sub>A RAW file open in the browser. Auto Crop found the picture, and Auto proposes a level from the horizon.</sub></p>
 </div>
 
-- **Better automatic conversions** — film base, color balance, exposure, and black point are measured on each negative. The film base is now right on all 24 of our test scans, up from 17.
-- **Dust removal you can trust** — clear dust and hairs are repaired, doubtful marks wait for your decision, and every repair can be checked and undone.
-- **Whole rolls at once** — keep 40 frames open, match their colors, and export 36 RAW frames to 16-bit TIFF in about 25 seconds on an M4 Pro Mac.
+- **RAW files and whole rolls in your browser** — choose a roll once, and DarkSlide reads the files in order on your own machine and exports them in full-size 16-bit. Nothing to install, nothing uploaded.
+- **Edits remembered for every scan** — on the desktop, close a finished negative and find it as you left it when you open it again, weeks later.
+- **Auto Crop that finds the picture** — it follows the edge of the clear film. It is right on 61 of our 62 test scans, up from 34.
+- **Automatic leveling** — one click finds the horizon and shows the result before you accept it.
+- **Flat fields that match your setup** — keep one reference for each camera, lens, focal length, and aperture. Each scan gets the right one.
+- **Contact sheets on paper** — lay out a roll on A4 or US Letter pages, ready to print.
+- **One engine everywhere** — desktop and browser now share the same Rust code for film base, color, and dust. Your existing edits keep their look.
 
-Read the [1.4.0 release notes](https://github.com/kilianvivien/DarkSlide/releases/tag/v1.4.0) for everything that changed.
+Read the [1.5.0 release notes](https://github.com/kilianvivien/DarkSlide/releases/tag/v1.5.0) for everything that changed.
 
 ## Features
 
 ### Develop your scans
 
 - **Automatic conversion** — DarkSlide finds the clear film, measures its color, and fits exposure to each negative. Refine it with a film stock profile or your own film-base sample, and see every change immediately.
+
+  <img src="./.github/assets/tiff-color-1.3.3-vs-1.4.0.jpg" alt="The same TIFF scan opened in DarkSlide 1.3.3, with a strong green cast, and in 1.4.0, with natural colors" width="640" />
+
+  <sub>The same TIFF scan with no adjustments: version 1.3.3 on the left, 1.4.0 and later on the right.</sub>
+
 - **Color and tonal controls** — exposure in real stops, contrast, black and white points, highlight protection, saturation, temperature, and tint. Auto white balance offers a quick starting point.
 - **Precise curves** — shape individual channels or the overall tone with draggable points, fine adjustments, and exact input/output values.
-- **Black & white conversion** — use dedicated film profiles or per-channel luminance mixing to control tonal separation.
-- **Scanning corrections** — film-base compensation, light-source settings for slides, and lab styles help tailor the conversion to your scan.
+- **Black & white conversion** — use dedicated film profiles or per-channel luminance mixing to control tonal separation. DarkSlide suggests it for monochrome scans and can convert the whole roll.
+- **Scanning corrections** — film-base compensation, flat-field references matched to your capture setup, light-source settings for slides, and lab styles help tailor the conversion to your scan.
 - **Reusable looks** — preview film profiles by hovering over them, save custom presets, organize them in folders, and share them as `.darkslide` files. Import `.cube` LUTs for conversion or export a preset as a LUT for other editing tools.
 
 ### Frame, inspect, and repair
 
-- **Non-destructive crop and straighten** — common film ratios, edge and corner handles, ratio lock, and reference-line leveling.
-- **Automatic frame detection** — find the image gate inside film rebates and sprocket holes, then stabilize crop sizes across a roll.
+- **Non-destructive crop and straighten** — common film ratios, edge and corner handles, ratio lock, and leveling from the horizon or a line you draw.
+- **Automatic frame detection** — find the picture from the edge of the clear film, inside rebates and sprocket holes, and keep crop sizes consistent across a roll.
 - **Dust, hair, and scratch repair** — clear dust and hairs are found and repaired automatically, doubtful ones are shown one by one for you to decide, and you can paint over anything else. Inspect what was removed and undo any repair. Dust on the scanner itself is recognized by comparing the frames of a roll.
 - **Finishing tools** — sharpening and noise reduction, cursor-anchored zoom and pan, and before/after comparison.
 - **Live histogram** — inspect channels, luminance percentiles, clipping warnings, and a logarithmic view while editing.
@@ -55,8 +64,9 @@ Read the [1.4.0 release notes](https://github.com/kilianvivien/DarkSlide/release
 - **Sync selected frames** — share a look or film base across a roll while preserving each frame's crop and repairs. Add film stock metadata from Roll Info.
 - **Flexible exports** — export the current frame, a selection, or all open frames with their individual edits. Save JPEG, WebP, PNG, or TIFF, including 16-bit PNG and TIFF output.
 - **Batch conversion** — apply one shared recipe to files you haven't opened using **File → Convert Files**. If some files fail, the rest still finish and you can retry only those.
+- **Edits that stay** — the desktop app remembers the last edit of up to 1,000 scans, and brings it back when you open the file again.
 - **Pick up where you left off** — after a quit or crash, the desktop app offers to reopen your last frames with their edits.
-- **Contact sheets** — build a grid from open frames or unopened files, with a live preview before export.
+- **Contact sheets** — build a grid from open frames or unopened files, in pixels or on A4 and US Letter pages, with a live preview before export.
 
 ## Browser or desktop
 
